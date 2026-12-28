@@ -227,6 +227,17 @@ bool EmulatorConfig::parseString(const std::string& content) {
             else if (key == "speech_rate") speechRate = std::clamp(std::atoi(val.c_str()), 100, 260);
             else if (key == "speak_alerts") speakAlerts = parseBool(val, speakAlerts);
         }
+        if (section == "accessibility") {
+            if (key == "sticky_keys") stickyKeys = parseBool(val, stickyKeys);
+            else if (key == "slow_keys") slowKeys = parseBool(val, slowKeys);
+            else if (key == "mouse_keys") mouseKeys = parseBool(val, mouseKeys);
+            else if (key == "close_view_2x" || key == "closeview_2x") closeView2x = parseBool(val, closeView2x);
+        }
+        if (section == "applemenu") {
+            if (key == "apple_submenus" || key == "submenus") appleSubmenus = parseBool(val, appleSubmenus);
+            else if (key == "recent_apps_max") recentAppsMax = std::clamp(std::atoi(val.c_str()), 5, 20);
+            else if (key == "recent_docs_max") recentDocsMax = std::clamp(std::atoi(val.c_str()), 5, 20);
+        }
         if (section == "screensaver") {
             if (key == "screensaver_mode" || key == "mode") {
                 if (val == "paper_planes" || val == "starfield" || val == "bouncing_macs") screensaver_mode = val;
@@ -381,6 +392,15 @@ std::string EmulatorConfig::serialize() const {
         << "default_voice = " << defaultVoice << "\n"
         << "speech_rate = " << std::clamp(speechRate, 100, 260) << "\n"
         << "speak_alerts = " << (speakAlerts ? "true" : "false") << "\n"
+        << "\n[accessibility]\n"
+        << "sticky_keys = " << (stickyKeys ? "true" : "false") << "\n"
+        << "slow_keys = " << (slowKeys ? "true" : "false") << "\n"
+        << "mouse_keys = " << (mouseKeys ? "true" : "false") << "\n"
+        << "close_view_2x = " << (closeView2x ? "true" : "false") << "\n"
+        << "\n[applemenu]\n"
+        << "apple_submenus = " << (appleSubmenus ? "true" : "false") << "\n"
+        << "recent_apps_max = " << std::clamp(recentAppsMax, 5, 20) << "\n"
+        << "recent_docs_max = " << std::clamp(recentDocsMax, 5, 20) << "\n"
         << "\n[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {
         oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";

@@ -2875,7 +2875,8 @@ static bool evaluateCssSupportsDeclaration(const std::string& rawProp, const std
         "list-style", "list-style-type", "list-style-position", "list-style-image",
         "tab-size", "-moz-tab-size", "-o-tab-size", "scroll-margin-top", "scroll-padding-top",
         "scroll-snap-type", "scroll-snap-align", "caret-color", "text-emphasis",
-        "text-emphasis-style", "text-emphasis-color"
+        "text-emphasis-style", "text-emphasis-color",
+        "image-rendering", "-webkit-line-clamp", "line-clamp", "text-align-last"
     };
     if (kSupportedProps.find(prop) == kSupportedProps.end()) return false;
 
@@ -7616,6 +7617,272 @@ static std::string applyCssCaretAndTextEmphasis(const std::string& html) {
     return out;
 }
 
+static std::string applyCssSprint23Markers(const std::string& html) {
+    std::string lhtml = toLowerASCII(html);
+    bool hasPx = (lhtml.find("image-rendering") != std::string::npos);
+    bool hasClamp = (lhtml.find("line-clamp") != std::string::npos);
+    bool hasAlignLast = (lhtml.find("text-align-last") != std::string::npos);
+    if (!hasPx && !hasClamp && !hasAlignLast) return html;
+
+    struct Rule23 { std::string sel; std::string val; };
+    std::vector<Rule23> pxRules;
+    std::vector<std::pair<std::string, int>> clampRules;
+    std::vector<Rule23> alignLastRules;
+
+    std::function<std::string(const std::string&)> rewriteCss = [&](const std::string& css) -> std::string {
+        std::string outCss;
+        outCss.reserve(css.size() + 32);
+        size_t i = 0;
+        while (i < css.size()) {
+            size_t ps = skipCssWsAndComments(css, i);
+            outCss.append(css, i, ps - i);
+            if (ps >= css.size()) break;
+            size_t pe = findCssPreludeEnd(css, ps);
+            if (pe == std::string::npos) { outCss.append(css, ps, std::string::npos); break; }
+            std::string prelude = trimASCII(css.substr(ps, pe - ps));
+            if (css[pe] == ';') { outCss.append(css, ps, pe - ps + 1); i = pe + 1; continue; }
+            size_t closeB = findMatchingCssBrace(css, pe);
+            if (closeB == std::string::npos) { outCss.append(css, ps, std::string::npos); break; }
+            std::string body = css.substr(pe + 1, closeB - pe - 1);
+            if (!prelude.empty() && prelude[0] == '@') {
+                outCss += prelude + " {" + rewriteCss(body) + "}";
+            } else {
+                std::string newBody;
+                bool touched = false;
+                for (const auto& d : splitCssDeclarations(body)) {
+                    size_t cp = d.find(':');
+                    if (cp == std::string::npos) { newBody += d + ";"; continue; }
+                    std::string p = toLowerASCII(trimASCII(d.substr(0, cp)));
+                    std::string v = toLowerASCII(trimASCII(d.substr(cp + 1)));
+                    size_t imp = v.rfind("!important");
+                    if (imp != std::string::npos && imp + 10 == v.size()) v = trimASCII(v.substr(0, imp));
+                    if (p == "image-rendering") {
+                        if (v == "pixelated" || v == "crisp-edges" || v == "-webkit-optimize-contrast") {
+                            for (const auto& sel : splitCssTopLevelList(prelude)) pxRules.push_back({trimASCII(sel), v});
+                        }
+                        newBody += d + ";";
+                    } else if (p == "-webkit-line-clamp" || p == "line-clamp") {
+                        int n = std::atoi(v.c_str());
+                        if (n > 0) {
+                            for (const auto& sel : splitCssTopLevelList(prelude)) clampRules.push_back({trimASCII(sel), n});
+                        }
+                        newBody += d + ";";
+                    } else if (p == "text-align-last") {
+                        if (v == "left" || v == "right" || v == "center" || v == "justify") {
+                            for (const auto& sel : splitCssTopLevelList(prelude)) alignLastRules.push_back({trimASCII(sel), v});
+                            newBody += "text-align:" + v + ";";
+                            touched = true;
+                        } else {
+                            newBody += d + ";";
+                        }
+                    } else {
+                        newBody += d + ";";
+                    }
+                }
+                if (touched) outCss += prelude + " {" + newBody + "}";
+                else outCss.append(css, ps, closeB - ps + 1);
+            }
+            i = closeB + 1;
+        }
+        return outCss;
+    };
+
+    std::string work;
+    work.reserve(html.size() + 32);
+    size_t sp = 0;
+    while (sp < html.size()) {
+        size_t st = lhtml.find("<style", sp);
+        if (st == std::string::npos) { work.append(html, sp, html.size() - sp); break; }
+        size_t gt = html.find('>', st);
+        size_t en = (gt != std::string::npos) ? lhtml.find("</style>", gt + 1) : std::string::npos;
+        if (gt == std::string::npos || en == std::string::npos) { work.append(html, sp, html.size() - sp); break; }
+        work.append(html, sp, gt + 1 - sp);
+        work += rewriteCss(html.substr(gt + 1, en - (gt + 1)));
+        work.append(html, en, 8);
+        sp = en + 8;
+    }
+
+    auto markPixelUrl = [](const std::string& src) -> std::string {
+        if (src.empty()) return src;
+        if (src.rfind("data:", 0) == 0) {
+            if (src.find(";mwpx=1") != std::string::npos) return src;
+            size_t b64 = toLowerASCII(src).find(";base64,");
+            if (b64 != std::string::npos) {
+                std::string r = src;
+                r.insert(b64, ";mwpx=1");
+                return r;
+            }
+            size_t comma = src.find(',');
+            if (comma != std::string::npos) {
+                std::string r = src;
+                r.insert(comma, ";mwpx=1");
+                return r;
+            }
+            return src;
+        }
+        if (src.find("#__mwpx") != std::string::npos) return src;
+        return src + "#__mwpx";
+    };
+
+    auto replaceAttrVal = [](std::string& tagStr, const char* attr, const std::string& newVal) {
+        std::string lt = toLowerASCII(tagStr);
+        std::string want = std::string(attr) + "=";
+        size_t p = lt.find(want);
+        while (p != std::string::npos) {
+            if (p > 0 && std::isspace(static_cast<unsigned char>(lt[p - 1]))) {
+                size_t vs = p + want.size();
+                if (vs < tagStr.size() && (tagStr[vs] == '"' || tagStr[vs] == '\'')) {
+                    char q = tagStr[vs];
+                    size_t ve = tagStr.find(q, vs + 1);
+                    if (ve != std::string::npos) {
+                        tagStr.replace(vs + 1, ve - (vs + 1), newVal);
+                        return;
+                    }
+                }
+            }
+            p = lt.find(want, p + 1);
+        }
+    };
+
+    std::string out;
+    out.reserve(work.size() + 64);
+    std::vector<HtmlTagFrame> stack;
+    std::vector<int> widthStack;
+    bool inRaw = false;
+    std::string rawTag;
+    size_t i = 0;
+    while (i < work.size()) {
+        if (work[i] == '<') {
+            if (work.compare(i, 4, "<!--") == 0) {
+                size_t ce = work.find("-->", i + 4);
+                if (ce == std::string::npos) { out.append(work, i, std::string::npos); break; }
+                out.append(work, i, ce + 3 - i);
+                i = ce + 3;
+                continue;
+            }
+            size_t gt = work.find('>', i + 1);
+            if (gt == std::string::npos) { out.append(work, i, std::string::npos); break; }
+            std::string tagStr = work.substr(i, gt - i + 1);
+            if (tagStr.size() >= 3 && tagStr[1] == '/') {
+                size_t ns = 2;
+                while (ns < tagStr.size() && std::isspace(static_cast<unsigned char>(tagStr[ns]))) ++ns;
+                size_t ne = ns;
+                while (ne < tagStr.size() && (std::isalnum(static_cast<unsigned char>(tagStr[ne])) || tagStr[ne] == '-' || tagStr[ne] == '_')) ++ne;
+                std::string ct = toLowerASCII(tagStr.substr(ns, ne - ns));
+                if (inRaw && ct == rawTag) { inRaw = false; rawTag.clear(); }
+                for (int k = static_cast<int>(stack.size()) - 1; k >= 0; --k) {
+                    if (stack[static_cast<size_t>(k)].tag == ct) {
+                        stack.resize(static_cast<size_t>(k));
+                        widthStack.resize(static_cast<size_t>(k));
+                        break;
+                    }
+                }
+                out += tagStr;
+                i = gt + 1;
+                continue;
+            }
+            if (inRaw || (tagStr.size() >= 2 && (tagStr[1] == '!' || tagStr[1] == '?'))) {
+                out += tagStr;
+                i = gt + 1;
+                continue;
+            }
+            size_t ns = 1, ne = 1;
+            while (ne < tagStr.size() && (std::isalnum(static_cast<unsigned char>(tagStr[ne])) || tagStr[ne] == '-' || tagStr[ne] == '_')) ++ne;
+            std::string ot = toLowerASCII(tagStr.substr(ns, ne - ns));
+            bool selfClose = (tagStr.size() >= 3 && tagStr[tagStr.size() - 2] == '/') || isVoidHtmlTag(ot);
+            if (ot == "script" || ot == "style" || ot == "title" || ot == "textarea") {
+                if (!selfClose) { inRaw = true; rawTag = ot; }
+                out += tagStr;
+                i = gt + 1;
+                continue;
+            }
+            svg::SvgAttrMap am = svg::parseTagAttrs(tagStr.substr(1, tagStr.size() - 2));
+            HtmlTagFrame f; f.tag = ot; f.id = am.get("id"); f.cls = am.get("class");
+            stack.push_back(f);
+
+            int curW = widthStack.empty() ? 320 : widthStack.back();
+            bool isPx = false;
+            int clampN = 0;
+            std::string alignLast;
+            for (const auto& r : pxRules) if (matchSimpleSelectorOnStack(r.sel, stack)) isPx = true;
+            for (const auto& r : clampRules) if (matchSimpleSelectorOnStack(r.first, stack)) clampN = r.second;
+            for (const auto& r : alignLastRules) if (matchSimpleSelectorOnStack(r.sel, stack)) alignLast = r.val;
+            if (am.has("style")) {
+                std::string st = am.get("style");
+                for (const auto& d : splitCssDeclarations(st)) {
+                    size_t cp = d.find(':');
+                    if (cp == std::string::npos) continue;
+                    std::string p = toLowerASCII(trimASCII(d.substr(0, cp)));
+                    std::string v = toLowerASCII(trimASCII(d.substr(cp + 1)));
+                    if (p == "image-rendering" && (v == "pixelated" || v == "crisp-edges")) isPx = true;
+                    else if ((p == "-webkit-line-clamp" || p == "line-clamp") && std::atoi(v.c_str()) > 0) clampN = std::atoi(v.c_str());
+                    else if (p == "width" || p == "max-width") {
+                        int px = std::atoi(v.c_str());
+                        if (px >= 40 && px <= 2000) curW = px;
+                    } else if (p == "text-align-last" && (v == "left" || v == "right" || v == "center" || v == "justify")) {
+                        alignLast = v;
+                    }
+                }
+            }
+            if (!alignLast.empty()) {
+                std::string st = am.has("style") ? (am.get("style") + ";text-align:" + alignLast + ";") : ("text-align:" + alignLast + ";");
+                if (am.has("style")) replaceAttrVal(tagStr, "style", st);
+                else {
+                    size_t ins = (tagStr.size() >= 3 && tagStr[tagStr.size() - 2] == '/') ? (tagStr.size() - 2) : (tagStr.size() - 1);
+                    tagStr.insert(ins, " style=\"" + st + "\"");
+                }
+            }
+            if (isPx && ot == "img" && am.has("src")) {
+                replaceAttrVal(tagStr, "src", markPixelUrl(am.get("src")));
+                size_t ins = (tagStr.size() >= 3 && tagStr[tagStr.size() - 2] == '/') ? (tagStr.size() - 2) : (tagStr.size() - 1);
+                tagStr.insert(ins, " data-mw-pixel=\"1\"");
+            }
+            if (clampN > 0 && !selfClose) {
+                // Find matching close tag and clamp plain inner text cleanly at ~N lines with UTF-8 ellipsis
+                std::string closeNeedle = "</" + ot + ">";
+                std::string lwork = toLowerASCII(work);
+                size_t closePos = lwork.find(closeNeedle, gt + 1);
+                if (closePos != std::string::npos && closePos > gt + 1 && closePos - (gt + 1) < 8192) {
+                    std::string inner = work.substr(gt + 1, closePos - (gt + 1));
+                    std::string plain;
+                    plain.reserve(inner.size());
+                    bool inT = false;
+                    for (char c : inner) {
+                        if (c == '<') inT = true;
+                        else if (c == '>') inT = false;
+                        else if (!inT) plain.push_back(c);
+                    }
+                    plain = trimASCII(plain);
+                    size_t charsPerLine = static_cast<size_t>(std::clamp(curW / 6, 18, 160));
+                    size_t maxChars = static_cast<size_t>(clampN) * charsPerLine;
+                    if (plain.size() > maxChars) {
+                        size_t cut = maxChars;
+                        size_t spBack = plain.rfind(' ', maxChars);
+                        if (spBack != std::string::npos && spBack > maxChars / 2) cut = spBack;
+                        std::string clamped = plain.substr(0, cut) + "\xE2\x80\xA6";
+                        size_t ins = tagStr.size() - 1;
+                        tagStr.insert(ins, " data-mw-clamp=\"" + std::to_string(clampN) + "\"");
+                        out += tagStr + escapeHtml(clamped) + closeNeedle;
+                        stack.pop_back();
+                        i = closePos + closeNeedle.size();
+                        continue;
+                    }
+                }
+            }
+            if (selfClose) stack.pop_back();
+            else widthStack.push_back(curW);
+            out += tagStr;
+            i = gt + 1;
+        } else {
+            size_t nextLt = work.find('<', i);
+            if (nextLt == std::string::npos) nextLt = work.size();
+            out.append(work, i, nextLt - i);
+            i = nextLt;
+        }
+    }
+    return out;
+}
+
 static std::string preprocessHtmlCssForLitehtml(const std::string& html, int viewportW, int viewportH) {
     std::string lhtml = toLowerASCII(html);
     bool hasStyleTag = (lhtml.find("<style") != std::string::npos);
@@ -7645,6 +7912,9 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("scroll-snap-") != std::string::npos ||
                         lhtml.find("caret-color") != std::string::npos ||
                         lhtml.find("text-emphasis") != std::string::npos ||
+                        lhtml.find("image-rendering") != std::string::npos ||
+                        lhtml.find("line-clamp") != std::string::npos ||
+                        lhtml.find("text-align-last") != std::string::npos ||
                         hasCssColor4Syntax(lhtml));
     bool hasPrefMedia = (lhtml.find("prefers-") != std::string::npos ||
                          lhtml.find("forced-colors") != std::string::npos);
@@ -7833,6 +8103,10 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
     }
     if (lhtml.find("scroll-snap-type") != std::string::npos || lhtml.find("scroll-snap-align") != std::string::npos) {
         work = applyCssScrollSnapMarkers(work);
+    }
+    if (lhtml.find("image-rendering") != std::string::npos || lhtml.find("line-clamp") != std::string::npos ||
+        lhtml.find("text-align-last") != std::string::npos) {
+        work = applyCssSprint23Markers(work);
     }
     return work;
 }
@@ -9349,7 +9623,7 @@ class QuickDrawHtmlContainer;
 // =========================================================================
 class FormControlElement : public litehtml::html_tag {
 public:
-    enum class Kind { Hidden, Text, Password, Textarea, Submit, Reset, Button, Checkbox, Radio, Select, Range, Color, Date, Number };
+    enum class Kind { Hidden, Text, Password, Textarea, Submit, Reset, Button, Checkbox, Radio, Select, Range, Color, Date, Time, Number };
 
     struct SelectOption {
         std::string value;
@@ -9684,7 +9958,7 @@ public:
                 kind = Kind::Date;
                 if (placeholder.empty()) placeholder = "YYYY-MM-DD";
             } else if (t == "time") {
-                kind = Kind::Text;
+                kind = Kind::Time;
                 if (placeholder.empty()) placeholder = "HH:MM";
             } else {
                 kind = Kind::Text;
@@ -9743,7 +10017,7 @@ public:
 
     bool isTextEditable() const {
         return kind == Kind::Text || kind == Kind::Password || kind == Kind::Textarea ||
-               kind == Kind::Date || kind == Kind::Number;
+               kind == Kind::Date || kind == Kind::Time || kind == Kind::Number;
     }
 
     bool stepNumber(int delta) {
@@ -11292,7 +11566,8 @@ public:
             dstW <= 0 || dstH <= 0 || dstW > 1024 || dstH > 1024) {
             return base;
         }
-        std::string key = url + "#" + std::to_string(dstW) + "x" + std::to_string(dstH);
+        const bool pixelated = (url.find(";mwpx=1") != std::string::npos || url.find("#__mwpx") != std::string::npos);
+        std::string key = url + (pixelated ? "#px#" : "#") + std::to_string(dstW) + "x" + std::to_string(dstH);
         {
             sync::lock_guard<sync::mutex> lk(imgMutex);
             auto it = sizedImgCache.find(key);
@@ -11305,6 +11580,27 @@ public:
             if (svg::rasterizeSvg(base->svgSource, dstW, dstH, black, false, black, *crisp)) {
                 resized = std::move(crisp);
             }
+        } else if (!base->rgba.empty() && base->width > 0 && base->height > 0 && pixelated) {
+            // CSS image-rendering: pixelated / crisp-edges — crisp nearest-neighbor scaling
+            auto scaled = std::make_shared<DecodedImage>();
+            scaled->width = dstW;
+            scaled->height = dstH;
+            scaled->ready = true;
+            scaled->rgba.resize(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4u);
+            const int sw = base->width;
+            const int sh = base->height;
+            const uint8_t* src = base->rgba.data();
+            uint8_t* dst = scaled->rgba.data();
+            for (int y = 0; y < dstH; ++y) {
+                int sy = std::min(sh - 1, (y * sh) / dstH);
+                const uint8_t* sRow = src + static_cast<size_t>(sy * sw) * 4;
+                uint8_t* dRow = dst + static_cast<size_t>(y * dstW) * 4;
+                for (int x = 0; x < dstW; ++x) {
+                    int sx = std::min(sw - 1, (x * sw) / dstW);
+                    std::memcpy(dRow + x * 4, sRow + sx * 4, 4);
+                }
+            }
+            resized = std::move(scaled);
         } else if (!base->rgba.empty() && base->width > 0 && base->height > 0) {
             // Pre-scale raster image ONCE using premultiplied bilinear interpolation so every scroll frame is 1:1!
             auto scaled = std::make_shared<DecodedImage>();
@@ -11523,11 +11819,38 @@ public:
         return totalW;
     }
 
+    static const char* stripSoftHyphens(const char* text, size_t& len, std::string& buf) {
+        bool hasShy = false;
+        for (size_t i = 0; i + 1 < len; ++i) {
+            if (static_cast<unsigned char>(text[i]) == 0xC2 &&
+                static_cast<unsigned char>(text[i + 1]) == 0xAD) {
+                hasShy = true;
+                break;
+            }
+        }
+        if (!hasShy) return text;
+        buf.clear();
+        buf.reserve(len);
+        for (size_t i = 0; i < len; ++i) {
+            if (i + 1 < len && static_cast<unsigned char>(text[i]) == 0xC2 &&
+                static_cast<unsigned char>(text[i + 1]) == 0xAD) {
+                ++i;
+                continue;
+            }
+            buf.push_back(text[i]);
+        }
+        len = buf.size();
+        return buf.c_str();
+    }
+
     litehtml::pixel_t text_width(const char* text, litehtml::uint_ptr hFont) override {
         if (!text || !*text) return 0_px;
         auto* fh = reinterpret_cast<WebFontHandle*>(hFont);
-        if (!fh) return litehtml::pixel_t(BitmapFonts::stringWidth(FONT_GENEVA, text));
         size_t len = std::strlen(text);
+        std::string shyBuf;
+        text = stripSoftHyphens(text, len, shyBuf);
+        if (len == 0) return 0_px;
+        if (!fh) return litehtml::pixel_t(BitmapFonts::stringWidth(FONT_GENEVA, text));
         if (fh->useTrueType) {
             if (fh->smallCaps) return litehtml::pixel_t(measureSmallCapsTT(*fh, text, len));
             return litehtml::pixel_t(TrueTypeFonts::instance().measureText(fh->ttSpec, text, len));
@@ -11554,6 +11877,10 @@ public:
 
     void draw_text(litehtml::uint_ptr, const char* text, const litehtml::draw_text_opt& opt) override {
         if (!text || !*text) return;
+        size_t shyLen = std::strlen(text);
+        std::string shyBuf;
+        text = stripSoftHyphens(text, shyLen, shyBuf);
+        if (shyLen == 0) return;
         auto* fh = reinterpret_cast<WebFontHandle*>(opt.font);
         int tdx = 0, tdy = 0;
         currentTranslateForBox(opt.pos.x.value(), opt.pos.y.value(), opt.pos.width.value(), opt.pos.height.value(), tdx, tdy);
@@ -13583,6 +13910,11 @@ void FormControlElement::get_content_size(litehtml::size& sz, litehtml::pixel_t 
         sz.height = 22_px;
         return;
     }
+    if (kind == Kind::Time) {
+        sz.width = litehtml::pixel_t(std::min(mw, 108));
+        sz.height = 22_px;
+        return;
+    }
     if (kind == Kind::Number) {
         int wantW = std::clamp(sizeAttr * 7 + 22, 84, 180);
         sz.width = litehtml::pixel_t(std::min(mw, wantW));
@@ -13951,6 +14283,21 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
             qd.fillRect({calR.top, calR.left, static_cast<int16_t>(calR.top + 3), calR.right}, QuickDraw::PAT_BLACK);
             qd.frameRect(calR);
         }
+    }
+    // For HTML5 <input type="time">, paint a crisp mini clock icon on the right side
+    if (kind == Kind::Time && w >= 48 && h >= 14) {
+        int cx = r.right - 10;
+        int cy = r.top + h / 2;
+        RGBColor ringCol = qd.colorMode() ? RGBColor{76, 86, 106} : RGBColor{0, 0, 0};
+        RGBColor handCol = qd.colorMode() ? RGBColor{26, 115, 232} : RGBColor{0, 0, 0};
+        for (int dy = -5; dy <= 5; ++dy) {
+            for (int dx = -5; dx <= 5; ++dx) {
+                int d2 = dx * dx + dy * dy;
+                if (d2 >= 16 && d2 <= 28) blendPixelFast(qd, saved.origin.h + cx + dx, saved.origin.v + cy + dy, ringCol, 255);
+            }
+        }
+        for (int k = 0; k <= 3; ++k) blendPixelFast(qd, saved.origin.h + cx, saved.origin.v + cy - k, handCol, 255);
+        for (int k = 0; k <= 2; ++k) blendPixelFast(qd, saved.origin.h + cx + k, saved.origin.v + cy, handCol, 255);
     }
     qd.state() = saved;
 }
@@ -22911,6 +23258,56 @@ static const char* kWebApiPolyfillJS = R"JS(
         this.value = String(cur);
       };
       el.stepDown = function(n) { this.stepUp(-((n === undefined) ? 1 : (Number(n) || 1))); };
+      if (upper === 'INPUT') {
+        Object.defineProperty(el, 'valueAsNumber', {
+          enumerable: true,
+          get: function() {
+            var t = String(this.type || this.attributes['type'] || '').toLowerCase();
+            var v = String(this.value || '');
+            if (t === 'date') {
+              var m = v.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+              if (!m) return NaN;
+              return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+            }
+            if (t === 'time') {
+              var tm = v.match(/^(\d{2}):(\d{2})(?::(\d{2}))?$/);
+              if (!tm) return NaN;
+              return (Number(tm[1]) * 3600 + Number(tm[2]) * 60 + Number(tm[3] || 0)) * 1000;
+            }
+            if (t === 'number' || t === 'range') return v === '' ? NaN : Number(v);
+            return NaN;
+          },
+          set: function(ms) {
+            var t = String(this.type || this.attributes['type'] || '').toLowerCase();
+            var n = Number(ms);
+            if (!isFinite(n)) { this.value = ''; return; }
+            if (t === 'date') {
+              var d = new Date(n);
+              var p2 = function(x) { return (x < 10 ? '0' : '') + x; };
+              this.value = d.getUTCFullYear() + '-' + p2(d.getUTCMonth() + 1) + '-' + p2(d.getUTCDate());
+            } else if (t === 'time') {
+              var totalSec = Math.floor(((n % 86400000) + 86400000) % 86400000 / 1000);
+              var hh = Math.floor(totalSec / 3600), mm = Math.floor((totalSec % 3600) / 60);
+              var p2t = function(x) { return (x < 10 ? '0' : '') + x; };
+              this.value = p2t(hh) + ':' + p2t(mm);
+            } else if (t === 'number' || t === 'range') {
+              this.value = String(n);
+            }
+          }
+        });
+        Object.defineProperty(el, 'valueAsDate', {
+          enumerable: true,
+          get: function() {
+            var n = this.valueAsNumber;
+            return isFinite(n) ? new Date(n) : null;
+          },
+          set: function(dt) {
+            if (dt === null || dt === undefined) { this.value = ''; return; }
+            var ms = (dt instanceof Date) ? dt.getTime() : Number(dt);
+            this.valueAsNumber = ms;
+          }
+        });
+      }
       if (upper === 'SELECT') {
         function __selOpts(sel) {
           var arr = [];
@@ -23093,6 +23490,35 @@ static const char* kWebApiPolyfillJS = R"JS(
         return allOk;
       };
       el.reportValidity = function() { return this.checkValidity(); };
+      el.reset = function() {
+        var ev = new g.Event('reset', { bubbles: true, cancelable: true });
+        this.dispatchEvent(ev);
+        if (ev.defaultPrevented) return;
+        var list = this.elements;
+        for (var i = 0; i < list.length; i++) {
+          var c = list[i];
+          if (c.tagName === 'BUTTON') continue;
+          var ct = String(c.type || '').toLowerCase();
+          if (ct === 'submit' || ct === 'reset' || ct === 'button') continue;
+          if (ct === 'checkbox' || ct === 'radio') {
+            c.checked = !!c.defaultChecked;
+          } else if (c.tagName === 'SELECT') {
+            c.selectedIndex = (typeof c.defaultSelectedIndex === 'number') ? c.defaultSelectedIndex : 0;
+          } else {
+            c.value = (c.defaultValue !== undefined) ? String(c.defaultValue)
+                    : ((c.attributes && c.attributes['value'] !== undefined) ? String(c.attributes['value']) : '');
+          }
+        }
+      };
+      el.requestSubmit = function(submitter) {
+        var noVal = !!(this.attributes && Object.prototype.hasOwnProperty.call(this.attributes, 'novalidate')) ||
+                    !!(submitter && submitter.attributes && Object.prototype.hasOwnProperty.call(submitter.attributes, 'formnovalidate'));
+        if (!noVal && !this.reportValidity()) return;
+        var ev = new g.Event('submit', { bubbles: true, cancelable: true });
+        ev.submitter = submitter || null;
+        this.dispatchEvent(ev);
+        if (!ev.defaultPrevented) this.__submitted = true;
+      };
     } else if (upper === 'TEMPLATE') {
       el.content = makeElement('#FRAGMENT');
       el.content.getElementById = function(id) { return querySubtree(el.content, '#' + String(id || ''), false); };
@@ -26583,6 +27009,184 @@ static const char* kWebApiPolyfillJS = R"JS(
       };
     }
 
+    // ===== ES2025 Iterator Helpers, scheduler.yield() & global reportError() =====
+    (function() {
+      function _getIter(obj) {
+        if (obj && typeof obj[Symbol.iterator] === 'function') return obj[Symbol.iterator]();
+        if (obj && typeof obj.next === 'function') return obj;
+        throw new TypeError('Value is not iterable or an iterator');
+      }
+      function _wrapIter(nextFn, retFn) {
+        var proto = (typeof g.Iterator === 'function' && g.Iterator.prototype) ? g.Iterator.prototype : Object.prototype;
+        var obj = Object.create(proto);
+        obj.next = nextFn;
+        obj.return = retFn || function() { return { value: undefined, done: true }; };
+        obj[Symbol.iterator] = function() { return this; };
+        return obj;
+      }
+      var _nativeIterProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+      function _IteratorCtor() {}
+      if (typeof g.Iterator !== 'function') {
+        _IteratorCtor.prototype = Object.create(_nativeIterProto || Object.prototype);
+        _IteratorCtor.prototype.constructor = _IteratorCtor;
+        _IteratorCtor.prototype[Symbol.iterator] = function() { return this; };
+        g.Iterator = _IteratorCtor;
+      }
+      if (typeof g.Iterator.from !== 'function') {
+        g.Iterator.from = function(obj) {
+          var it = _getIter(obj);
+          if (typeof it.map === 'function' && typeof it.toArray === 'function') return it;
+          if (typeof g.Iterator === 'function' && it instanceof g.Iterator) return it;
+          return _wrapIter(
+            function() { return it.next(); },
+            function() { return (typeof it.return === 'function') ? it.return() : { value: undefined, done: true }; }
+          );
+        };
+      }
+      var targets = [];
+      if (_nativeIterProto) targets.push(_nativeIterProto);
+      if (g.Iterator && g.Iterator.prototype && targets.indexOf(g.Iterator.prototype) < 0) targets.push(g.Iterator.prototype);
+      var helpers = {
+        map: function(fn) {
+          if (typeof fn !== 'function') throw new TypeError('Iterator.map expects a function');
+          var src = this, idx = 0;
+          return _wrapIter(function() {
+            var r = src.next();
+            if (r.done) return { value: undefined, done: true };
+            return { value: fn(r.value, idx++), done: false };
+          });
+        },
+        filter: function(pred) {
+          if (typeof pred !== 'function') throw new TypeError('Iterator.filter expects a function');
+          var src = this, idx = 0;
+          return _wrapIter(function() {
+            while (true) {
+              var r = src.next();
+              if (r.done) return { value: undefined, done: true };
+              if (pred(r.value, idx++)) return { value: r.value, done: false };
+            }
+          });
+        },
+        take: function(limit) {
+          var rem = Number(limit);
+          if (isNaN(rem) || rem < 0) throw new RangeError('Iterator.take expects a non-negative number');
+          var src = this;
+          return _wrapIter(function() {
+            if (rem <= 0) return { value: undefined, done: true };
+            rem--;
+            return src.next();
+          });
+        },
+        drop: function(count) {
+          var rem = Number(count);
+          if (isNaN(rem) || rem < 0) throw new RangeError('Iterator.drop expects a non-negative number');
+          var src = this;
+          return _wrapIter(function() {
+            while (rem > 0) {
+              var skip = src.next();
+              if (skip.done) return { value: undefined, done: true };
+              rem--;
+            }
+            return src.next();
+          });
+        },
+        flatMap: function(fn) {
+          if (typeof fn !== 'function') throw new TypeError('Iterator.flatMap expects a function');
+          var src = this, idx = 0, inner = null;
+          return _wrapIter(function() {
+            while (true) {
+              if (inner) {
+                var ir = inner.next();
+                if (!ir.done) return { value: ir.value, done: false };
+                inner = null;
+              }
+              var r = src.next();
+              if (r.done) return { value: undefined, done: true };
+              inner = _getIter(fn(r.value, idx++));
+            }
+          });
+        },
+        reduce: function(fn, init) {
+          if (typeof fn !== 'function') throw new TypeError('Iterator.reduce expects a function');
+          var hasInit = arguments.length >= 2, acc = init, idx = 0;
+          while (true) {
+            var r = this.next();
+            if (r.done) break;
+            if (!hasInit) { acc = r.value; hasInit = true; idx++; continue; }
+            acc = fn(acc, r.value, idx++);
+          }
+          if (!hasInit) throw new TypeError('Reduce of empty iterator with no initial value');
+          return acc;
+        },
+        toArray: function() {
+          var out = [];
+          while (true) {
+            var r = this.next();
+            if (r.done) break;
+            out.push(r.value);
+          }
+          return out;
+        },
+        forEach: function(fn) {
+          if (typeof fn !== 'function') throw new TypeError('Iterator.forEach expects a function');
+          var idx = 0;
+          while (true) {
+            var r = this.next();
+            if (r.done) break;
+            fn(r.value, idx++);
+          }
+        },
+        some: function(pred) {
+          var idx = 0;
+          while (true) {
+            var r = this.next();
+            if (r.done) return false;
+            if (pred(r.value, idx++)) return true;
+          }
+        },
+        every: function(pred) {
+          var idx = 0;
+          while (true) {
+            var r = this.next();
+            if (r.done) return true;
+            if (!pred(r.value, idx++)) return false;
+          }
+        },
+        find: function(pred) {
+          var idx = 0;
+          while (true) {
+            var r = this.next();
+            if (r.done) return undefined;
+            if (pred(r.value, idx++)) return r.value;
+          }
+        }
+      };
+      targets.forEach(function(proto) {
+        Object.keys(helpers).forEach(function(k) {
+          if (k === 'take' || k === 'drop' || typeof proto[k] !== 'function') proto[k] = helpers[k];
+        });
+      });
+    })();
+    if (!g.scheduler) {
+      g.scheduler = {
+        yield: function() { return Promise.resolve(); },
+        postTask: function(cb) {
+          return new Promise(function(res, rej) {
+            g.setTimeout(function() { try { res(cb()); } catch (e) { rej(e); } }, 0);
+          });
+        }
+      };
+    }
+    if (typeof g.reportError !== 'function') {
+      g.reportError = function(err) {
+        var ev = new g.Event('error', { bubbles: false, cancelable: true });
+        ev.error = err;
+        ev.message = (err && err.message) ? String(err.message) : String(err);
+        if (g.dispatchEvent) g.dispatchEvent(ev);
+        if (g.console && typeof g.console.error === 'function') g.console.error('[reportError] ' + ev.message);
+      };
+    }
+
     // ===== Clean-Room Web Audio API =====
     function _fftRadix2(re, im) {
       var n = re.length;
@@ -27493,7 +28097,11 @@ static const char* kWebApiPolyfillJS = R"JS(
       if (rawInnerHtml) el.__lightDomHtml = String(rawInnerHtml);
       if (textVal) { el.textContent = String(textVal); el.__dirtyText = false; el.__dirtyHtml = false; }
     }
-    if (valueVal !== '' && valueVal !== undefined && valueVal !== null) { el.value = String(valueVal); el.__dirtyValue = false; el.__dirtyInputValue = false; }
+    if (valueVal !== '' && valueVal !== undefined && valueVal !== null) {
+      el.value = String(valueVal);
+      if (el.tagName !== 'OUTPUT') el.defaultValue = String(valueVal);
+      el.__dirtyValue = false; el.__dirtyInputValue = false;
+    }
     if (maxVal !== '' && maxVal !== undefined && maxVal !== null) { el.max = Number(maxVal); el.__dirtyMax = false; }
     if (hrefVal) { el.href = String(hrefVal); el.attributes['href'] = el.href; el.__dirtyHref = false; }
     if (isOpen) { el.__suppressToggleEvent = true; el.open = true; el.__suppressToggleEvent = false; el.attributes['open'] = ''; el.__dirtyOpen = false; }
@@ -29957,7 +30565,7 @@ std::string WebEngine::builtinVersionHtml(const MacWebBuildInfo& info) {
         + proxyRow +
         "<tr><th>Widget framework</th><td>" + escapeHtml(info.activeWidgetBackend) + "</td></tr>"
         "<tr><th>Target</th><td>" + escapeHtml(info.targetArch) + "</td></tr>"
-        "<tr><th>Engine</th><td>litehtml (CSS Grid/Flex/var/calc/SVG) + QuickJS + stb_truetype + WebP + HTML5 Media</td></tr>"
+        "<tr><th>Engine</th><td>litehtml (CSS Grid/Flex/var/calc/:has()/@counter-style/line-clamp/SVG) + QuickJS (ES2025, Web Audio, Canvas2D, WebVTT, Intl) + stb_truetype + WebP</td></tr>"
         "</table>"
         "<h2>Which version am I running?</h2>"
         "<ul>"
@@ -36179,7 +36787,16 @@ std::string WebEngine::selectedText() const {
     if (!hasTextSelection() || !container_) return {};
     if (container_->selectAllActive && doc_ && doc_->root()) {
         std::string full = extractVisibleDocumentText(doc_, jsEnabled_ && !jsFallbackActive_);
-        if (!full.empty()) return full;
+        if (!full.empty()) {
+            std::string cleaned;
+            cleaned.reserve(full.size());
+            for (size_t i = 0; i < full.size(); ++i) {
+                if (i + 1 < full.size() && static_cast<unsigned char>(full[i]) == 0xC2 &&
+                    static_cast<unsigned char>(full[i + 1]) == 0xAD) { ++i; continue; }
+                cleaned.push_back(full[i]);
+            }
+            return cleaned;
+        }
     }
     const auto& runs = container_->textRuns;
     if (runs.empty()) return {};

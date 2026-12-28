@@ -676,6 +676,15 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     desktop_.setSimpleTextVoiceByName(cfg.defaultVoice);
     desktop_.setSpeechRateWpm(cfg.speechRate);
     desktop_.setSpeakAlertsEnabled(cfg.speakAlerts);
+    // [accessibility] Easy Access & CloseView 2x magnifier
+    desktop_.setStickyKeysEnabled(cfg.stickyKeys);
+    desktop_.setSlowKeysEnabled(cfg.slowKeys);
+    desktop_.setMouseKeysEnabled(cfg.mouseKeys);
+    desktop_.setCloseView2xEnabled(cfg.closeView2x);
+    // [applemenu] Apple Menu Options submenus & recent limits
+    desktop_.setAppleSubmenusEnabled(cfg.appleSubmenus);
+    desktop_.setRecentAppsMax(cfg.recentAppsMax);
+    desktop_.setRecentDocsMax(cfg.recentDocsMax);
     desktop_.reset(opts_.fastBoot);
     lastAlertVolume_ = desktop_.alertVolume();
     // Classic Mac Screen Saver preferences ([screensaver] in classicmac.ini; defaults when absent)
@@ -739,6 +748,8 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
             launchBuiltinPPCDemo("plasma-ppc");
         } else if (opts_.runDemo == "particles-ppc" || opts_.runDemo == "particles") {
             launchBuiltinPPCDemo("particles-ppc");
+        } else if (opts_.runDemo == "maze3d-ppc" || opts_.runDemo == "maze-ppc" || opts_.runDemo == "maze3d") {
+            launchBuiltinPPCDemo("maze3d-ppc");
         } else {
             desktop_.launchBuiltin68kApp(opts_.runDemo);
         }
@@ -1372,6 +1383,13 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     cfg.defaultVoice = MacDesktop::speechVoiceName(desktop_.simpleTextVoice());
     cfg.speechRate = desktop_.speechRateWpm();
     cfg.speakAlerts = desktop_.speakAlertsEnabled();
+    cfg.stickyKeys = desktop_.stickyKeysEnabled();
+    cfg.slowKeys = desktop_.slowKeysEnabled();
+    cfg.mouseKeys = desktop_.mouseKeysEnabled();
+    cfg.closeView2x = desktop_.closeView2xEnabled();
+    cfg.appleSubmenus = desktop_.appleSubmenusEnabled();
+    cfg.recentAppsMax = desktop_.recentAppsMax();
+    cfg.recentDocsMax = desktop_.recentDocsMax();
 
     if (cfg.saveToFile(configPath_)) {
         if (showNotice) alertMsg_ = "Saved settings to " + configPath_;
@@ -2015,6 +2033,7 @@ void ClassicMacApp::renderMainMenuBar() {
             if (ImGui::MenuItem("3D Solid (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("cube3d-ppc"); }
             if (ImGui::MenuItem("Plasma & Fire (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("plasma-ppc"); }
             if (ImGui::MenuItem("Particle Physics (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("particles-ppc"); }
+            if (ImGui::MenuItem("3D Maze (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("maze3d-ppc"); }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Launch 68k Demo")) {
@@ -2846,6 +2865,8 @@ void ClassicMacApp::renderDebuggerWindow() {
             if (ImGui::SmallButton("Plasma (PPC)"))     { cpuPaused_ = false; launchBuiltinPPCDemo("plasma-ppc"); }
             ImGui::SameLine();
             if (ImGui::SmallButton("Particles (PPC)"))  { cpuPaused_ = false; launchBuiltinPPCDemo("particles-ppc"); }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("3D Maze (PPC)"))    { cpuPaused_ = false; launchBuiltinPPCDemo("maze3d-ppc"); }
             ImGui::Separator();
 
             // Execution Control Toolbar

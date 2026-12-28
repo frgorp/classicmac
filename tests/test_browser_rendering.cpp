@@ -5866,3 +5866,131 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint22) {
     web.navigate("https://smoke22.classic.example/#dest", true);
     EXPECT_GT(web.scrollY(), 0);
 }
+
+TEST_F(BrowserRenderingFixture, CssLineClampPixelatedImageSoftHyphenAndTextAlignLast) {
+    mac::WebEngine web(qd);
+    // 2x2 pixel-art sprite: TL=red, TR=green, BL=blue, BR=white (rendered 40x40 pixelated vs smooth)
+    const std::string spritePng =
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8z8DAwMDAwMD4////fwAJAQM/x0xM6AAAAABJRU5ErkJggg==";
+    web.loadHtml("https://classic.example/s23-css",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; color:#0f172a; font-family:monospace; font-size:12px; }"
+        ".clamp { width:120px; -webkit-line-clamp:2; line-clamp:2; overflow:hidden; }"
+        ".px { image-rendering: pixelated; width:40px; height:40px; display:inline-block; }"
+        ".al { width:200px; text-align-last: right; }"
+        "</style></head><body>"
+        "<div class='clamp'>This is a very long multi-line paragraph that must be truncated cleanly with an ellipsis marker after roughly two lines.</div>"
+        "<img class='px' src='" + spritePng + "' width='40' height='40'>"
+        "<div class='al'>RightLast</div>"
+        "<div id='shy'>Super\xC2\xAD""cali</div>"
+        "</body></html>", true);
+    web.render(vp, false);
+    web.selectAllText();
+    std::string txt = web.selectedText();
+    EXPECT_NE(txt.find("\xE2\x80\xA6"), std::string::npos);
+    // Verify nearest-neighbor pixelated scaling keeps sharp edge (no blurry blend right at x=18 vs x=22)
+    auto leftPx = readRGB(qd, 18, 42);
+    auto rightPx = readRGB(qd, 22, 42);
+    // Both must be crisp (either saturated red or bright cyan/green/white, NOT mid-blended gray)
+    EXPECT_TRUE(leftPx.r > 200 || leftPx.g > 200 || leftPx.b > 200);
+    EXPECT_TRUE(rightPx.r > 200 || rightPx.g > 200 || rightPx.b > 200);
+    // Verify soft hyphen stripped cleanly in rendered text runs (no \xC2\xAD box)
+    EXPECT_EQ(txt.find("\xC2\xAD"), std::string::npos);
+}
+
+TEST_F(BrowserRenderingFixture, DateTimeInputsDatalistAndFormResetRequestSubmit) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s23-forms",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; }"
+        "input { display:block; margin:4px 0; }"
+        "</style></head><body>"
+        "<form id='f'>"
+        "<input id='d' type='date' value='2026-12-28'>"
+        "<input id='t' type='time' value='14:30'>"
+        "<input id='dl' list='browsers' value='Mac'>"
+        "<datalist id='browsers'><option value='MacWeb'><option value='Mosaic'><option value='Netscape'></datalist>"
+        "</form>"
+        "<script>"
+        "var d = document.getElementById('d'), t = document.getElementById('t'), f = document.getElementById('f');"
+        "var dMs = d.valueAsNumber, tMs = t.valueAsNumber;"
+        "var dYear = d.valueAsDate.getUTCFullYear();"
+        "d.valueAsNumber = Date.UTC(2027, 0, 15);"
+        "t.valueAsNumber = (9 * 3600 + 5 * 60) * 1000;"
+        "var evLog = [];"
+        "f.addEventListener('reset', function() { evLog.push('reset'); });"
+        "f.addEventListener('submit', function(e) { e.preventDefault(); evLog.push('submit'); });"
+        "f.requestSubmit();"
+        "f.reset();"
+        "window.out = [dMs === Date.UTC(2026, 11, 28), dYear, tMs === (14 * 3600 + 30 * 60) * 1000, d.value, t.value, evLog.join(',')].join('|');"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.out"), "true|2026|true|2026-12-28|14:30|submit,reset");
+}
+
+TEST_F(BrowserRenderingFixture, Es2025IteratorHelpersChainAndLazyEvaluation) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s23-iter",
+        "<!DOCTYPE html><html><body><script>"
+        "var steps = 0;"
+        "function* nats() { var i = 1; while (true) { steps++; yield i++; } }"
+        "var first3EvenSq = nats()"
+        "  .filter(function(n) { return n % 2 === 0; })"
+        "  .map(function(n) { return n * n; })"
+        "  .take(3)"
+        "  .toArray();"
+        "var fromSet = Iterator.from(new Set([1, 2, 3, 4])).drop(1).take(2).toArray();"
+        "var flat = Iterator.from([1, 2, 3]).flatMap(function(x) { return [x, x * 10]; }).toArray();"
+        "var sum = [1, 2, 3, 4].values().reduce(function(a, b) { return a + b; }, 0);"
+        "window.out = ["
+        "  first3EvenSq.join(','), steps,"
+        "  fromSet.join(','), flat.join(','), sum,"
+        "  [2, 4, 6].values().every(function(x){ return x % 2 === 0; }),"
+        "  [1, 3, 5].values().some(function(x){ return x === 3; }),"
+        "  [1, 4, 9].values().find(function(x){ return x > 3; })"
+        "].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.out"), "4,16,36|6|2,3|1,10,2,20,3,30|10|true|true|4");
+}
+
+TEST_F(BrowserRenderingFixture, CryptoRandomUuidSchedulerYieldAndReportError) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s23-platform",
+        "<!DOCTYPE html><html><body><script>"
+        "var u1 = crypto.randomUUID(), u2 = crypto.randomUUID();"
+        "var re = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;"
+        "window.errMsg = ''; window.yieldOk = false;"
+        "window.addEventListener('error', function(e) { window.errMsg = e.message; });"
+        "reportError(new Error('boom23'));"
+        "scheduler.yield().then(function() { window.yieldOk = true; });"
+        "window.uuidOk = re.test(u1) && re.test(u2) && u1 !== u2;"
+        "</script></body></html>", true);
+    for (int i = 0; i < 4 && web.evalConsole("window.yieldOk") != "true"; ++i) web.poll();
+    EXPECT_EQ(web.evalConsole("window.uuidOk"), "true");
+    EXPECT_EQ(web.evalConsole("window.yieldOk"), "true");
+    EXPECT_EQ(web.evalConsole("window.errMsg"), "boom23");
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint23) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://smoke23.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        ".panel { width:120px; height:24px; background:#e2e8f0; }"
+        ".panel:has(.flag) { background:#22c55e; }"
+        ".clamp { width:120px; line-clamp:2; }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<div class='panel'><span class='flag'>OK</span></div>"
+        "<div class='clamp'>One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen.</div>"
+        "<form action='/search'><textarea rows='1' name='q'>mac</textarea></form>"
+        "<div style='height:480px;'></div><h2 id='dest'>Dest</h2>"
+        "<script>"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 80, 8, 115, 20, 0x22, 0xc5, 0x5e, 14));
+    EXPECT_GT(web.findFragmentY("dest"), 420);
+    web.navigate("https://smoke23.classic.example/#dest", true);
+    EXPECT_GT(web.scrollY(), 0);
+}

@@ -890,4 +890,10 @@ bool buildPlasmaPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
 // 4 modes (Galaxy, Fountain, Attractor, Fireworks), T trails, G gravity flip, Space pause, click-drag.
 bool buildParticlesPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
+// Built-in genuine 32-bit Big-Endian PowerPC 3D Textured Maze Raycaster (PPC):
+// Wolf3D-style DDA raycaster with 4 procedural 16x16 wall textures (Red Brick, Stone Ashlar,
+// Blue Tech Panel, Gold Exit Portal), N/S vs E/W lighting + depth fog, twilight ceiling & floor,
+// live corner 2D minimap (M toggle), Auto-Pilot explorer (A), 3 maze maps (1-3), WASD/Arrows.
+bool buildMaze3DPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+
 } // namespace mac

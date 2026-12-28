@@ -293,7 +293,9 @@ void Toolbox::reset() {
     ldefDepth_ = 0;
     ldefReturned_ = false;
     fScaleDisable_ = false;
+    fractEnable_ = false;
     fmOutPtr_ = 0;
+    widthTabHandle_ = 0;
     scrapHandle_ = 0;
     scrapNamePtr_ = 0;
     aeHandlers_.clear();
@@ -557,7 +559,9 @@ void Toolbox::stopApplication() {
     ldefDepth_ = 0;
     ldefReturned_ = false;
     fScaleDisable_ = false;
+    fractEnable_ = false;
     fmOutPtr_ = 0;
+    widthTabHandle_ = 0;
     scrapHandle_ = 0;
     scrapNamePtr_ = 0;
     aeHandlers_.clear();
@@ -876,13 +880,23 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA854:
         case 0xA855: return "_ShieldCursor";
         case 0xA856: return "_ObscureCursor";
+        case 0xA858: return "_BitAnd";
+        case 0xA859: return "_BitXor";
+        case 0xA85A: return "_BitNot";
+        case 0xA85B: return "_BitOr";
+        case 0xA85C: return "_BitShift";
+        case 0xA85D: return "_BitTst";
+        case 0xA85E: return "_BitSet";
+        case 0xA85F: return "_BitClr";
         case 0xA861: return "_Random";
         case 0xA862: return "_ForeColor";
         case 0xA863: return "_BackColor";
         case 0xA865: return "_GetPixel";
+        case 0xA814: return "_SetFractEnable";
         case 0xA82A: return "_ComponentDispatch";
         case 0xA82E: return "_Pack12";
         case 0xA834: return "_SetFScaleDisable";
+        case 0xA835: return "_FontMetrics";
         case 0xA836: return "_GetMaskTable";
         case 0xA837: return "_MeasureText";
         case 0xA838: return "_CalcMask";
@@ -6502,10 +6516,42 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             fScaleDisable_ = false;
             mem_.write8(0x0A63, 0); // FScaleDisable low-mem
             return true;
+        case 0xA814: { // _SetFractEnable(fractEnable: Boolean)
+            uint16_t flag = cpu_.pop16();
+            fractEnable_ = ((flag & 0xFF00u) != 0) || ((flag & 0x00FFu) != 0);
+            mem_.write8(0x0BF4, fractEnable_ ? 1 : 0); // FractEnable low-mem global
+            return true;
+        }
         case 0xA834: { // _SetFScaleDisable(fscaleDisable: Boolean)
             uint16_t flag = cpu_.pop16();
             fScaleDisable_ = ((flag & 0xFF00u) != 0) || ((flag & 0x00FFu) != 0);
             mem_.write8(0x0A63, fScaleDisable_ ? 1 : 0);
+            return true;
+        }
+        case 0xA835: { // _FontMetrics(theMetrics: FMetricRecPtr)
+            uint32_t mPtr = cpu_.pop32() & 0x00FFFFFFu;
+            syncQuickDrawFromPort(currentPort_);
+            if (mPtr && mPtr + 20u <= RAM_SIZE) {
+                int16_t asc = 0, desc = 0, widMax = 0, lead = 0;
+                computeFontInfo(qd_.state().txFont, qd_.state().txSize, qd_.state().txFace,
+                                asc, desc, widMax, lead);
+                if (!widthTabHandle_) widthTabHandle_ = mem_.newHandle(256u * 4u, true);
+                if (widthTabHandle_) {
+                    uint32_t wp = mem_.derefHandle(widthTabHandle_);
+                    if (wp && wp + 256u * 4u <= RAM_SIZE) {
+                        for (uint32_t ch = 0; ch < 256u; ++ch) {
+                            int cw = measureCharWidth(qd_.state().txFont, qd_.state().txSize,
+                                                      qd_.state().txFace, static_cast<uint8_t>(ch));
+                            mem_.write32(wp + ch * 4u, static_cast<uint32_t>(cw) << 16); // Fixed 16.16
+                        }
+                    }
+                }
+                mem_.write32(mPtr + 0,  static_cast<uint32_t>(asc) << 16);
+                mem_.write32(mPtr + 4,  static_cast<uint32_t>(desc) << 16);
+                mem_.write32(mPtr + 8,  static_cast<uint32_t>(lead) << 16);
+                mem_.write32(mPtr + 12, static_cast<uint32_t>(widMax) << 16);
+                mem_.write32(mPtr + 16, widthTabHandle_);
+            }
             return true;
         }
         case 0xA8FF: { // _GetFName / GetFontName(fnum: int16, VAR name: Str255)
@@ -11191,10 +11237,52 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
             mem_.write32(cpu_.a[7], static_cast<uint32_t>(fixmath::fix2Long(x)));
             return true;
         }
-        case 0xA96E: // _Dequeue(A0=qElem, A1=qHdr) -> D0 (register-based!)
-        case 0xA96F: // _Enqueue(A0=qElem, A1=qHdr) (register-based!)
+        case 0xA96F: { // _Enqueue(A0=qElem, A1=qHdr) (register-based!)
+            uint32_t elem = cpu_.a[0] & 0x00FFFFFFu;
+            uint32_t hdr  = cpu_.a[1] & 0x00FFFFFFu;
+            if (elem && hdr && elem + 4u <= RAM_SIZE && hdr + 10u <= RAM_SIZE) {
+                mem_.write32(elem + 0, 0); // qLink = nil
+                uint32_t head = mem_.read32(hdr + 2) & 0x00FFFFFFu;
+                uint32_t tail = mem_.read32(hdr + 6) & 0x00FFFFFFu;
+                if (head == 0) {
+                    mem_.write32(hdr + 2, elem);
+                    mem_.write32(hdr + 6, elem);
+                } else if (tail && tail + 4u <= RAM_SIZE) {
+                    mem_.write32(tail + 0, elem);
+                    mem_.write32(hdr + 6, elem);
+                }
+            }
             cpu_.d[0] = 0;
+            cpu_.setNZ(0, 2);
             return true;
+        }
+        case 0xA96E: { // _Dequeue(A0=qElem, A1=qHdr) -> D0=OSErr (register-based!)
+            uint32_t elem = cpu_.a[0] & 0x00FFFFFFu;
+            uint32_t hdr  = cpu_.a[1] & 0x00FFFFFFu;
+            int16_t err = -1; // qErr
+            if (elem && hdr && hdr + 10u <= RAM_SIZE) {
+                uint32_t prev = 0;
+                uint32_t cur  = mem_.read32(hdr + 2) & 0x00FFFFFFu;
+                int guard = 0;
+                while (cur && cur + 4u <= RAM_SIZE && guard++ < 1024) {
+                    uint32_t next = mem_.read32(cur + 0) & 0x00FFFFFFu;
+                    if (cur == elem) {
+                        if (prev == 0) mem_.write32(hdr + 2, next);
+                        else mem_.write32(prev + 0, next);
+                        uint32_t tail = mem_.read32(hdr + 6) & 0x00FFFFFFu;
+                        if (tail == elem) mem_.write32(hdr + 6, prev);
+                        mem_.write32(elem + 0, 0);
+                        err = 0;
+                        break;
+                    }
+                    prev = cur;
+                    cur = next;
+                }
+            }
+            cpu_.d[0] = static_cast<uint32_t>(static_cast<uint16_t>(err));
+            cpu_.setNZ(cpu_.d[0], 2);
+            return true;
+        }
         case 0xA9B6: // _SystemEdit(editCmd) -> Boolean (authentic trap number!)
         case 0xA9C2: { cpu_.pop16(); mem_.write16(cpu_.a[7], 0); return true; } // _SysEdit(editCmd) -> Boolean
         case 0xA9C6: { // _Secs2Date(D0=secs, A0=DateTimeRec*)
@@ -13089,6 +13177,8 @@ void Toolbox::initBuiltinComponents() {
                "ClassicMac Color Picker", "Mac OS 7.5.5 Standard Color Picker");
     addBuiltin(fourCC("imdc"), fourCC("raw "), fourCC("appl"), 0x00020000,
                "QuickDraw Raw Codec", "ClassicMac QuickDraw Image Decompressor");
+    addBuiltin(fourCC("imco"), fourCC("raw "), fourCC("appl"), 0x00020000,
+               "QuickDraw Raw Compressor", "ClassicMac QuickDraw Image Compressor");
     addBuiltin(fourCC("ttsc"), fourCC("gala"), fourCC("appl"), 0x00010500,
                "MacinTalk", "Mac OS 7.5.5 MacinTalk Speech Synthesizer");
 }

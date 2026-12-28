@@ -69,7 +69,10 @@ enum class DeskWinKind {
     StartupItems,      // Mac OS 7.5.5 Startup Items auto-launch manager
     ColorCP,           // Mac OS 7.5.5 Color control panel (highlight & window tint)
     DesktopPatterns,   // Mac OS 7.5.5 Desktop Patterns Gallery (12 color 8x8 tileable patterns)
-    SpeechCP           // Mac OS 7.5.5 Speech control panel (PlainTalk voice, rate, talking alerts)
+    SpeechCP,          // Mac OS 7.5.5 Speech control panel (PlainTalk voice, rate, talking alerts)
+    AppleMenuOpt,      // Mac OS 7.5.5 Apple Menu Options control panel (submenus & recent limits)
+    EasyAccessCP,      // Mac OS 7.5.5 Easy Access control panel (Sticky/Slow/Mouse Keys & CloseView 2x)
+    FontSuitcase       // Classic Mac Font Suitcase specimen viewer
 };
 
 struct PrintJobInfo {
@@ -899,6 +902,36 @@ public:
     bool testSpeechVoice();
     int spokenAlertCount() const { return spokenAlertCount_; }
 
+    // Mac OS 7.5.5 Apple Menu Options Control Panel
+    void openAppleMenuOptions();
+    bool appleSubmenusEnabled() const { return appleSubmenus_; }
+    void setAppleSubmenusEnabled(bool on);
+    int recentAppsMax() const { return recentAppsMax_; }
+    void setRecentAppsMax(int maxItems);
+    int recentDocsMax() const { return recentDocsMax_; }
+    void setRecentDocsMax(int maxItems);
+
+    // Mac OS 7.5.5 Easy Access Control Panel & CloseView 2x Magnifier
+    void openEasyAccessPanel();
+    bool stickyKeysEnabled() const { return stickyKeys_; }
+    void setStickyKeysEnabled(bool on);
+    bool isStickyShiftLatched() const { return stickyShiftLatched_; }
+    bool isStickyCmdLatched() const { return stickyCmdLatched_; }
+    bool slowKeysEnabled() const { return slowKeys_; }
+    void setSlowKeysEnabled(bool on) { slowKeys_ = on; dirty_ = true; }
+    bool mouseKeysEnabled() const { return mouseKeys_; }
+    void setMouseKeysEnabled(bool on) { mouseKeys_ = on; dirty_ = true; }
+    bool closeView2xEnabled() const { return closeView2x_; }
+    void setCloseView2xEnabled(bool on) { closeView2x_ = on; dirty_ = true; }
+    MacPoint mousePos() const { return mousePos_; }
+
+    // Classic Mac Font Suitcase Specimen Viewer
+    void openFontSuitcase();
+    static constexpr int fontSuitcaseCount() { return 7; }
+    int fontSuitcaseSelectedIndex() const { return fontSuitcaseSel_; }
+    void setFontSuitcaseSelectedIndex(int idx);
+    static const char* fontSuitcaseNameAt(int idx);
+
     // Mac OS 7.5.5 Color Control Panel (Highlight & Window tint + WindowShade sound toggle)
     void openColorPanel();
     const std::string& highlightColorName() const { return highlightColorName_; }
@@ -1318,6 +1351,24 @@ private:
     bool speakAlerts_ = false;
     bool dragSpeechRateSlider_ = false;
     int spokenAlertCount_ = 0;
+
+    // Apple Menu Options control panel state
+    bool appleSubmenus_ = true;
+    int recentAppsMax_ = 8; // Preserves historical MRU=8 default; configurable 5..20
+    int recentDocsMax_ = 8;
+
+    // Easy Access & CloseView 2x state
+    bool stickyKeys_ = false;
+    bool stickyShiftLatched_ = false;
+    bool stickyCmdLatched_ = false;
+    bool slowKeys_ = false;
+    int slowKeysCooldown_ = 0;
+    uint8_t slowKeysLastCode_ = 0;
+    bool mouseKeys_ = false;
+    bool closeView2x_ = false;
+
+    // Font Suitcase viewer state
+    int fontSuitcaseSel_ = 0;
     bool webHistoryOpen_ = false;
     int webHistoryHover_ = -1;
     std::string lastPPCRequest_;
@@ -1609,6 +1660,13 @@ private:
     void renderSpeechPanel(const DeskWindow& w);
     void handleSpeechPanelClick(const DeskWindow& w, int lx, int ly);
     void updateSpeechRateSliderAt(int lx);
+    void renderAppleMenuOptions(const DeskWindow& w);
+    void handleAppleMenuOptionsClick(const DeskWindow& w, int lx, int ly);
+    void renderEasyAccessPanel(const DeskWindow& w);
+    void handleEasyAccessPanelClick(const DeskWindow& w, int lx, int ly);
+    void renderFontSuitcase(const DeskWindow& w);
+    void handleFontSuitcaseClick(const DeskWindow& w, int lx, int ly);
+    void renderCloseViewLens();
     bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);
     void renderScreenSaverCP(const DeskWindow& w);

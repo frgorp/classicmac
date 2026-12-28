@@ -8350,5 +8350,317 @@ TEST(PPCToolboxTest, PPCStripAddressAndTranslate24To32CFM) {
     EXPECT_TRUE(tb.missingImports().empty());
 }
 
+TEST(PPCToolboxTest, Maze3DPPCDemoRaycasterTexturesMinimapAndAutoPilot) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("maze3d-ppc", err)) << err;
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_EQ(tb.currentAppName(), "3D Maze Explorer (PPC)");
+
+    std::vector<uint8_t> rgb(640 * 480 * 3);
+    auto hashView = [&]() -> uint64_t {
+        qd.renderIndexedToRGB(rgb.data());
+        uint64_t h = 14695981039346656037ULL;
+        for (int y = 60; y < 440; y += 2) {
+            for (int x = 32; x < 608; x += 2) {
+                size_t i = static_cast<size_t>(y * 640 + x) * 3;
+                h = (h ^ rgb[i]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 1]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 2]) * 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    auto tickN = [&](int n) {
+        for (int i = 0; i < n; ++i) tb.tickFrame(5000000u);
+    };
+
+    tickN(4);
+    uint64_t hStart = hashView();
+    // Auto-pilot is ON by default; stepping advances/turns the camera
+    tickN(12);
+    uint64_t hAuto = hashView();
+    EXPECT_NE(hAuto, hStart);
+
+    // Switch to Map 2 (Tech Base) and Map 3 (Vault)
+    tb.postKeyDown('2', 0x13, 0); tickN(3);
+    uint64_t hTech = hashView();
+    EXPECT_NE(hTech, hAuto);
+
+    tb.postKeyDown('3', 0x14, 0); tickN(3);
+    uint64_t hVault = hashView();
+    EXPECT_NE(hVault, hTech);
+
+    // Toggle minimap off ('m')
+    tb.postKeyDown('m', 0x2E, 0); tickN(2);
+    uint64_t hNoMap = hashView();
+    EXPECT_NE(hNoMap, hVault);
+
+    // Toggle auto-pilot off ('a') and test manual rotation & forward step
+    tb.postKeyDown('a', 0x00, 0); tickN(2);
+    uint64_t hManual0 = hashView();
+    tb.postKeyDown('l', 0x25, 0); tickN(2);
+    tb.postKeyDown('w', 0x0D, 0); tickN(2);
+    EXPECT_NE(hashView(), hManual0);
+
+    tb.postKeyDown('q', 0x0C, 0); tickN(2);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCNonRectRegionSetAlgebraAndTransformsCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto ptArg = [](int16_t v, int16_t h) -> uint32_t {
+        return (static_cast<uint32_t>(static_cast<uint16_t>(v)) << 16) |
+               static_cast<uint32_t>(static_cast<uint16_t>(h));
+    };
+
+    call("InitGraf", {tb.qdGlobalsAddr() + 202u});
+    call("InitWindows", {});
+    uint32_t rP = mem.newPtr(16u, true), srcR = mem.newPtr(8u, true), dstR = mem.newPtr(8u, true);
+    uint32_t tP = mem.newPtr(16u, true);
+    mem.writeRect(rP, {0, 0, 200, 200});
+    mem.writePString(tP, "Rgn");
+    uint32_t win = call("NewCWindow", {0u, rP, tP, 1u, 0u, 0xFFFFFFFFu, 0u, 0u});
+    call("SetPort", {win});
+
+    uint32_t rgnA = call("NewRgn", {});
+    uint32_t rgnB = call("NewRgn", {});
+    uint32_t rgnC = call("NewRgn", {});
+    uint32_t rgnD = call("NewRgn", {});
+    ASSERT_NE(rgnA, 0u);
+
+    // Build L-shaped non-rectangular region: (0,0)-(60,60) U (0,60)-(20,100) via OpenRgn/CloseRgn
+    // (Using adjacent non-overlapping rects because QuickDraw OpenRgn uses XOR inversion edges.)
+    call("OpenRgn", {});
+    mem.writeRect(rP, {0, 0, 60, 60});
+    call("FrameRect", {rP});
+    mem.writeRect(rP, {0, 60, 20, 100});
+    call("FrameRect", {rP});
+    call("CloseRgn", {rgnA});
+
+    EXPECT_FALSE(call("EmptyRgn", {rgnA}) & 0xFFu);
+    EXPECT_TRUE(call("PtInRgn", {ptArg(10, 85), rgnA}) & 0xFFu);
+    EXPECT_FALSE(call("PtInRgn", {ptArg(40, 85), rgnA}) & 0xFFu);
+    EXPECT_TRUE(call("PtInRgn", {ptArg(40, 30), rgnA}) & 0xFFu);
+
+    // Build inner hole (20,20)-(40,40) and subtract to create a donut/notched L-shape
+    call("SetRectRgn", {rgnB, 20u, 20u, 40u, 40u});
+    call("DiffRgn", {rgnA, rgnB, rgnC});
+    EXPECT_FALSE(call("PtInRgn", {ptArg(30, 30), rgnC}) & 0xFFu);
+    EXPECT_TRUE(call("PtInRgn", {ptArg(10, 30), rgnC}) & 0xFFu);
+
+    // Union back with hole == original rgnA
+    call("UnionRgn", {rgnC, rgnB, rgnD});
+    EXPECT_TRUE(call("EqualRgn", {rgnA, rgnD}) & 0xFFu);
+
+    // SectRgn(rgnA, rgnB) == rgnB; XorRgn(rgnA, rgnB) == rgnC
+    call("SectRgn", {rgnA, rgnB, rgnD});
+    EXPECT_TRUE(call("EqualRgn", {rgnB, rgnD}) & 0xFFu);
+    call("XorRgn", {rgnA, rgnB, rgnD});
+    EXPECT_TRUE(call("EqualRgn", {rgnC, rgnD}) & 0xFFu);
+
+    // RectInRgn hits inside arm, misses empty lower-right corner
+    mem.writeRect(rP, {5, 70, 15, 90});
+    EXPECT_TRUE(call("RectInRgn", {rP, rgnC}) & 0xFFu);
+    mem.writeRect(rP, {40, 70, 55, 90});
+    EXPECT_FALSE(call("RectInRgn", {rP, rgnC}) & 0xFFu);
+
+    // OffsetRgn shifts rgnB by (+10, +20)
+    call("OffsetRgn", {rgnB, 10u, 20u});
+    EXPECT_TRUE(call("PtInRgn", {ptArg(50, 40), rgnB}) & 0xFFu);
+    EXPECT_FALSE(call("PtInRgn", {ptArg(25, 25), rgnB}) & 0xFFu);
+
+    // InsetRgn shrinks rgnB from (40,30)-(60,50) to (44,34)-(56,46)
+    call("InsetRgn", {rgnB, 4u, 4u});
+    EXPECT_TRUE(call("PtInRgn", {ptArg(50, 40), rgnB}) & 0xFFu);
+    EXPECT_FALSE(call("PtInRgn", {ptArg(41, 31), rgnB}) & 0xFFu);
+
+    // MapRgn doubles (0,0)-(50,50) -> (0,0)-(100,100)
+    call("SetRectRgn", {rgnB, 0u, 0u, 20u, 30u});
+    mem.writeRect(srcR, {0, 0, 50, 50});
+    mem.writeRect(dstR, {0, 0, 100, 100});
+    call("MapRgn", {rgnB, srcR, dstR});
+    EXPECT_TRUE(call("PtInRgn", {ptArg(50, 30), rgnB}) & 0xFFu);
+    EXPECT_FALSE(call("PtInRgn", {ptArg(70, 30), rgnB}) & 0xFFu);
+
+    call("DisposeRgn", {rgnA});
+    call("DisposeRgn", {rgnB});
+    call("DisposeRgn", {rgnC});
+    call("DisposeRgn", {rgnD});
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCMapPtScalePtSeedFillCalcMaskCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    uint32_t ptP = mem.newPtr(8u, true), rP = mem.newPtr(8u, true);
+    uint32_t srcR = mem.newPtr(8u, true), dstR = mem.newPtr(8u, true);
+    mem.writeRect(srcR, {10, 20, 110, 220}); // h=100, w=200
+    mem.writeRect(dstR, {0, 0, 200, 100});   // h=200, w=100 (scaleY=2, scaleX=0.5)
+
+    // MapPt
+    mem.writePoint(ptP, {35, 120});
+    call("MapPt", {ptP, srcR, dstR});
+    MacPoint mp = mem.readPoint(ptP);
+    EXPECT_EQ(mp.v, 50);
+    EXPECT_EQ(mp.h, 50);
+
+    // MapRect
+    mem.writeRect(rP, {20, 40, 60, 120});
+    call("MapRect", {rP, srcR, dstR});
+    MacRect mr = mem.readRect(rP);
+    EXPECT_EQ(mr.top, 20);
+    EXPECT_EQ(mr.left, 10);
+    EXPECT_EQ(mr.bottom, 100);
+    EXPECT_EQ(mr.right, 50);
+
+    // ScalePt (scales vector magnitude ignoring src/dst origin)
+    mem.writePoint(ptP, {20, 80});
+    call("ScalePt", {ptP, srcR, dstR});
+    MacPoint sp = mem.readPoint(ptP);
+    EXPECT_EQ(sp.v, 40);
+    EXPECT_EQ(sp.h, 40);
+
+    // MapPoly (10B header + 3 points = 22B)
+    uint32_t polyH = mem.newHandle(22u, true);
+    uint32_t pp = mem.derefHandle(polyH);
+    mem.write16(pp, 22u);
+    mem.writeRect(pp + 2u, {10, 20, 60, 120});
+    mem.writePoint(pp + 10u, {10, 20});
+    mem.writePoint(pp + 14u, {60, 120});
+    mem.writePoint(pp + 18u, {10, 120});
+    call("MapPoly", {polyH, srcR, dstR});
+    MacRect pb = mem.readRect(pp + 2u);
+    EXPECT_EQ(pb.top, 0);
+    EXPECT_EQ(pb.left, 0);
+    EXPECT_EQ(pb.bottom, 100);
+    EXPECT_EQ(pb.right, 50);
+    EXPECT_EQ(mem.readPoint(pp + 14u).v, 100);
+    EXPECT_EQ(mem.readPoint(pp + 14u).h, 50);
+
+    // SeedFill & CalcMask on 16x8 1-bit bitmap (rowBytes=2, words=1, height=8)
+    uint32_t srcB = mem.newPtr(16u, true), dstB = mem.newPtr(16u, true);
+    // Draw a closed box at rows 1..6, cols 2..13
+    mem.write16(srcB + 1u * 2u, 0x3FFCu);
+    for (int y = 2; y <= 5; ++y) mem.write16(srcB + y * 2u, 0x2004u);
+    mem.write16(srcB + 6u * 2u, 0x3FFCu);
+
+    call("SeedFill", {srcB, dstB, 2u, 2u, 8u, 1u, 7u, 3u});
+    EXPECT_EQ(mem.read16(dstB + 3u * 2u), 0x1FF8u); // cols 3..12 filled inside box
+    EXPECT_EQ(mem.read16(dstB + 0u * 2u), 0x0000u); // outside stays clear
+
+    call("CalcMask", {srcB, dstB, 2u, 2u, 8u, 1u});
+    EXPECT_EQ(mem.read16(dstB + 3u * 2u), 0x3FFCu); // lasso mask covers border + interior
+    EXPECT_EQ(mem.read16(dstB + 0u * 2u), 0x0000u); // outside stays clear
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCMultiFileResourceChainAndDetachCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    uint32_t pBase = mem.newPtr(32u, true), pOver = mem.newPtr(32u, true), pName = mem.newPtr(32u, true);
+    uint32_t outType = mem.newPtr(8u, true);
+    mem.writePString(pBase, "BaseChain.rsrc");
+    mem.writePString(pOver, "OverChain.rsrc");
+    mem.writePString(pName, "Item");
+    int16_t vRef = tb.vfs().curVolRefNum();
+    constexpr uint32_t kTypeA = 0x54595041u; // 'TYPA'
+    constexpr uint32_t kTypeB = 0x54595042u; // 'TYPB'
+
+    call("CreateResFile", {pBase});
+    int16_t baseRef = s16(call("HOpenResFile", {static_cast<uint32_t>(vRef), 0u, pBase, 3u}));
+    ASSERT_GT(baseRef, 1);
+    uint32_t hB1 = mem.newHandle(4u, true);
+    mem.write32(mem.derefHandle(hB1), 0x42313131u);
+    call("AddResource", {hB1, kTypeA, 128u, pName});
+    EXPECT_EQ(s16(call("ResError", {})), 0);
+
+    call("CreateResFile", {pOver});
+    int16_t overRef = s16(call("HOpenResFile", {static_cast<uint32_t>(vRef), 0u, pOver, 3u}));
+    ASSERT_GT(overRef, 1);
+    uint32_t hO1 = mem.newHandle(4u, true), hO2 = mem.newHandle(4u, true);
+    mem.write32(mem.derefHandle(hO1), 0x4F313131u);
+    mem.write32(mem.derefHandle(hO2), 0x4F323232u);
+    call("AddResource", {hO1, kTypeB, 128u, pName});
+    call("AddResource", {hO2, kTypeB, 129u, pName});
+
+    // Top resource file has 1 type ('TYPB') with 2 resources; full chain has both 'TYPA' and 'TYPB'
+    EXPECT_EQ(s16(call("Count1Types", {})), 1);
+    call("Get1IndType", {outType, 1u});
+    EXPECT_EQ(mem.read32(outType), kTypeB);
+    EXPECT_GE(s16(call("CountTypes", {})), 2);
+    bool foundA = false, foundB = false;
+    int16_t totalTypes = s16(call("CountTypes", {}));
+    for (int16_t i = 1; i <= totalTypes; ++i) {
+        call("GetIndType", {outType, static_cast<uint32_t>(i)});
+        uint32_t t = mem.read32(outType);
+        if (t == kTypeA) foundA = true;
+        if (t == kTypeB) foundB = true;
+    }
+    EXPECT_TRUE(foundA);
+    EXPECT_TRUE(foundB);
+    EXPECT_EQ(s16(call("Count1Resources", {kTypeB})), 2);
+    uint32_t indH = call("Get1IndResource", {kTypeB, 2u});
+    ASSERT_NE(indH, 0u);
+    EXPECT_EQ(s16(call("HomeResFile", {indH})), overRef);
+
+    int16_t uid = s16(call("Unique1ID", {kTypeB}));
+    EXPECT_NE(uid, 128);
+    EXPECT_NE(uid, 129);
+
+    // DetachResource removes handle from resource map; detaching again sets resNotFound (-192)
+    call("DetachResource", {indH});
+    EXPECT_EQ(s16(call("ResError", {})), 0);
+    call("DetachResource", {indH});
+    EXPECT_EQ(s16(call("ResError", {})), MacVFS::resNotFound);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
 } // namespace
 } // namespace mac

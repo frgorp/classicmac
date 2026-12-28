@@ -1119,6 +1119,18 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     speakAlerts_ = false;
     dragSpeechRateSlider_ = false;
     spokenAlertCount_ = 0;
+    appleSubmenus_ = true;
+    recentAppsMax_ = 8;
+    recentDocsMax_ = 8;
+    stickyKeys_ = false;
+    stickyShiftLatched_ = false;
+    stickyCmdLatched_ = false;
+    slowKeys_ = false;
+    slowKeysCooldown_ = 0;
+    slowKeysLastCode_ = 0;
+    mouseKeys_ = false;
+    closeView2x_ = false;
+    fontSuitcaseSel_ = 0;
     useDesktopPatternPreset_ = false;
     desktopPatternPresetIdx_ = 0;
     patternBrowserIdx_ = 0;
@@ -1272,6 +1284,7 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     hdItems_.push_back(mkHD("3D Solid (PPC)",   3, "ppc:cube3d",     fourCC("APPL"), fourCC("CU3D"), 131072, false));
     hdItems_.push_back(mkHD("Plasma & Fire (PPC)", 3, "ppc:plasma",  fourCC("APPL"), fourCC("PLSM"), 131072, false));
     hdItems_.push_back(mkHD("Particle Physics (PPC)", 3, "ppc:particles", fourCC("APPL"), fourCC("PRTC"), 131072, false));
+    hdItems_.push_back(mkHD("3D Maze (PPC)",          3, "ppc:maze3d",    fourCC("APPL"), fourCC("MZ3D"), 131072, false));
 
     webUrlInput_ = "about:home";
     webUrlCursor_ = webUrlInput_.size();
@@ -1500,6 +1513,12 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{76, 48, 396, 476} : MacRect{22, 24, 342, 452};
         case DeskWinKind::SpeechCP:
             return hi ? MacRect{96, 496, 386, 896} : MacRect{32, 56, 322, 456};
+        case DeskWinKind::AppleMenuOpt:
+            return hi ? MacRect{76, 36, 362, 436} : MacRect{32, 36, 318, 436};
+        case DeskWinKind::EasyAccessCP:
+            return hi ? MacRect{76, 464, 382, 864} : MacRect{26, 56, 332, 456};
+        case DeskWinKind::FontSuitcase:
+            return hi ? MacRect{400, 120, 668, 700} : MacRect{42, 16, 310, 496};
         case DeskWinKind::Calculator: {
             int16_t cw = calcTapeOpen_ ? 312 : 126;
             return {66, 330, 260, static_cast<int16_t>(330 + cw)};
@@ -1521,7 +1540,7 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             }
             return {38, 32, 312, 476};
         case DeskWinKind::SystemFolder:
-            return hi ? MacRect{96, 48, 318, 572} : MacRect{62, 6, 272, 506};
+            return hi ? MacRect{96, 48, 342, 572} : MacRect{62, 6, 296, 506};
         case DeskWinKind::KeyCaps:
             return hi ? MacRect{110, 180, 286, 540} : MacRect{76, 76, 252, 436};
         case DeskWinKind::AlarmClock:
@@ -1927,7 +1946,8 @@ bool MacDesktop::launchBuiltin68kApp(const std::string& id) {
         id == "synth-ppc" || id == "synth" || id == "life-ppc" || id == "life" ||
         id == "cube3d-ppc" || id == "cube3d" || id == "3d-ppc" ||
         id == "plasma-ppc" || id == "plasma" ||
-        id == "particles-ppc" || id == "particles") {
+        id == "particles-ppc" || id == "particles" ||
+        id == "maze3d-ppc" || id == "maze-ppc" || id == "maze3d") {
         return launchBuiltinPPCApp(id);
     }
     bootPhase_ = 2;
@@ -2076,6 +2096,25 @@ bool MacDesktop::launchBuiltinPPCApp(const std::string& id) {
             showToast("Launched PowerPC native 32-bit Particle Physics (PPC).");
         } else {
             showToast(err.empty() ? "Failed to launch Particle Physics (PPC)." : ("Particle Physics (PPC): " + err));
+        }
+        return ok;
+    }
+    if (id == "maze3d-ppc" || id == "maze-ppc" || id == "maze3d") {
+        lastPPCRequest_ = "maze3d-ppc";
+        bootPhase_ = 2;
+        if (tb_.isAppRunning()) tb_.stopApplication();
+        ppcTb_.setAudio(tb_.audio());
+        ppcTb_.setWebEngine(&tb_.webEngine());
+        if (!vfsPersistDir_.empty()) {
+            ppcTb_.vfs().setHostPersistDir(vfsPersistDir_);
+        }
+        std::string err;
+        bool ok = ppcTb_.launchDemo("maze3d-ppc", err);
+        if (ok) {
+            recordRecentApp({"3D Maze (PPC)", "builtin_ppc", "maze3d-ppc", -1, -1, -1});
+            showToast("Launched PowerPC native 32-bit 3D Maze (PPC).");
+        } else {
+            showToast(err.empty() ? "Failed to launch 3D Maze (PPC)." : ("3D Maze (PPC): " + err));
         }
         return ok;
     }
@@ -2499,6 +2538,8 @@ void MacDesktop::tick() {
         }
     }
 
+    if (slowKeysCooldown_ > 0) slowKeysCooldown_--;
+
     // Only trigger a blink redraw when a text/URL/Find/Chooser caret is active!
     int blinkPhase = static_cast<int>((frameCount_ / 20) & 1);
     if (blinkPhase != lastBlinkPhase_) {
@@ -2681,6 +2722,11 @@ void MacDesktop::render() {
     // 5.5 Mac OS 7.5.5 Balloon Help speech bubble overlay
     if (balloonHelpEnabled_ && openMenu_ < 0 && !contextMenu_.open) {
         renderBalloonHelp();
+    }
+
+    // 5.75 CloseView 2x Magnifier loupe lens (Easy Access)
+    if (closeView2x_) {
+        renderCloseViewLens();
     }
 
     // 6. Rounded CRT corners
@@ -3074,6 +3120,22 @@ void MacDesktop::renderMenuBar() {
         MacRect cr = menuBarClockRect();
         qd_.state().txMode = srcOr;
         qd_.drawStringAt(static_cast<int16_t>(cr.left + 2), 13, clkStr);
+        // Easy Access Sticky Keys / Accessibility latch badge to the left of the clock
+        if (stickyKeys_ && (stickyShiftLatched_ || stickyCmdLatched_)) {
+            std::string badge;
+            if (stickyShiftLatched_) badge += "SHIFT";
+            if (stickyCmdLatched_) badge += (badge.empty() ? "CMD" : "+CMD");
+            int bw = BitmapFonts::stringWidth(FONT_GENEVA, badge) + 10;
+            MacRect br = {2, static_cast<int16_t>(cr.left - bw - 6), 17, static_cast<int16_t>(cr.left - 6)};
+            if (qd_.colorMode()) qd_.fillRectRGB(br, {255, 224, 112});
+            else qd_.fillRect(br, QuickDraw::PAT_BLACK);
+            qd_.frameRect(br);
+            qd_.state().txFont = FONT_GENEVA;
+            qd_.state().txMode = qd_.colorMode() ? srcOr : srcBic;
+            qd_.drawCenteredString(br, badge);
+            qd_.state().txMode = srcOr;
+            qd_.state().txFont = FONT_CHICAGO;
+        }
     }
 
     // Menu 6: Balloon Help (?) icon
@@ -3188,7 +3250,7 @@ void MacDesktop::renderOpenDropdown() {
             }
             qd_.drawStringAt(static_cast<int16_t>(textX), static_cast<int16_t>(y + 12), m.items[i]);
             // Cascading submenu arrow (>) on Apple Menu Recent Applications / Recent Documents!
-            if (openMenu_ == 0 && (i == 15 || i == 16)) {
+            if (openMenu_ == 0 && appleSubmenus_ && (i == 15 || i == 16)) {
                 int ax = r.right - 12;
                 int ay = y + 4;
                 for (int row = 0; row < 7; ++row) {
@@ -3221,7 +3283,7 @@ std::vector<std::string> MacDesktop::activeSubmenuLabels() const {
 }
 
 MacRect MacDesktop::activeSubmenuRect() const {
-    if (openMenu_ != 0 || openSubmenu_ < 0 || openSubmenu_ > 1) return {0, 0, 0, 0};
+    if (!appleSubmenus_ || openMenu_ != 0 || openSubmenu_ < 0 || openSubmenu_ > 1) return {0, 0, 0, 0};
     auto menus = getMenus();
     if (menus.empty()) return {0, 0, 0, 0};
     const auto& m = menus[0];
@@ -3246,7 +3308,7 @@ MacRect MacDesktop::activeSubmenuRect() const {
 }
 
 void MacDesktop::renderOpenSubmenu() {
-    if (openMenu_ != 0 || openSubmenu_ < 0 || openSubmenu_ > 1) return;
+    if (!appleSubmenus_ || openMenu_ != 0 || openSubmenu_ < 0 || openSubmenu_ > 1) return;
     MacRect r = activeSubmenuRect();
     if (r.empty()) return;
 
@@ -3582,6 +3644,15 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
             break;
         case DeskWinKind::SpeechCP:
             renderSpeechPanel(w);
+            break;
+        case DeskWinKind::AppleMenuOpt:
+            renderAppleMenuOptions(w);
+            break;
+        case DeskWinKind::EasyAccessCP:
+            renderEasyAccessPanel(w);
+            break;
+        case DeskWinKind::FontSuitcase:
+            renderFontSuitcase(w);
             break;
     }
 
@@ -5217,16 +5288,21 @@ void MacDesktop::renderSystemFolder(const DeskWindow& w) {
         qd_.drawStringAt(static_cast<int16_t>(ix + 16 - sw2 / 2), static_cast<int16_t>(iy + 60), kFolders[i].sub);
     }
     if (height >= 200) {
-        int16_t by0 = static_cast<int16_t>(height - 22);
-        int16_t by1 = static_cast<int16_t>(height - 4);
-        qd_.drawButton({by0, 10,  by1, 66},  "TCP/IP",   false);
-        qd_.drawButton({by0, 70,  by1, 124}, "Labels",   false);
-        qd_.drawButton({by0, 128, by1, 190}, "Numbers",  false);
-        qd_.drawButton({by0, 194, by1, 250}, "Startup",  false);
-        qd_.drawButton({by0, 254, by1, 308}, "Energy",   false);
-        qd_.drawButton({by0, 312, by1, 368}, "Sharing",  false);
-        qd_.drawButton({by0, 372, by1, 434}, "Patterns", false);
-        qd_.drawButton({by0, 438, by1, static_cast<int16_t>(std::max(490, width - 10))}, "Speech", false);
+        int16_t r1y0 = static_cast<int16_t>(height - 44);
+        int16_t r1y1 = static_cast<int16_t>(height - 26);
+        qd_.drawButton({r1y0, 10,  r1y1, 66},  "TCP/IP",   false);
+        qd_.drawButton({r1y0, 70,  r1y1, 124}, "Labels",   false);
+        qd_.drawButton({r1y0, 128, r1y1, 190}, "Numbers",  false);
+        qd_.drawButton({r1y0, 194, r1y1, 250}, "Startup",  false);
+        qd_.drawButton({r1y0, 254, r1y1, 308}, "Energy",   false);
+        qd_.drawButton({r1y0, 312, r1y1, 368}, "Sharing",  false);
+        qd_.drawButton({r1y0, 372, r1y1, 434}, "Patterns", false);
+        qd_.drawButton({r1y0, 438, r1y1, static_cast<int16_t>(std::max(490, width - 10))}, "Speech", false);
+        int16_t r2y0 = static_cast<int16_t>(height - 22);
+        int16_t r2y1 = static_cast<int16_t>(height - 4);
+        qd_.drawButton({r2y0, 10,  r2y1, 174}, "Apple Menu Options", false);
+        qd_.drawButton({r2y0, 180, r2y1, 326}, "Easy Access", false);
+        qd_.drawButton({r2y0, 332, r2y1, static_cast<int16_t>(std::max(490, width - 10))}, "Fonts", false);
     }
 }
 
@@ -5380,6 +5456,8 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
         qd_.state().txFont = FONT_GENEVA;
         qd_.drawStringAt(196, 188, useDesktopPatternPreset_ ? ("Preset: " + desktopPatternPresetName())
                                  : (useCustomDesktopPattern_ ? "Active: Custom 8x8" : ("Preset #" + std::to_string(deskPatternIdx_ + 1))));
+        qd_.drawButton({44, 326, 66, static_cast<int16_t>(std::min(width - 10, 434))}, "Apple Menu...", false);
+        qd_.drawButton({70, 326, 92, static_cast<int16_t>(std::min(width - 10, 434))}, "Easy Access...", false);
         qd_.drawButton({130, 326, 152, static_cast<int16_t>(std::min(width - 10, 434))}, "Patterns...", false);
         qd_.drawButton({158, 326, 180, static_cast<int16_t>(std::min(width - 10, 434))}, "Speech...", false);
 
@@ -5624,6 +5702,8 @@ MemoryReport MacDesktop::computeMemoryReport() const {
             case DeskWinKind::ColorCP:
             case DeskWinKind::DesktopPatterns:
             case DeskWinKind::SpeechCP:
+            case DeskWinKind::AppleMenuOpt:
+            case DeskWinKind::EasyAccessCP:
             case DeskWinKind::NumbersCP:
             case DeskWinKind::EnergySaver:
             case DeskWinKind::SharingSetup:
@@ -8257,6 +8337,15 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             case DeskWinKind::SpeechCP:
                 handleSpeechPanelClick(*fw, lx, ly);
                 break;
+            case DeskWinKind::AppleMenuOpt:
+                handleAppleMenuOptionsClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::EasyAccessCP:
+                handleEasyAccessPanelClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::FontSuitcase:
+                handleFontSuitcaseClick(*fw, lx, ly);
+                break;
         }
         render();
         return;
@@ -8459,8 +8548,8 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
                 yy += ih;
             }
             if (openMenu_ == 0) {
-                if (hoverMenuItem_ == 15) { openSubmenu_ = 0; hoverSubmenuItem_ = -1; }
-                else if (hoverMenuItem_ == 16) { openSubmenu_ = 1; hoverSubmenuItem_ = -1; }
+                if (appleSubmenus_ && hoverMenuItem_ == 15) { openSubmenu_ = 0; hoverSubmenuItem_ = -1; }
+                else if (appleSubmenus_ && hoverMenuItem_ == 16) { openSubmenu_ = 1; hoverSubmenuItem_ = -1; }
                 else if (dr.contains(x, y)) { openSubmenu_ = -1; hoverSubmenuItem_ = -1; }
             }
         }
@@ -9043,6 +9132,64 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         bootPhase_ = 2;
         render();
         return;
+    }
+
+    // Easy Access: Sticky Keys latches bare Shift/Cmd and applies to the next keystroke
+    if (stickyKeys_) {
+        if (ascii == 0 && (macKeyCode == 0x38 || macKeyCode == 0x3C)) {
+            stickyShiftLatched_ = !stickyShiftLatched_;
+            render();
+            return;
+        }
+        if (ascii == 0 && macKeyCode == 0x37) {
+            stickyCmdLatched_ = !stickyCmdLatched_;
+            render();
+            return;
+        }
+        if (stickyShiftLatched_ || stickyCmdLatched_) {
+            shift = shift || stickyShiftLatched_;
+            cmd = cmd || stickyCmdLatched_;
+            stickyShiftLatched_ = false;
+            stickyCmdLatched_ = false;
+        }
+    }
+
+    // Easy Access: Slow Keys filters accidental rapid duplicate key bounce
+    if (slowKeys_ && ascii != 0) {
+        if (slowKeysCooldown_ > 0 && macKeyCode == slowKeysLastCode_) {
+            return;
+        }
+        slowKeysLastCode_ = macKeyCode;
+        slowKeysCooldown_ = 4;
+    }
+
+    // Easy Access: Mouse Keys moves pointer with numeric keypad keys
+    if (mouseKeys_ && !cmd) {
+        int step = shift ? 16 : 8;
+        int dx = 0, dy = 0;
+        bool handled = true;
+        if (macKeyCode == 0x5B) dy = -step;
+        else if (macKeyCode == 0x54) dy = step;
+        else if (macKeyCode == 0x56) dx = -step;
+        else if (macKeyCode == 0x58) dx = step;
+        else if (macKeyCode == 0x59) { dx = -step; dy = -step; }
+        else if (macKeyCode == 0x5C) { dx = step; dy = -step; }
+        else if (macKeyCode == 0x53) { dx = -step; dy = step; }
+        else if (macKeyCode == 0x55) { dx = step; dy = step; }
+        else if (macKeyCode == 0x57) {
+            onMouseDown(mousePos_.h, mousePos_.v, shift, false, false);
+            onMouseUp(mousePos_.h, mousePos_.v);
+            return;
+        } else {
+            handled = false;
+        }
+        if (handled) {
+            int nx = std::clamp(static_cast<int>(mousePos_.h) + dx, 0, qd_.screenWidth() - 1);
+            int ny = std::clamp(static_cast<int>(mousePos_.v) + dy, 0, qd_.screenHeight() - 1);
+            onMouseMove(nx, ny, false);
+            render();
+            return;
+        }
     }
 
     if (ppcTb_.isAppRunning()) {
@@ -9844,8 +9991,13 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
     } else if (tw->kind == DeskWinKind::LabelsCP) {
         handleLabelsPanelKey(ascii);
     } else if (tw->kind == DeskWinKind::NumbersCP || tw->kind == DeskWinKind::StartupItems ||
-               tw->kind == DeskWinKind::ColorCP || tw->kind == DeskWinKind::SpeechCP) {
+               tw->kind == DeskWinKind::ColorCP || tw->kind == DeskWinKind::SpeechCP ||
+               tw->kind == DeskWinKind::AppleMenuOpt || tw->kind == DeskWinKind::EasyAccessCP) {
         if (ascii == 27) closeWindow(tw->id);
+    } else if (tw->kind == DeskWinKind::FontSuitcase) {
+        if (macKeyCode == 0x7E || ascii == 30) setFontSuitcaseSelectedIndex(fontSuitcaseSel_ + 6);
+        else if (macKeyCode == 0x7D || ascii == 31) setFontSuitcaseSelectedIndex(fontSuitcaseSel_ + 1);
+        else if (ascii == 27) closeWindow(tw->id);
     } else if (tw->kind == DeskWinKind::DesktopPatterns) {
         handleDesktopPatternsKey(ascii, macKeyCode);
     } else if (tw->kind == DeskWinKind::FinderFolder) {
@@ -11570,7 +11722,7 @@ void MacDesktop::handleExtensionsManagerClick(const DeskWindow& w, int lx, int l
 void MacDesktop::handleSystemFolderClick(const DeskWindow& w, int lx, int ly, bool dbl) {
     int width = w.rect.width();
     int height = w.rect.height();
-    if (height >= 200 && ly >= height - 22 && ly <= height - 4) {
+    if (height >= 200 && ly >= height - 44 && ly <= height - 26) {
         if (lx >= 10 && lx <= 66) { openTcpIp(); return; }
         if (lx >= 70 && lx <= 124) { openLabelsPanel(); return; }
         if (lx >= 128 && lx <= 190) { openNumbersPanel(); return; }
@@ -11579,6 +11731,11 @@ void MacDesktop::handleSystemFolderClick(const DeskWindow& w, int lx, int ly, bo
         if (lx >= 312 && lx <= 368) { openSharingSetup(); return; }
         if (lx >= 372 && lx <= 434) { openDesktopPatterns(); return; }
         if (lx >= 438 && lx <= std::max(490, width - 10)) { openSpeechPanel(); return; }
+    }
+    if (height >= 200 && ly >= height - 22 && ly <= height - 4) {
+        if (lx >= 10 && lx <= 174) { openAppleMenuOptions(); return; }
+        if (lx >= 180 && lx <= 326) { openEasyAccessPanel(); return; }
+        if (lx >= 332 && lx <= std::max(490, width - 10)) { openFontSuitcase(); return; }
     }
     int hit = -1;
     for (int i = 0; i < 4; ++i) {
@@ -11710,6 +11867,14 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             for (int i = 0; i < 3; ++i) {
                 if (lx >= 306 + i * 44 && lx <= 346 + i * 44) { setCaretBlinkRate(i); return; }
             }
+            return;
+        }
+        if (lx >= 326 && lx <= 434 && ly >= 44 && ly <= 66) {
+            openAppleMenuOptions();
+            return;
+        }
+        if (lx >= 326 && lx <= 434 && ly >= 70 && ly <= 92) {
+            openEasyAccessPanel();
             return;
         }
         if (lx >= 326 && lx <= 434 && ly >= 130 && ly <= 152) {
@@ -13311,7 +13476,8 @@ void MacDesktop::recordRecentApp(const RecentEntry& entry) {
             return e.name == entry.name && e.actionKind == entry.actionKind && e.actionId == entry.actionId;
         }), recentApps_.end());
     recentApps_.insert(recentApps_.begin(), entry);
-    if (recentApps_.size() > MAX_RECENT_ITEMS) recentApps_.resize(MAX_RECENT_ITEMS);
+    size_t maxApps = static_cast<size_t>(std::clamp(recentAppsMax_, 1, 20));
+    if (recentApps_.size() > maxApps) recentApps_.resize(maxApps);
 }
 
 void MacDesktop::recordRecentDoc(const RecentEntry& entry) {
@@ -13321,7 +13487,8 @@ void MacDesktop::recordRecentDoc(const RecentEntry& entry) {
             return e.name == entry.name && e.actionKind == entry.actionKind && e.actionId == entry.actionId;
         }), recentDocs_.end());
     recentDocs_.insert(recentDocs_.begin(), entry);
-    if (recentDocs_.size() > MAX_RECENT_ITEMS) recentDocs_.resize(MAX_RECENT_ITEMS);
+    size_t maxDocs = static_cast<size_t>(std::clamp(recentDocsMax_, 1, 20));
+    if (recentDocs_.size() > maxDocs) recentDocs_.resize(maxDocs);
 }
 
 std::vector<std::string> MacDesktop::recentApplicationNames() const {
@@ -15534,6 +15701,7 @@ static std::vector<LauncherTileSpec> launcherTilesForTab(int tab) {
         out.push_back({"3D Solid (PPC)", "ppc:cube3d",     3});
         out.push_back({"Plasma & Fire",  "ppc:plasma",     3});
         out.push_back({"Particles",      "ppc:particles",  3});
+        out.push_back({"3D Maze (PPC)",  "ppc:maze3d",     3});
     } else { // Utilities
         out.push_back({"Control Panels", "controlpanel", 0});
         out.push_back({"Extensions Mgr", "extmgr",       0});
@@ -22249,6 +22417,436 @@ void MacDesktop::handleSpeechPanelClick(const DeskWindow& w, int lx, int ly) {
             closeWindow(w.id);
             return;
         }
+    }
+}
+
+// =========================================================================
+// Sprint 23: Apple Menu Options, Easy Access, CloseView 2x & Font Suitcase
+// =========================================================================
+
+void MacDesktop::openAppleMenuOptions() {
+    openOrFocusWindow(DeskWinKind::AppleMenuOpt, "Apple Menu Options", defaultRectForKind(DeskWinKind::AppleMenuOpt));
+}
+
+void MacDesktop::setAppleSubmenusEnabled(bool on) {
+    appleSubmenus_ = on;
+    if (!on) { openSubmenu_ = -1; hoverSubmenuItem_ = -1; }
+    dirty_ = true;
+}
+
+void MacDesktop::setRecentAppsMax(int maxItems) {
+    recentAppsMax_ = std::clamp(maxItems, 5, 20);
+    if (recentApps_.size() > static_cast<size_t>(recentAppsMax_)) {
+        recentApps_.resize(static_cast<size_t>(recentAppsMax_));
+    }
+    dirty_ = true;
+}
+
+void MacDesktop::setRecentDocsMax(int maxItems) {
+    recentDocsMax_ = std::clamp(maxItems, 5, 20);
+    if (recentDocs_.size() > static_cast<size_t>(recentDocsMax_)) {
+        recentDocs_.resize(static_cast<size_t>(recentDocsMax_));
+    }
+    dirty_ = true;
+}
+
+void MacDesktop::renderAppleMenuOptions(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, windowColorRGB());
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    MacRect badge = {10, 14, 34, 42};
+    if (qd_.colorMode()) qd_.fillRectRGB(badge, {250, 251, 255});
+    else qd_.fillRect(badge, QuickDraw::PAT_WHITE);
+    qd_.frameRect(badge);
+    if (qd_.colorMode()) qd_.drawRainbowApple(22, 16);
+    else qd_.drawStringAt(23, 27, "A");
+
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(52, 22, "Apple Menu Options");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(52, 35, "Submenus & Recently Used Items");
+
+    MacRect card = {46, 12, static_cast<int16_t>(height - 44), static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(card, {250, 251, 255});
+    else qd_.fillRect(card, QuickDraw::PAT_WHITE);
+    qd_.frameRect(card);
+
+    auto drawRadio = [&](int x, int y, const std::string& label, bool on) {
+        MacRect cr = {static_cast<int16_t>(y), static_cast<int16_t>(x),
+                      static_cast<int16_t>(y + 11), static_cast<int16_t>(x + 11)};
+        qd_.fillOval(cr, QuickDraw::PAT_WHITE);
+        qd_.frameOval(cr);
+        if (on) {
+            qd_.fillOval({static_cast<int16_t>(y + 3), static_cast<int16_t>(x + 3),
+                          static_cast<int16_t>(y + 8), static_cast<int16_t>(x + 8)}, QuickDraw::PAT_BLACK);
+        }
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(static_cast<int16_t>(x + 16), static_cast<int16_t>(y + 9), label);
+    };
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(24, 66, "Submenus:");
+    drawRadio(24, 76, "On  (Cascading menus in Apple menu)", appleSubmenus_);
+    drawRadio(24, 96, "Off (Flat Apple menu list)", !appleSubmenus_);
+
+    qd_.moveTo(22, 118); qd_.lineTo(static_cast<int16_t>(width - 22), 118);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(24, 136, "Remember recently used items:");
+    auto drawSeg = [&](int x0, int x1, int y0, const char* lbl, bool sel) {
+        MacRect br = {static_cast<int16_t>(y0), static_cast<int16_t>(x0),
+                      static_cast<int16_t>(y0 + 20), static_cast<int16_t>(x1)};
+        if (qd_.colorMode()) qd_.fillRectRGB(br, sel ? highlightColorRGB() : RGBColor{246, 248, 252});
+        else qd_.fillRect(br, sel ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        qd_.frameRect(br);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = (!qd_.colorMode() && sel) ? srcBic : srcOr;
+        qd_.drawCenteredString(br, lbl);
+        qd_.state().txMode = srcOr;
+    };
+
+    static const int kLimits[4] = {5, 10, 15, 20};
+    static const char* kLimitLbls[4] = {"5", "10", "15", "20"};
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(24, 160, "Applications:");
+    for (int i = 0; i < 4; ++i) {
+        drawSeg(116 + i * 48, 158 + i * 48, 146, kLimitLbls[i], recentAppsMax_ == kLimits[i]);
+    }
+    qd_.drawStringAt(24, 190, "Documents:");
+    for (int i = 0; i < 4; ++i) {
+        drawSeg(116 + i * 48, 158 + i * 48, 176, kLimitLbls[i], recentDocsMax_ == kLimits[i]);
+    }
+
+    char summary[96];
+    std::snprintf(summary, sizeof(summary), "Tracking %zu/%d apps, %zu/%d docs (MRU).",
+                  recentApps_.size(), recentAppsMax_, recentDocs_.size(), recentDocsMax_);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(24, 222, summary);
+
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 90),
+                    static_cast<int16_t>(height - 10), static_cast<int16_t>(width - 14)}, "OK", true);
+}
+
+void MacDesktop::handleAppleMenuOptionsClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+
+    if (lx >= 20 && lx <= width - 20 && ly >= 72 && ly <= 92) { setAppleSubmenusEnabled(true); return; }
+    if (lx >= 20 && lx <= width - 20 && ly >= 92 && ly <= 112) { setAppleSubmenusEnabled(false); return; }
+
+    static const int kLimits[4] = {5, 10, 15, 20};
+    if (ly >= 146 && ly <= 166) {
+        for (int i = 0; i < 4; ++i) {
+            if (lx >= 116 + i * 48 && lx <= 158 + i * 48) { setRecentAppsMax(kLimits[i]); return; }
+        }
+    }
+    if (ly >= 176 && ly <= 196) {
+        for (int i = 0; i < 4; ++i) {
+            if (lx >= 116 + i * 48 && lx <= 158 + i * 48) { setRecentDocsMax(kLimits[i]); return; }
+        }
+    }
+    if (ly >= height - 34 && ly <= height - 10 && lx >= width - 90 && lx <= width - 14) {
+        closeWindow(w.id);
+    }
+}
+
+void MacDesktop::openEasyAccessPanel() {
+    openOrFocusWindow(DeskWinKind::EasyAccessCP, "Easy Access", defaultRectForKind(DeskWinKind::EasyAccessCP));
+}
+
+void MacDesktop::setStickyKeysEnabled(bool on) {
+    stickyKeys_ = on;
+    if (!on) { stickyShiftLatched_ = false; stickyCmdLatched_ = false; }
+    dirty_ = true;
+}
+
+void MacDesktop::renderEasyAccessPanel(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, windowColorRGB());
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    MacRect badge = {10, 14, 34, 42};
+    if (qd_.colorMode()) qd_.fillRectRGB(badge, {236, 246, 236});
+    else qd_.fillRect(badge, QuickDraw::PAT_WHITE);
+    qd_.frameRect(badge);
+    qd_.frameRect({16, 18, 28, 38});
+    qd_.moveTo(21, 20); qd_.lineTo(25, 20);
+    qd_.moveTo(28, 20); qd_.lineTo(35, 20);
+    qd_.moveTo(21, 24); qd_.lineTo(35, 24);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(52, 22, "Easy Access");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(52, 35, "Sticky Keys, Slow Keys, Mouse Keys & CloseView");
+
+    MacRect card = {46, 12, static_cast<int16_t>(height - 44), static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(card, {250, 251, 255});
+    else qd_.fillRect(card, QuickDraw::PAT_WHITE);
+    qd_.frameRect(card);
+
+    qd_.drawCheckbox(24, 62, "Sticky Keys (latch Shift / Cmd)", stickyKeys_);
+    std::string latchStr = !stickyKeys_ ? "Off"
+                         : (stickyShiftLatched_ && stickyCmdLatched_) ? "Shift+Cmd Latched"
+                         : stickyShiftLatched_ ? "Shift Latched"
+                         : stickyCmdLatched_ ? "Cmd Latched"
+                         : "Ready";
+    MacRect latchPill = {59, static_cast<int16_t>(width - 118), 77, static_cast<int16_t>(width - 22)};
+    if (qd_.colorMode()) qd_.fillRectRGB(latchPill, (stickyShiftLatched_ || stickyCmdLatched_) ? RGBColor{255, 224, 112} : RGBColor{232, 238, 250});
+    else qd_.fillRect(latchPill, QuickDraw::PAT_WHITE);
+    qd_.frameRect(latchPill);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawCenteredString(latchPill, latchStr);
+    qd_.drawStringAt(40, 90, "Press Shift or Cmd once to latch for the next key.");
+
+    qd_.drawCheckbox(24, 108, "Slow Keys (filter accidental bounce)", slowKeys_);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(40, 134, "Ignores rapid duplicate taps on the same key.");
+
+    qd_.drawCheckbox(24, 152, "Mouse Keys (keypad moves pointer)", mouseKeys_);
+    char posBuf[64];
+    std::snprintf(posBuf, sizeof(posBuf), "Numpad 1-9 steer/click. Pointer: (%d, %d)",
+                  static_cast<int>(mousePos_.h), static_cast<int>(mousePos_.v));
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(40, 178, posBuf);
+
+    qd_.moveTo(22, 194); qd_.lineTo(static_cast<int16_t>(width - 22), 194);
+
+    qd_.drawCheckbox(24, 206, "CloseView 2x Magnifier Lens", closeView2x_);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(40, 234, "Shows a live 2x pixel loupe centered on cursor.");
+
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 90),
+                    static_cast<int16_t>(height - 10), static_cast<int16_t>(width - 14)}, "OK", true);
+}
+
+void MacDesktop::handleEasyAccessPanelClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+
+    if (ly >= 58 && ly <= 80 && lx >= 20 && lx <= width - 20) {
+        setStickyKeysEnabled(!stickyKeys_);
+        showToast(stickyKeys_ ? "Easy Access: Sticky Keys enabled." : "Easy Access: Sticky Keys disabled.");
+        return;
+    }
+    if (ly >= 104 && ly <= 126 && lx >= 20 && lx <= width - 20) {
+        slowKeys_ = !slowKeys_;
+        showToast(slowKeys_ ? "Easy Access: Slow Keys enabled." : "Easy Access: Slow Keys disabled.");
+        dirty_ = true;
+        return;
+    }
+    if (ly >= 148 && ly <= 170 && lx >= 20 && lx <= width - 20) {
+        mouseKeys_ = !mouseKeys_;
+        showToast(mouseKeys_ ? "Easy Access: Mouse Keys enabled." : "Easy Access: Mouse Keys disabled.");
+        dirty_ = true;
+        return;
+    }
+    if (ly >= 202 && ly <= 224 && lx >= 20 && lx <= width - 20) {
+        closeView2x_ = !closeView2x_;
+        showToast(closeView2x_ ? "Easy Access: CloseView 2x Lens enabled." : "Easy Access: CloseView 2x Lens disabled.");
+        dirty_ = true;
+        return;
+    }
+    if (ly >= height - 34 && ly <= height - 10 && lx >= width - 90 && lx <= width - 14) {
+        closeWindow(w.id);
+    }
+}
+
+void MacDesktop::renderCloseViewLens() {
+    if (!qd_.colorMode()) return;
+    int sw = qd_.screenWidth();
+    int sh = qd_.screenHeight();
+    if (sw < 180 || sh < 140) return;
+
+    const int srcW = 80, srcH = 50;
+    const int dstW = srcW * 2, dstH = srcH * 2;
+    int sx0 = std::clamp(static_cast<int>(mousePos_.h) - srcW / 2, 0, sw - srcW);
+    int sy0 = std::clamp(static_cast<int>(mousePos_.v) - srcH / 2, 0, sh - srcH);
+
+    const uint8_t* fb = qd_.colorFramebuffer();
+    std::vector<RGBColor> snap(static_cast<size_t>(srcW * srcH));
+    for (int y = 0; y < srcH; ++y) {
+        for (int x = 0; x < srcW; ++x) {
+            size_t idx = static_cast<size_t>(((sy0 + y) * sw + (sx0 + x)) * 3);
+            snap[static_cast<size_t>(y * srcW + x)] = {fb[idx + 0], fb[idx + 1], fb[idx + 2]};
+        }
+    }
+
+    int dx0 = sw - dstW - 14;
+    int dy0 = sh - dstH - 34;
+    if (mousePos_.h >= dx0 - 16 && mousePos_.v >= dy0 - 16) {
+        dx0 = 12;
+        dy0 = 28;
+    }
+    qd_.penNormal();
+    qd_.fillRect({static_cast<int16_t>(dy0 - 12), static_cast<int16_t>(dx0 - 2),
+                  static_cast<int16_t>(dy0 + dstH + 2), static_cast<int16_t>(dx0 + dstW + 2)}, QuickDraw::PAT_WHITE);
+    qd_.frameRect({static_cast<int16_t>(dy0 - 14), static_cast<int16_t>(dx0 - 2),
+                   static_cast<int16_t>(dy0 + dstH + 2), static_cast<int16_t>(dx0 + dstW + 2)});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(static_cast<int16_t>(dx0 + 2), static_cast<int16_t>(dy0 - 4), "CloseView 2x");
+
+    for (int y = 0; y < srcH; ++y) {
+        for (int x = 0; x < srcW; ++x) {
+            const RGBColor& c = snap[static_cast<size_t>(y * srcW + x)];
+            qd_.fillRectRGB({static_cast<int16_t>(dy0 + y * 2), static_cast<int16_t>(dx0 + x * 2),
+                             static_cast<int16_t>(dy0 + y * 2 + 2), static_cast<int16_t>(dx0 + x * 2 + 2)}, c);
+        }
+    }
+    // Crosshair over magnified cursor position
+    int cx = dx0 + (static_cast<int>(mousePos_.h) - sx0) * 2;
+    int cy = dy0 + (static_cast<int>(mousePos_.v) - sy0) * 2;
+    qd_.setForeColor({255, 48, 48});
+    qd_.moveTo(static_cast<int16_t>(std::max(dx0, cx - 6)), static_cast<int16_t>(cy));
+    qd_.lineTo(static_cast<int16_t>(std::min(dx0 + dstW - 1, cx + 6)), static_cast<int16_t>(cy));
+    qd_.moveTo(static_cast<int16_t>(cx), static_cast<int16_t>(std::max(dy0, cy - 6)));
+    qd_.lineTo(static_cast<int16_t>(cx), static_cast<int16_t>(std::min(dy0 + dstH - 1, cy + 6)));
+    qd_.setForeColor({0, 0, 0});
+}
+
+namespace {
+struct FontSuitcaseEntry {
+    const char* name;
+    const char* kind;
+    int16_t bitmapId;
+    bool isTT;
+    TTFontFamily ttFam;
+    bool isSymbol;
+};
+
+static const FontSuitcaseEntry kFontSuitcaseEntries[7] = {
+    {"Chicago 12", "Bitmap - System UI", FONT_CHICAGO, false, TTFontFamily::Sans,    false},
+    {"Geneva 9",   "Bitmap - Proportional", FONT_GENEVA, false, TTFontFamily::Verdana, false},
+    {"Monaco 9",   "Bitmap - Monospace", FONT_MONACO,  false, TTFontFamily::Mono,    false},
+    {"Times",      "TrueType - Serif",   FONT_GENEVA,  true,  TTFontFamily::Serif,   false},
+    {"Helvetica",  "TrueType - Sans",    FONT_CHICAGO, true,  TTFontFamily::Sans,    false},
+    {"Courier",    "TrueType - Mono",    FONT_MONACO,  true,  TTFontFamily::Mono,    false},
+    {"Symbol",     "Classic Math/Greek", FONT_GENEVA,  false, TTFontFamily::Serif,   true},
+};
+} // namespace
+
+void MacDesktop::openFontSuitcase() {
+    openOrFocusWindow(DeskWinKind::FontSuitcase, "Fonts", defaultRectForKind(DeskWinKind::FontSuitcase));
+}
+
+void MacDesktop::setFontSuitcaseSelectedIndex(int idx) {
+    fontSuitcaseSel_ = ((idx % 7) + 7) % 7;
+    dirty_ = true;
+}
+
+const char* MacDesktop::fontSuitcaseNameAt(int idx) {
+    return kFontSuitcaseEntries[std::clamp(idx, 0, 6)].name;
+}
+
+void MacDesktop::renderFontSuitcase(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, windowColorRGB());
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Header
+    MacRect iconR = {8, 12, 32, 36};
+    if (qd_.colorMode()) qd_.fillRectRGB(iconR, {255, 250, 224});
+    else qd_.fillRect(iconR, QuickDraw::PAT_WHITE);
+    qd_.frameRect(iconR);
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawCenteredString(iconR, "Aa");
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(44, 21, "Fonts");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(44, 33, "7 installed Classic Mac fonts  -  Live specimen preview");
+
+    // Left list pane
+    int listW = 132;
+    MacRect listR = {42, 12, static_cast<int16_t>(height - 14), static_cast<int16_t>(12 + listW)};
+    qd_.fillRect(listR, QuickDraw::PAT_WHITE);
+    qd_.frameRect(listR);
+    for (int i = 0; i < 7; ++i) {
+        int ry = 46 + i * 26;
+        bool sel = (i == fontSuitcaseSel_);
+        MacRect rowR = {static_cast<int16_t>(ry), 14, static_cast<int16_t>(ry + 24), static_cast<int16_t>(10 + listW)};
+        if (sel) {
+            if (qd_.colorMode()) qd_.fillRectRGB(rowR, highlightColorRGB());
+            else qd_.fillRect(rowR, QuickDraw::PAT_BLACK);
+        }
+        qd_.state().txFont = kFontSuitcaseEntries[i].bitmapId;
+        qd_.state().txMode = (!qd_.colorMode() && sel) ? srcBic : srcOr;
+        qd_.drawStringAt(22, static_cast<int16_t>(ry + 16), kFontSuitcaseEntries[i].name);
+        qd_.state().txMode = srcOr;
+    }
+
+    // Right specimen card
+    MacRect pv = {42, static_cast<int16_t>(22 + listW), static_cast<int16_t>(height - 14), static_cast<int16_t>(width - 12)};
+    qd_.fillRect(pv, QuickDraw::PAT_WHITE);
+    qd_.frameRect(pv);
+
+    const FontSuitcaseEntry& e = kFontSuitcaseEntries[std::clamp(fontSuitcaseSel_, 0, 6)];
+    int px = pv.left + 14;
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(static_cast<int16_t>(px), 62, e.name);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(static_cast<int16_t>(px + 110), 62, e.kind);
+    qd_.moveTo(static_cast<int16_t>(px), 70); qd_.lineTo(static_cast<int16_t>(pv.right - 14), 70);
+
+    const std::string pangram = "The quick brown fox jumps over the lazy dog 0123456789";
+    if (e.isSymbol) {
+        qd_.state().txFont = FONT_CHICAGO;
+        qd_.drawStringAt(static_cast<int16_t>(px), 98, "Symbol / MacRoman Glyph Specimen:");
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(static_cast<int16_t>(px), 124, "\xA3 \xDB \xB4 \xA9 \xAA \xA5 \xB0 \xB1 \xB2 \xB3 \xB5 \xF0");
+        qd_.drawStringAt(static_cast<int16_t>(px), 148, "+ - * / = < > ( ) [ ] { } % & @ # $");
+        qd_.drawStringAt(static_cast<int16_t>(px), 174, "Verified baked in src/fonts.cpp MacRoman table.");
+    } else if (e.isTT && TrueTypeFonts::instance().available()) {
+        auto& tt = TrueTypeFonts::instance();
+        TTFontSpec sp12{e.ttFam, 13.0f, false, false, 0.0f, 0.0f};
+        TTFontSpec sp18{e.ttFam, 18.0f, false, false, 0.0f, 0.0f};
+        TTFontSpec sp22b{e.ttFam, 22.0f, true, false, 0.0f, 0.0f};
+        std::string head = std::string("Aa Bb Cc 0123456789  -  ") + e.name;
+        tt.drawText(qd_, sp22b, head.c_str(), head.size(), static_cast<float>(px), 98.0f, {24, 28, 36});
+        tt.drawText(qd_, sp18, "The quick brown fox jumps over", 30, static_cast<float>(px), 128.0f, {0, 0, 0});
+        tt.drawText(qd_, sp18, "the lazy dog 0123456789", 23, static_cast<float>(px), 152.0f, {0, 0, 0});
+        tt.drawText(qd_, sp12, pangram.c_str(), pangram.size(), static_cast<float>(px), 182.0f, {64, 70, 86});
+    } else {
+        qd_.state().txFont = e.bitmapId;
+        qd_.state().txFace = STYLE_PLAIN;
+        qd_.drawStringAt(static_cast<int16_t>(px), 96, "Plain: " + pangram.substr(0, 34));
+        qd_.drawStringAt(static_cast<int16_t>(px), 112, "       " + pangram.substr(34));
+        qd_.state().txFace = STYLE_BOLD;
+        qd_.drawStringAt(static_cast<int16_t>(px), 136, "Bold:  The quick brown fox jumps 0123456789");
+        qd_.state().txFace = STYLE_ITALIC;
+        qd_.drawStringAt(static_cast<int16_t>(px), 158, "Ital:  The quick brown fox jumps 0123456789");
+        qd_.state().txFace = STYLE_UNDERLINE;
+        qd_.drawStringAt(static_cast<int16_t>(px), 180, "Undl:  The quick brown fox jumps 0123456789");
+        qd_.state().txFace = STYLE_PLAIN;
+    }
+
+    qd_.moveTo(static_cast<int16_t>(px), 198); qd_.lineTo(static_cast<int16_t>(pv.right - 14), 198);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(static_cast<int16_t>(px), 216, "ABCDEFGHIJKLMNOPQRSTUVWXYZ  abcdefghijklmnopqrstuvwxyz");
+    qd_.drawStringAt(static_cast<int16_t>(px), 232, "0123456789  !@#$%&*()-+=[]{}|;:',.<>?/");
+    char idxBuf[48];
+    std::snprintf(idxBuf, sizeof(idxBuf), "%d of 7 fonts", fontSuitcaseSel_ + 1);
+    qd_.drawStringAt(static_cast<int16_t>(px), static_cast<int16_t>(pv.bottom - 10), idxBuf);
+}
+
+void MacDesktop::handleFontSuitcaseClick(const DeskWindow& w, int lx, int ly) {
+    (void)w;
+    if (lx >= 14 && lx <= 142 && ly >= 46 && ly <= 46 + 7 * 26) {
+        int idx = (ly - 46) / 26;
+        if (idx >= 0 && idx < 7) setFontSuitcaseSelectedIndex(idx);
     }
 }
 

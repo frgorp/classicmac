@@ -672,7 +672,9 @@ private:
 
     // Font Manager state
     bool fScaleDisable_ = false;
+    bool fractEnable_ = false;
     uint32_t fmOutPtr_ = 0;
+    uint32_t widthTabHandle_ = 0;
 
     // Multi-Flavor Scrap Manager (Macintosh Clipboard <-> Host Clipboard) state
     struct ScrapEntry {

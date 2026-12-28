@@ -137,6 +137,17 @@ struct EmulatorConfig {
     int speechRate = 180;              // 100..260 wpm
     bool speakAlerts = false;
 
+    // [accessibility] (Mac OS 7.5.5 Easy Access & CloseView)
+    bool stickyKeys = false;
+    bool slowKeys = false;
+    bool mouseKeys = false;
+    bool closeView2x = false;
+
+    // [applemenu] (Mac OS 7.5.5 Apple Menu Options control panel)
+    bool appleSubmenus = true;
+    int recentAppsMax = 10;            // 5 | 10 | 15 | 20
+    int recentDocsMax = 10;            // 5 | 10 | 15 | 20
+
     // [sharing] (Mac OS 7.5.5 Sharing Setup control panel)
     std::string owner_name = "Macintosh User";
     std::string macintosh_name = "Macintosh";

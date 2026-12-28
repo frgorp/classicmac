@@ -6179,5 +6179,192 @@ TEST_F(DesktopOS755Fixture, ParticlesPPCLauncherIntegration) {
     desktop.render();
 }
 
+TEST_F(DesktopOS755Fixture, AppleMenuOptionsSubmenusRecentLimitsAndPersistence) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Open Apple Menu Options from Control Panels -> General -> Apple Menu...
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 360, cp->rect.top + 54, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 360, cp->rect.top + 54);
+    const DeskWindow* am = findTopWin(desktop);
+    ASSERT_NE(am, nullptr);
+    ASSERT_EQ(am->kind, DeskWinKind::AppleMenuOpt);
+    EXPECT_TRUE(desktop.appleSubmenusEnabled());
+
+    // 2. Toggle Submenus Off & verify hover over Apple menu item 15 does not open cascading submenu
+    desktop.onMouseDown(am->rect.left + 60, am->rect.top + 100, false, false, false);
+    desktop.onMouseUp(am->rect.left + 60, am->rect.top + 100);
+    EXPECT_FALSE(desktop.appleSubmenusEnabled());
+    desktop.onMouseDown(16, 10, false, false, false);
+    int ry = 21;
+    for (int i = 0; i < 15; ++i) ry += (i == 1 || i == 8 || i == 14) ? 9 : 16;
+    desktop.onMouseMove(24, ry + 8, true);
+    EXPECT_TRUE(desktop.openSubmenuRect().empty());
+    desktop.onMouseUp(2, 2);
+    desktop.onMouseDown(400, 10, false, false, false);
+    desktop.onMouseUp(400, 10);
+
+    // Re-enable Submenus On
+    desktop.onMouseDown(am->rect.left + 60, am->rect.top + 80, false, false, false);
+    desktop.onMouseUp(am->rect.left + 60, am->rect.top + 80);
+    EXPECT_TRUE(desktop.appleSubmenusEnabled());
+
+    // 3. Test Recent Applications limit 5 -> 15 via UI buttons
+    desktop.onMouseDown(am->rect.left + 132, am->rect.top + 156, false, false, false); // 5
+    desktop.onMouseUp(am->rect.left + 132, am->rect.top + 156);
+    EXPECT_EQ(desktop.recentAppsMax(), 5);
+    for (int i = 0; i < 7; ++i) {
+        static const int kItems[7] = {3, 4, 5, 6, 7, 10, 11};
+        clickAppleMenuItem(desktop, kItems[i]);
+    }
+    EXPECT_EQ(desktop.recentApplicationNames().size(), 5u);
+
+    desktop.setRecentAppsMax(15);
+    desktop.setRecentDocsMax(20);
+    EXPECT_EQ(desktop.recentAppsMax(), 15);
+    EXPECT_EQ(desktop.recentDocsMax(), 20);
+
+    // 4. Verify [applemenu] EmulatorConfig INI roundtrip
+    EmulatorConfig cfg;
+    cfg.appleSubmenus = false;
+    cfg.recentAppsMax = 15;
+    cfg.recentDocsMax = 20;
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[applemenu]"), std::string::npos);
+    EXPECT_NE(ini.find("apple_submenus = false"), std::string::npos);
+    EXPECT_NE(ini.find("recent_apps_max = 15"), std::string::npos);
+    EXPECT_NE(ini.find("recent_docs_max = 20"), std::string::npos);
+
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_FALSE(loaded.appleSubmenus);
+    EXPECT_EQ(loaded.recentAppsMax, 15);
+    EXPECT_EQ(loaded.recentDocsMax, 20);
+}
+
+TEST_F(DesktopOS755Fixture, EasyAccessStickyKeysMouseKeysAndPersistence) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Open Easy Access from Control Panels -> General -> Easy Access...
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 360, cp->rect.top + 80, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 360, cp->rect.top + 80);
+    const DeskWindow* ea = findTopWin(desktop);
+    ASSERT_NE(ea, nullptr);
+    ASSERT_EQ(ea->kind, DeskWinKind::EasyAccessCP);
+
+    // 2. Toggle Sticky Keys, Slow Keys, Mouse Keys, CloseView 2x ON
+    desktop.onMouseDown(ea->rect.left + 40, ea->rect.top + 68, false, false, false);
+    desktop.onMouseUp(ea->rect.left + 40, ea->rect.top + 68);
+    EXPECT_TRUE(desktop.stickyKeysEnabled());
+
+    desktop.onMouseDown(ea->rect.left + 40, ea->rect.top + 114, false, false, false);
+    desktop.onMouseUp(ea->rect.left + 40, ea->rect.top + 114);
+    EXPECT_TRUE(desktop.slowKeysEnabled());
+
+    desktop.onMouseDown(ea->rect.left + 40, ea->rect.top + 158, false, false, false);
+    desktop.onMouseUp(ea->rect.left + 40, ea->rect.top + 158);
+    EXPECT_TRUE(desktop.mouseKeysEnabled());
+
+    desktop.onMouseDown(ea->rect.left + 40, ea->rect.top + 212, false, false, false);
+    desktop.onMouseUp(ea->rect.left + 40, ea->rect.top + 212);
+    EXPECT_TRUE(desktop.closeView2xEnabled());
+
+    // 3. Latch Sticky Cmd (macKeyCode 0x37), render badge, verify next key consumes latch
+    desktop.onKeyDown(0, 0x37, false, false);
+    EXPECT_TRUE(desktop.isStickyCmdLatched());
+    desktop.render();
+    desktop.onKeyDown('w', 0x0D, false, false); // Consumes Cmd -> Cmd+W closes Easy Access!
+    EXPECT_FALSE(desktop.isStickyCmdLatched());
+    EXPECT_NE(findTopWin(desktop)->kind, DeskWinKind::EasyAccessCP);
+
+    // 4. Verify Mouse Keys steers pointer via keypad 6 (right, 0x58) and 2 (down, 0x54)
+    MacPoint before = desktop.mousePos();
+    desktop.onKeyDown(0, 0x58, false, false);
+    desktop.onKeyDown(0, 0x54, false, false);
+    MacPoint after = desktop.mousePos();
+    EXPECT_GT(after.h, before.h);
+    EXPECT_GT(after.v, before.v);
+
+    // 5. Verify [accessibility] EmulatorConfig INI roundtrip
+    EmulatorConfig cfg;
+    cfg.stickyKeys = true;
+    cfg.slowKeys = true;
+    cfg.mouseKeys = true;
+    cfg.closeView2x = true;
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[accessibility]"), std::string::npos);
+    EXPECT_NE(ini.find("sticky_keys = true"), std::string::npos);
+    EXPECT_NE(ini.find("close_view_2x = true"), std::string::npos);
+
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_TRUE(loaded.stickyKeys);
+    EXPECT_TRUE(loaded.slowKeys);
+    EXPECT_TRUE(loaded.mouseKeys);
+    EXPECT_TRUE(loaded.closeView2x);
+}
+
+TEST_F(DesktopOS755Fixture, FontSuitcaseViewerSpecimensAndNavigation) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // Open Fonts suitcase & inspect all 7 Classic Mac fonts
+    desktop.openFontSuitcase();
+    const DeskWindow* fs = findTopWin(desktop);
+    ASSERT_NE(fs, nullptr);
+    ASSERT_EQ(fs->kind, DeskWinKind::FontSuitcase);
+    EXPECT_EQ(MacDesktop::fontSuitcaseCount(), 7);
+    EXPECT_STREQ(MacDesktop::fontSuitcaseNameAt(0), "Chicago 12");
+    EXPECT_STREQ(MacDesktop::fontSuitcaseNameAt(3), "Times");
+    EXPECT_STREQ(MacDesktop::fontSuitcaseNameAt(4), "Helvetica");
+    EXPECT_STREQ(MacDesktop::fontSuitcaseNameAt(6), "Symbol");
+
+    // Click row 3 ("Times"), arrow down to "Helvetica", arrow down to "Courier", render Symbol
+    desktop.onMouseDown(fs->rect.left + 60, fs->rect.top + 46 + 3 * 26 + 10, false, false, false);
+    desktop.onMouseUp(fs->rect.left + 60, fs->rect.top + 46 + 3 * 26 + 10);
+    EXPECT_EQ(desktop.fontSuitcaseSelectedIndex(), 3);
+    desktop.render();
+
+    desktop.onKeyDown(31, 0x7D, false, false);
+    EXPECT_EQ(desktop.fontSuitcaseSelectedIndex(), 4);
+    desktop.render();
+
+    desktop.setFontSuitcaseSelectedIndex(6);
+    desktop.render();
+    qd.setColorMode(false);
+    desktop.render();
+    qd.setColorMode(true);
+}
+
+TEST_F(DesktopOS755Fixture, Maze3DPPCLauncherIntegration) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    bool mazeOnHD = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "3D Maze (PPC)") mazeOnHD = true;
+    }
+    EXPECT_TRUE(mazeOnHD);
+
+    desktop.launchBuiltin68kApp("maze3d-ppc");
+    EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "maze3d-ppc");
+    if (desktop.isRunningPPCApp()) desktop.ppcToolbox().stopApplication();
+    desktop.render();
+}
+
 } // namespace
 } // namespace mac
