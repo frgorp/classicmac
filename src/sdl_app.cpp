@@ -173,14 +173,39 @@ void getPhosphorColors(PhosphorMode m, uint8_t& wr, uint8_t& wg, uint8_t& wb,
     }
 }
 
-const MacCursor* resolveActiveCursor(const MacDesktop& desktop) {
+const MacCursor* resolveActiveCursor(const MacDesktop& desktop, const Toolbox& tb,
+                                     const PPCColorCursor** outColorCursor = nullptr) {
+    if (outColorCursor) *outColorCursor = nullptr;
     if (desktop.isBooting() || desktop.isCursorHidden()) return nullptr;
+    if (desktop.isRunningPPCApp()) {
+        if (const PPCColorCursor* cc = desktop.ppcToolbox().activeColorCursor()) {
+            if (outColorCursor) *outColorCursor = cc;
+        }
+        if (const MacCursor* custom = desktop.activeCustomCursor()) return custom;
+        if (desktop.ppcToolbox().isOverSelectableText()) {
+            return &QuickDraw::standardCursor(CURSOR_IBEAM);
+        }
+        return &QuickDraw::standardCursor(CURSOR_ARROW);
+    }
     if (const MacCursor* custom = desktop.activeCustomCursor()) return custom;
-    return &QuickDraw::standardCursor(desktop.activeCursor());
+    CursorType ct = desktop.activeCursor();
+    if (ct == CURSOR_ARROW) {
+        bool webContext = tb.isAppRunning();
+        if (!webContext) {
+            if (const DeskWindow* aw = desktop.activeWindow()) {
+                webContext = (!aw->shaded && aw->kind == DeskWinKind::WebBrowser);
+            }
+        }
+        if (webContext && tb.webEngine().isOverSelectableText()) {
+            return &QuickDraw::standardCursor(CURSOR_IBEAM);
+        }
+    }
+    return &QuickDraw::standardCursor(ct);
 }
 
 void buildRGBFramebuffer(const Memory& mem, const QuickDraw& qd, PhosphorMode phosphor,
-                         const MacCursor* cursor, MacPoint cursorPos, std::vector<uint8_t>& outRGB) {
+                         const MacCursor* cursor, MacPoint cursorPos, std::vector<uint8_t>& outRGB,
+                         const PPCColorCursor* colorCursor = nullptr) {
     int sw = static_cast<int>(mem.screenWidth());
     int sh = static_cast<int>(mem.screenHeight());
     int rowBytes = static_cast<int>(mem.screenRowBytes());
@@ -207,7 +232,24 @@ void buildRGBFramebuffer(const Memory& mem, const QuickDraw& qd, PhosphorMode ph
         }
     }
 
-    if (cursor) {
+    if (colorCursor) {
+        int baseX = cursorPos.h - colorCursor->hotH;
+        int baseY = cursorPos.v - colorCursor->hotV;
+        for (int r = 0; r < 16; ++r) {
+            int gy = baseY + r;
+            if (gy < 0 || gy >= sh) continue;
+            for (int c = 0; c < 16; ++c) {
+                int gx = baseX + c;
+                if (gx < 0 || gx >= sw) continue;
+                uint32_t px = colorCursor->rgba[static_cast<size_t>(r * 16 + c)];
+                if ((px & 0xFF000000u) == 0u) continue;
+                size_t dst = static_cast<size_t>((gy * sw + gx) * 3);
+                outRGB[dst + 0] = static_cast<uint8_t>((px >> 16) & 0xFFu);
+                outRGB[dst + 1] = static_cast<uint8_t>((px >> 8)  & 0xFFu);
+                outRGB[dst + 2] = static_cast<uint8_t>(px & 0xFFu);
+            }
+        }
+    } else if (cursor) {
         int baseX = cursorPos.h - cursor->hotH;
         int baseY = cursorPos.v - cursor->hotV;
         for (int r = 0; r < 16; ++r) {
@@ -234,7 +276,8 @@ void buildRGBFramebuffer(const Memory& mem, const QuickDraw& qd, PhosphorMode ph
 }
 
 void buildRGBAFramebuffer(const Memory& mem, const QuickDraw& qd, PhosphorMode phosphor,
-                          const MacCursor* cursor, MacPoint cursorPos, std::vector<uint32_t>& outRGBA) {
+                          const MacCursor* cursor, MacPoint cursorPos, std::vector<uint32_t>& outRGBA,
+                          const PPCColorCursor* colorCursor = nullptr) {
     int sw = static_cast<int>(mem.screenWidth());
     int sh = static_cast<int>(mem.screenHeight());
     int rowBytes = static_cast<int>(mem.screenRowBytes());
@@ -283,7 +326,25 @@ void buildRGBAFramebuffer(const Memory& mem, const QuickDraw& qd, PhosphorMode p
         }
     }
 
-    if (cursor) {
+    if (colorCursor) {
+        int baseX = cursorPos.h - colorCursor->hotH;
+        int baseY = cursorPos.v - colorCursor->hotV;
+        for (int r = 0; r < 16; ++r) {
+            int gy = baseY + r;
+            if (gy < 0 || gy >= sh) continue;
+            uint32_t* dstRow = outRGBA.data() + static_cast<size_t>(gy) * sw;
+            for (int c = 0; c < 16; ++c) {
+                int gx = baseX + c;
+                if (gx < 0 || gx >= sw) continue;
+                uint32_t px = colorCursor->rgba[static_cast<size_t>(r * 16 + c)];
+                if ((px & 0xFF000000u) == 0u) continue;
+                dstRow[gx] = detail::packRGBA(
+                    static_cast<uint8_t>((px >> 16) & 0xFFu),
+                    static_cast<uint8_t>((px >> 8)  & 0xFFu),
+                    static_cast<uint8_t>(px & 0xFFu));
+            }
+        }
+    } else if (cursor) {
         const uint32_t blackPx = detail::packRGBA(0, 0, 0);
         const uint32_t whitePx = detail::packRGBA(255, 255, 255);
         int baseX = cursorPos.h - cursor->hotH;
@@ -374,6 +435,9 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     tb_.onSetClipboard = [](const std::string& text) {
         SDL_SetClipboardText(text.c_str());
     };
+    desktop_.ppcToolbox().setWebEngine(&tb_.webEngine());
+    desktop_.ppcToolbox().onGetClipboard = tb_.onGetClipboard;
+    desktop_.ppcToolbox().onSetClipboard = tb_.onSetClipboard;
 
     // Load persisted user settings from classicmac.ini (if present), then apply explicit CLI overrides
     EmulatorConfig cfg;
@@ -447,7 +511,11 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
         desktop_.mountExternalFile(opts_.openFile, msg);
     }
     if (!opts_.runDemo.empty()) {
-        desktop_.launchBuiltin68kApp(opts_.runDemo);
+        if (opts_.runDemo == "browser-ppc" || opts_.runDemo == "macweb-ppc") {
+            desktop_.launchBuiltinPPCApp("browser-ppc");
+        } else {
+            desktop_.launchBuiltin68kApp(opts_.runDemo);
+        }
     }
 }
 
@@ -572,16 +640,20 @@ void ClassicMacApp::ensureShaderProgram() {
 }
 
 void ClassicMacApp::uploadFramebufferTexture(bool useLinear) {
-    const MacCursor* curPtr = resolveActiveCursor(desktop_);
+    const PPCColorCursor* colorCurPtr = nullptr;
+    const MacCursor* curPtr = resolveActiveCursor(desktop_, tb_, &colorCurPtr);
     const MacPoint curPos = desktop_.cursorPos();
     const int sw = static_cast<int>(mem_.screenWidth());
     const int sh = static_cast<int>(mem_.screenHeight());
     const bool colorMode = qd_.colorMode();
     const bool indexedMode = mem_.indexedColorMode();
 
-    bool cursorChanged = (curPtr != lastUploadedCursor_);
-    if (!cursorChanged && curPtr != nullptr) {
+    bool cursorChanged = (curPtr != lastUploadedCursor_) || (colorCurPtr != lastUploadedColorCursor_);
+    if (!cursorChanged && (curPtr != nullptr || colorCurPtr != nullptr)) {
         if (curPos.h != lastUploadedCursorPos_.h || curPos.v != lastUploadedCursorPos_.v) {
+            cursorChanged = true;
+        } else if (colorCurPtr != nullptr &&
+                   std::memcmp(&lastUploadedColorCursorData_, colorCurPtr, sizeof(PPCColorCursor)) != 0) {
             cursorChanged = true;
         } else if (curPtr == desktop_.activeCustomCursor() &&
                    std::memcmp(&lastUploadedCursorData_, curPtr, sizeof(MacCursor)) != 0) {
@@ -609,7 +681,7 @@ void ClassicMacApp::uploadFramebufferTexture(bool useLinear) {
 
     if (!needUpload) return;
 
-    buildRGBAFramebuffer(mem_, qd_, phosphor_, curPtr, curPos, srcRGBA_);
+    buildRGBAFramebuffer(mem_, qd_, phosphor_, curPtr, curPos, srcRGBA_, colorCurPtr);
 
     if (sw != texW_ || sh != texH_) {
         texW_ = sw;
@@ -626,6 +698,8 @@ void ClassicMacApp::uploadFramebufferTexture(bool useLinear) {
     lastUploadedPhosphor_ = phosphor_;
     lastUploadedCursor_ = curPtr;
     if (curPtr) lastUploadedCursorData_ = *curPtr;
+    lastUploadedColorCursor_ = colorCurPtr;
+    if (colorCurPtr) lastUploadedColorCursorData_ = *colorCurPtr;
     lastUploadedCursorPos_ = curPos;
     lastUploadedCpuInsns_ = totalCpuInsns;
 }
@@ -919,7 +993,7 @@ void ClassicMacApp::executeFileAction(int mode, const std::string& path) {
         if (shaders_.loadCustomFragmentFile(path, err)) customShaderPath_ = path;
         else alertMsg_ = err;
     } else if (mode == 2) {
-        const MacCursor* curPtr = resolveActiveCursor(desktop_);
+        const MacCursor* curPtr = resolveActiveCursor(desktop_, tb_);
         const auto* scanMod = shaders_.findModifier("scanlines");
         bool scanOn = scanMod && scanMod->enabled;
         if (!saveFramebufferPPM(mem_, qd_, path, scale_, phosphor_, scanOn, curPtr, desktop_.cursorPos())) {
@@ -1197,6 +1271,10 @@ void ClassicMacApp::renderMainMenuBar() {
         if (ImGui::MenuItem("Mount Host Folder as Volume...")) triggerMountHostFolder();
         if (ImGui::MenuItem("Save Settings (classicmac.ini)")) saveConfigNow(true);
         ImGui::Separator();
+        if (ImGui::BeginMenu("Launch PPC Demo")) {
+            if (ImGui::MenuItem("MacWeb (PPC)")) { cpuPaused_ = false; desktop_.launchBuiltinPPCApp("browser-ppc"); }
+            ImGui::EndMenu();
+        }
         if (ImGui::BeginMenu("Launch 68k Demo")) {
             if (ImGui::MenuItem("MacWeb Browser (68000)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("browser"); }
             if (ImGui::MenuItem("Bounce (68000)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("bounce"); }
@@ -1205,7 +1283,7 @@ void ClassicMacApp::renderMainMenuBar() {
             if (ImGui::MenuItem("Hello Macintosh (68000)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("hello"); }
             ImGui::EndMenu();
         }
-        if (ImGui::MenuItem("Force Quit 68k App", "Ctrl+K", false, desktop_.isRunning68kApp())) {
+        if (ImGui::MenuItem("Force Quit Running App", "Ctrl+K", false, desktop_.isRunning68kApp())) {
             desktop_.forceQuitApp();
         }
         if (ImGui::MenuItem("Reset Macintosh", "Ctrl+R")) {
@@ -1432,6 +1510,8 @@ void ClassicMacApp::renderDebuggerWindow() {
                            "Mac OS 7.5.5 HLE Desktop active (68000 CPU is idle until a 68k app runs).");
         ImGui::TextDisabled("Quick-launch a 68000 app to inspect live registers, stepping, and A-line traps:");
         if (ImGui::SmallButton("Launch Bounce")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("bounce"); }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Launch MacWeb (PPC)")) { cpuPaused_ = false; desktop_.launchBuiltinPPCApp("browser-ppc"); }
         ImGui::SameLine();
         if (ImGui::SmallButton("Launch MacWeb (68k)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("browser"); }
         ImGui::SameLine();
@@ -2243,7 +2323,7 @@ int ClassicMacApp::run() {
         for (int i = 0; i < opts_.headlessFrames; ++i) {
             desktop_.tick();
         }
-        const MacCursor* curPtr = resolveActiveCursor(desktop_);
+        const MacCursor* curPtr = resolveActiveCursor(desktop_, tb_);
         bool ok = saveFramebufferPPM(mem_, qd_, opts_.headlessScreenshot, scale_,
                                      PhosphorMode::ClassicCRT, opts_.scanlines,
                                      curPtr, desktop_.cursorPos());

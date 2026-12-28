@@ -1,5 +1,6 @@
 #include "toolbox.h"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -83,6 +84,23 @@ void Toolbox::reset() {
     classicGrafPorts_.clear();
     menuTrack_ = {};
     growTrack_ = {};
+    dragTrack_ = {};
+    teClickTrack_ = {};
+    lastTEClickTick_ = 0;
+    lastTEClickPt_ = {};
+    teScrapText_.clear();
+    webUsedInApp_ = false;
+    webNeedsRepaint_ = false;
+    webViewportLocal_ = {};
+    webViewportGlobal_ = {};
+    lastWebClickTick_ = 0;
+    lastWebClickPt_ = {};
+    lastWebUrl_.clear();
+    lastWebTitle_.clear();
+    lastWebStatus_.clear();
+    lastWebHtmlSize_ = 0;
+    lastWebContentH_ = 0;
+    lastWebScrollY_ = 0;
     ctrlTrack_ = {};
     tmTasks_.clear();
     stdFile_ = {};
@@ -163,6 +181,23 @@ void Toolbox::stopApplication() {
     classicGrafPorts_.clear();
     menuTrack_ = {};
     growTrack_ = {};
+    dragTrack_ = {};
+    teClickTrack_ = {};
+    lastTEClickTick_ = 0;
+    lastTEClickPt_ = {};
+    teScrapText_.clear();
+    webUsedInApp_ = false;
+    webNeedsRepaint_ = false;
+    webViewportLocal_ = {};
+    webViewportGlobal_ = {};
+    lastWebClickTick_ = 0;
+    lastWebClickPt_ = {};
+    lastWebUrl_.clear();
+    lastWebTitle_.clear();
+    lastWebStatus_.clear();
+    lastWebHtmlSize_ = 0;
+    lastWebContentH_ = 0;
+    lastWebScrollY_ = 0;
     ctrlTrack_ = {};
     tmTasks_.clear();
     stdFile_ = {};
@@ -475,6 +510,9 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xAE05: return "_WebToggleJS";
         case 0xAE06: return "_WebGetStatus";
         case 0xAE07: return "_WebKey";
+        case 0xAE08: return "_WebPoll";
+        case 0xAE09: return "_WebSelectAll";
+        case 0xAE0A: return "_WebCopy";
         case 0xAA00: return "_OpenCPort";
         case 0xAA01: return "_InitCPort";
         case 0xAA02: return "_CloseCPort";
@@ -1376,6 +1414,28 @@ void Toolbox::redrawDesktopAndWindows() {
     qd_.setTargetSurface(savedSurf);
 }
 
+bool Toolbox::pollWebEngineChanges() {
+    bool changed = web_.poll();
+    if (!changed && (web_.currentUrl() != lastWebUrl_ ||
+                     web_.pageTitle() != lastWebTitle_ ||
+                     web_.statusText() != lastWebStatus_ ||
+                     web_.pageHtml().size() != lastWebHtmlSize_ ||
+                     web_.contentHeight() != lastWebContentH_ ||
+                     web_.scrollY() != lastWebScrollY_)) {
+        changed = true;
+    }
+    return changed;
+}
+
+void Toolbox::snapshotWebEngineState() {
+    lastWebUrl_ = web_.currentUrl();
+    lastWebTitle_ = web_.pageTitle();
+    lastWebStatus_ = web_.statusText();
+    lastWebHtmlSize_ = web_.pageHtml().size();
+    lastWebContentH_ = web_.contentHeight();
+    lastWebScrollY_ = web_.scrollY();
+}
+
 void Toolbox::tickFrame(int maxInstructions) {
     ticks_++;
     mem_.write32(lm::Ticks, ticks_);
@@ -1396,6 +1456,16 @@ void Toolbox::tickFrame(int maxInstructions) {
     consecutiveTickPolls_ = 0;
     idleYieldFrame_ = false;
     cpu_.yieldRequested = false;
+
+    // Pump async WebEngine HTTP/CSS/image/video/DOM updates BEFORE CPU slice so MacWeb (68k)
+    // immediately receives updateEvt & repaints on the same frame without requiring a click!
+    if (appRunning_ && !cpu_.halted && webUsedInApp_) {
+        if (pollWebEngineChanges()) {
+            webNeedsRepaint_ = true;
+            if (auto* fw = frontWindow()) fw->needsUpdate = true;
+            mem_.markDisplayDirty();
+        }
+    }
 
     if (isSpeedUnlocked() || turboSpeed_) {
         // Unlocked / Turbo Mode: Run at full host speed up to a 10ms 60Hz frame budget
@@ -1430,6 +1500,7 @@ void Toolbox::tickFrame(int maxInstructions) {
         soundDriverAsyncPB_ = 0;
     }
     if (appRunning_ && web_.isHoldingScrollbar() && web_.tickScrollbarHold(16)) {
+        webNeedsRepaint_ = true;
         if (auto* fw = frontWindow()) fw->needsUpdate = true;
         mem_.markDisplayDirty();
     }
@@ -1528,6 +1599,12 @@ void Toolbox::postMouseUp(int x, int y, uint16_t modifiers) {
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
     mouseBtnDown_ = false;
     web_.endScrollbarDrag();
+    if (webUsedInApp_ && web_.isSelectingText()) {
+        web_.endTextSelection();
+        webNeedsRepaint_ = true;
+        if (auto* fw = frontWindow()) fw->needsUpdate = true;
+        mem_.markDisplayDirty();
+    }
     curModifiers_ = modifiers | 0x0080u;
     mem_.writePoint(lm::Mouse, mousePos_);
     mem_.write8(lm::MBState, 0x80);
@@ -1547,9 +1624,22 @@ void Toolbox::postMouseMove(int x, int y, bool buttonDown) {
     mem_.write8(lm::MBState, buttonDown ? 0x00 : 0x80);
     if (buttonDown && web_.isDraggingScrollbar()) {
         web_.handleScrollbarDrag(y);
-        // Trigger immediate repaint in 68k MacWeb so scrollbar dragging scrolls live!
+        webNeedsRepaint_ = true;
         if (auto* fw = frontWindow()) fw->needsUpdate = true;
         mem_.markDisplayDirty();
+    } else if (buttonDown && webUsedInApp_ && web_.isSelectingText() && !webViewportGlobal_.empty()) {
+        int vx = x - webViewportGlobal_.left;
+        int vy = y - webViewportGlobal_.top;
+        if (web_.updateTextSelection(vx, vy)) {
+            webNeedsRepaint_ = true;
+            if (auto* fw = frontWindow()) fw->needsUpdate = true;
+            mem_.markDisplayDirty();
+        }
+    } else if (!buttonDown && webUsedInApp_ && !webViewportGlobal_.empty() &&
+               webViewportGlobal_.contains(x, y)) {
+        int vx = x - webViewportGlobal_.left;
+        int vy = y - webViewportGlobal_.top;
+        web_.handleMouseMove(vx, vy, webViewportLocal_, true);
     }
 }
 
@@ -1580,22 +1670,43 @@ void Toolbox::postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers)
     if (macKeyCode < 128) {
         setKeyMapBit(macKeyCode, true);
     }
-    // Allow Cmd/Ctrl+C/X/V directly into focused HTML inputs inside native 68k MacWeb!
-    if ((modifiers & 0x0100u) != 0 && web_.hasFocusedInput()) {
+    // Allow Cmd/Ctrl+A/C/X/V directly in native 68k MacWeb (focused HTML inputs & page text selection)!
+    if ((modifiers & 0x0100u) != 0 && webUsedInApp_) {
         uint8_t lo = (ascii >= 'A' && ascii <= 'Z') ? static_cast<uint8_t>(ascii + 32) : ascii;
-        if (lo == 'c') {
-            std::string s = web_.copyFocusedInput();
-            if (!s.empty()) setHostClipboardText(s);
-            return;
-        }
-        if (lo == 'x') {
-            std::string s = web_.cutFocusedInput();
-            if (!s.empty()) setHostClipboardText(s);
-            return;
-        }
-        if (lo == 'v') {
-            web_.pasteIntoFocusedInput(getHostClipboardText());
-            return;
+        if (web_.hasFocusedInput()) {
+            if (lo == 'c') {
+                std::string s = web_.copyFocusedInput();
+                if (!s.empty()) setHostClipboardText(s);
+                return;
+            }
+            if (lo == 'x') {
+                std::string s = web_.cutFocusedInput();
+                if (!s.empty()) setHostClipboardText(s);
+                webNeedsRepaint_ = true;
+                if (auto* fw = frontWindow()) fw->needsUpdate = true;
+                mem_.markDisplayDirty();
+                return;
+            }
+            if (lo == 'v') {
+                web_.pasteIntoFocusedInput(getHostClipboardText());
+                webNeedsRepaint_ = true;
+                if (auto* fw = frontWindow()) fw->needsUpdate = true;
+                mem_.markDisplayDirty();
+                return;
+            }
+        } else {
+            if (lo == 'a') {
+                web_.selectAllText();
+                webNeedsRepaint_ = true;
+                if (auto* fw = frontWindow()) fw->needsUpdate = true;
+                mem_.markDisplayDirty();
+                return;
+            }
+            if (lo == 'c' && web_.hasTextSelection()) {
+                std::string s = web_.selectedText();
+                if (!s.empty()) setHostClipboardText(s);
+                return;
+            }
         }
     }
     MacEvent ev;
@@ -3347,8 +3458,9 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             }
             return true;
         }
-        // Mac OS 7.5.5 HLE Web Browser Extension Traps (0xAE00..0xAE07 — non-conflicting!)
+        // Mac OS 7.5.5 HLE Web Browser Extension Traps (0xAE00..0xAE0A — non-conflicting!)
         case 0xAE00: { // _WebNavigate(urlPStringPtr)
+            webUsedInApp_ = true;
             uint32_t strPtr = cpu_.pop32();
             std::string url = mem_.readPString(strPtr);
             if (url == "@back") web_.goBack();
@@ -3356,50 +3468,123 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             else if (url == "@home") web_.goHome();
             else if (url == "@reload") web_.reload();
             else web_.navigate(url);
+            webNeedsRepaint_ = true;
             return true;
         }
         case 0xAE01: { // _WebRender(viewportRectPtr)
+            webUsedInApp_ = true;
             uint32_t rPtr = cpu_.pop32();
             web_.poll();
+            webNeedsRepaint_ = false;
             syncQuickDrawFromPort(currentPort_);
-            web_.render(mem_.readRect(rPtr), true);
+            webViewportLocal_ = mem_.readRect(rPtr);
+            const MacPoint& orig = qd_.state().origin;
+            webViewportGlobal_ = {
+                static_cast<int16_t>(webViewportLocal_.top + orig.v),
+                static_cast<int16_t>(webViewportLocal_.left + orig.h),
+                static_cast<int16_t>(webViewportLocal_.bottom + orig.v),
+                static_cast<int16_t>(webViewportLocal_.right + orig.h)
+            };
+            web_.render(webViewportLocal_, true);
+            snapshotWebEngineState();
+            mem_.markDisplayDirty();
             return true;
         }
         case 0xAE02: { // _WebClick(localPtLong, viewportRectPtr)
+            webUsedInApp_ = true;
             uint32_t rPtr = cpu_.pop32();
             uint32_t ptVal = cpu_.pop32();
             int16_t lv = static_cast<int16_t>((ptVal >> 16) & 0xFFFF);
             int16_t lh = static_cast<int16_t>(ptVal & 0xFFFF);
+            syncQuickDrawFromPort(currentPort_);
             MacRect vp = mem_.readRect(rPtr);
+            webViewportLocal_ = vp;
+            const MacPoint& orig = qd_.state().origin;
+            webViewportGlobal_ = {
+                static_cast<int16_t>(vp.top + orig.v),
+                static_cast<int16_t>(vp.left + orig.h),
+                static_cast<int16_t>(vp.bottom + orig.v),
+                static_cast<int16_t>(vp.right + orig.h)
+            };
             if (vp.contains(lh, lv)) {
-                web_.handleClick(lh - vp.left, lv - vp.top, vp, true);
+                bool dblClick = (ticks_ - lastWebClickTick_ <= 30) &&
+                                std::abs(static_cast<int>(lh) - static_cast<int>(lastWebClickPt_.h)) <= 4 &&
+                                std::abs(static_cast<int>(lv) - static_cast<int>(lastWebClickPt_.v)) <= 4;
+                lastWebClickTick_ = ticks_;
+                lastWebClickPt_ = {lv, lh};
+                int vx = lh - vp.left;
+                int vy = lv - vp.top;
+                bool handled = web_.handleClick(vx, vy, vp, true);
+                if (!handled) {
+                    if (web_.beginTextSelection(vx, vy, vp, true, dblClick)) {
+                        if (!mouseBtnDown_) {
+                            web_.endTextSelection();
+                        }
+                    }
+                } else if (web_.hasTextSelection()) {
+                    web_.clearTextSelection();
+                }
+                webNeedsRepaint_ = true;
+                mem_.markDisplayDirty();
             }
             return true;
         }
         case 0xAE03: { // _WebScroll(deltaY: int16)
+            webUsedInApp_ = true;
             int16_t dy = static_cast<int16_t>(cpu_.pop16());
             web_.scrollBy(dy);
+            webNeedsRepaint_ = true;
             return true;
         }
         case 0xAE04: { // _WebGetURL(outPStringPtr)
+            webUsedInApp_ = true;
             uint32_t strPtr = cpu_.pop32();
             if (strPtr) mem_.writePString(strPtr, web_.currentUrl(), 62);
             return true;
         }
         case 0xAE05: { // _WebToggleJS()
+            webUsedInApp_ = true;
             web_.setJsEnabled(!web_.jsEnabled());
             web_.reload();
+            webNeedsRepaint_ = true;
             return true;
         }
         case 0xAE06: { // _WebGetStatus(outPStringPtr)
+            webUsedInApp_ = true;
             uint32_t strPtr = cpu_.pop32();
             if (strPtr) mem_.writePString(strPtr, web_.statusText(), 62);
             return true;
         }
         case 0xAE07: { // _WebKey(ascii: int16) -> D0 = 1 if consumed by focused HTML input, 0 otherwise
+            webUsedInApp_ = true;
             uint8_t ch = static_cast<uint8_t>(cpu_.pop16() & 0xFF);
             bool used = web_.hasFocusedInput() && web_.handleKeyDown(ch, false, false);
+            if (used) webNeedsRepaint_ = true;
             cpu_.d[0] = used ? 1u : 0u;
+            return true;
+        }
+        case 0xAE08: { // _WebPoll() -> D0 = 1 if async web load/image/video/selection updated, 0 otherwise
+            webUsedInApp_ = true;
+            if (pollWebEngineChanges()) webNeedsRepaint_ = true;
+            cpu_.d[0] = webNeedsRepaint_ ? 1u : 0u;
+            return true;
+        }
+        case 0xAE09: { // _WebSelectAll()
+            webUsedInApp_ = true;
+            web_.selectAllText();
+            webNeedsRepaint_ = true;
+            mem_.markDisplayDirty();
+            return true;
+        }
+        case 0xAE0A: { // _WebCopy() -> D0 = 1 if text copied to host clipboard + 68k scrap
+            webUsedInApp_ = true;
+            std::string sel = web_.hasFocusedInput() ? web_.copyFocusedInput() : web_.selectedText();
+            if (!sel.empty()) {
+                setHostClipboardText(sel);
+                cpu_.d[0] = 1u;
+            } else {
+                cpu_.d[0] = 0u;
+            }
             return true;
         }
         case 0xA870: { // _LocalToGlobal(VAR pt)
@@ -4097,6 +4282,7 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
         case 0xA92D: { // _CloseWindow
             uint32_t wPtr = cpu_.pop32() & 0x00FFFFFFu;
             if (growTrack_.active && growTrack_.windowPtr == wPtr) growTrack_ = {};
+            if (dragTrack_.active && dragTrack_.windowPtr == wPtr) dragTrack_ = {};
             windows_.erase(std::remove_if(windows_.begin(), windows_.end(),
                 [wPtr](const HLEWindow& w) { return w.ptr == wPtr; }), windows_.end());
             if (op == 0xA914) mem_.disposePtr(wPtr);
@@ -4506,50 +4692,169 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             cpu_.pop16(); cpu_.pop16(); cpu_.pop32();
             return true;
         }
-        case 0xA925: { // _DragWindow(win, startPt, boundsRect)
-            while (!events_.empty() && events_.front().what == MacEventWhat::mouseUp) {
-                mousePos_ = events_.front().where;
-                mouseBtnDown_ = false;
-                events_.pop_front();
+        case 0xA925: { // _DragWindow(win, startPt, boundsRect) — live dotted gray XOR drop outline!
+            auto drawDragOutline = [&](const MacRect& contentR, int16_t titleH) {
+                PortSurface savedSurf = qd_.targetSurface();
+                qd_.clearTargetSurface();
+                GrafState saved = qd_.state();
+                qd_.resetClip();
+                qd_.setOrigin(0, 0);
+                qd_.penNormal();
+                qd_.state().penMode = patXor;
+                qd_.state().penPat = QuickDraw::PAT_GRAY;
+                MacRect outer = {
+                    static_cast<int16_t>(contentR.top - titleH),
+                    contentR.left,
+                    contentR.bottom,
+                    contentR.right
+                };
+                qd_.frameRect(outer);
+                if (titleH > 0 && contentR.width() > 2) {
+                    qd_.paintRect({static_cast<int16_t>(contentR.top - 1),
+                                   static_cast<int16_t>(contentR.left + 1),
+                                   contentR.top,
+                                   static_cast<int16_t>(contentR.right - 1)});
+                }
+                qd_.state() = saved;
+                qd_.setTargetSurface(savedSurf);
+                mem_.markDisplayDirty();
+            };
+
+            if (!dragTrack_.active) {
+                uint32_t boundsPtr = mem_.read32(cpu_.a[7] + 0) & 0x00FFFFFFu;
+                uint32_t startPt   = mem_.read32(cpu_.a[7] + 4);
+                uint32_t wPtr      = mem_.read32(cpu_.a[7] + 8) & 0x00FFFFFFu;
+                HLEWindow* w = findWindowByPtr(wPtr);
+                if (!w) {
+                    cpu_.pop32(); cpu_.pop32(); cpu_.pop32();
+                    return true;
+                }
+                int16_t sv = static_cast<int16_t>((startPt >> 16) & 0xFFFF);
+                int16_t sh = static_cast<int16_t>(startPt & 0xFFFF);
+                int16_t mbarH = static_cast<int16_t>(mem_.read16(lm::MBarHeight));
+                MacRect lim = {mbarH, 0, static_cast<int16_t>(mem_.screenHeight()), static_cast<int16_t>(mem_.screenWidth())};
+                if (boundsPtr != 0 && boundsPtr + 8u <= RAM_SIZE) {
+                    MacRect br = mem_.readRect(boundsPtr);
+                    if (!br.empty()) lim = br;
+                }
+                int16_t bp = static_cast<int16_t>(w->procID & 0x000Fu);
+                int16_t th = (w->procID >= 2048 || w->procID == 544) ? 11 : ((bp == 1 || bp == 2 || bp == 3) ? 0 : 19);
+
+                dragTrack_ = {};
+                dragTrack_.active = true;
+                dragTrack_.windowPtr = w->ptr;
+                dragTrack_.origRect = w->contentRect;
+                dragTrack_.limitRect = lim;
+                dragTrack_.startPt = {sv, sh};
+                dragTrack_.titleH = th;
+                dragTrack_.outlineDrawn = false;
             }
-            if (mouseBtnDown_) {
+
+            bool done = !mouseBtnDown_;
+            while (!events_.empty()) {
+                MacEvent ev = events_.front();
+                if (ev.what == MacEventWhat::mouseUp) {
+                    events_.pop_front();
+                    mousePos_ = ev.where;
+                    mouseBtnDown_ = false;
+                    done = true;
+                    break;
+                } else if (ev.what == MacEventWhat::nullEvent) {
+                    events_.pop_front();
+                } else {
+                    break;
+                }
+            }
+
+            int16_t curH = mousePos_.h;
+            int16_t curV = mousePos_.v;
+            if (!dragTrack_.limitRect.empty()) {
+                curH = std::clamp<int16_t>(curH, dragTrack_.limitRect.left,
+                                           static_cast<int16_t>(dragTrack_.limitRect.right - 1));
+                curV = std::clamp<int16_t>(curV, dragTrack_.limitRect.top,
+                                           static_cast<int16_t>(dragTrack_.limitRect.bottom - 1));
+            }
+            int16_t dh = static_cast<int16_t>(curH - dragTrack_.startPt.h);
+            int16_t dv = static_cast<int16_t>(curV - dragTrack_.startPt.v);
+            int16_t mbarH = static_cast<int16_t>(mem_.read16(lm::MBarHeight));
+            int16_t minTop = static_cast<int16_t>(std::max<int16_t>(20, mbarH) + dragTrack_.titleH);
+            int16_t origW = static_cast<int16_t>(dragTrack_.origRect.width());
+            int16_t origH = static_cast<int16_t>(dragTrack_.origRect.height());
+            int16_t newL = static_cast<int16_t>(dragTrack_.origRect.left + dh);
+            int16_t newT = std::max<int16_t>(minTop, static_cast<int16_t>(dragTrack_.origRect.top + dv));
+            MacRect previewR = {newT, newL, static_cast<int16_t>(newT + origH), static_cast<int16_t>(newL + origW)};
+
+            if (!done) {
+                if (!dragTrack_.outlineDrawn ||
+                    previewR.left != dragTrack_.drawnRect.left ||
+                    previewR.top != dragTrack_.drawnRect.top) {
+                    if (dragTrack_.outlineDrawn) {
+                        drawDragOutline(dragTrack_.drawnRect, dragTrack_.titleH);
+                    }
+                    drawDragOutline(previewR, dragTrack_.titleH);
+                    dragTrack_.outlineDrawn = true;
+                    dragTrack_.drawnRect = previewR;
+                }
                 cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
                 idleYieldFrame_ = true;
                 cpu_.requestYield();
                 return true;
             }
-            /*uint32_t boundsPtr =*/ cpu_.pop32();
-            uint32_t startPt = cpu_.pop32();
-            uint32_t wPtr = cpu_.pop32() & 0x00FFFFFFu;
-            int16_t sv = static_cast<int16_t>((startPt >> 16) & 0xFFFF);
-            int16_t sh = static_cast<int16_t>(startPt & 0xFFFF);
+
+            if (dragTrack_.outlineDrawn) {
+                drawDragOutline(dragTrack_.drawnRect, dragTrack_.titleH);
+                dragTrack_.outlineDrawn = false;
+            }
+
+            uint32_t wPtr = dragTrack_.windowPtr;
+            int16_t th = dragTrack_.titleH;
+            MacRect origR = dragTrack_.origRect;
+            dragTrack_.active = false;
+
+            cpu_.pop32(); // boundsRect
+            cpu_.pop32(); // startPt
+            cpu_.pop32(); // win
+
             if (auto* w = findWindowByPtr(wPtr)) {
-                int16_t dh = static_cast<int16_t>(mousePos_.h - sh);
-                int16_t dv = static_cast<int16_t>(mousePos_.v - sv);
-                int16_t bp = static_cast<int16_t>(w->procID & 0x000Fu);
-                int16_t th = (w->procID >= 2048 || w->procID == 544) ? 11 : ((bp == 1 || bp == 2 || bp == 3) ? 0 : 19);
-                int16_t minTop = static_cast<int16_t>(20 + th);
-                w->contentRect.left = static_cast<int16_t>(w->contentRect.left + dh);
-                w->contentRect.right = static_cast<int16_t>(w->contentRect.right + dh);
-                w->contentRect.top = std::max<int16_t>(minTop, static_cast<int16_t>(w->contentRect.top + dv));
-                w->contentRect.bottom = static_cast<int16_t>(w->contentRect.top + mem_.readRect(wPtr + 16).height());
-                MacRect portBounds = {
-                    static_cast<int16_t>(-w->contentRect.top),
-                    static_cast<int16_t>(-w->contentRect.left),
-                    static_cast<int16_t>(static_cast<int>(mem_.screenHeight()) - w->contentRect.top),
-                    static_cast<int16_t>(static_cast<int>(mem_.screenWidth()) - w->contentRect.left)
-                };
-                if ((mem_.read16(wPtr + 6) & 0xC000u) == 0xC000u) {
-                    uint32_t pm = mem_.derefHandle(mem_.read32(wPtr + 2));
-                    if (pm) mem_.writeRect(pm + 6, portBounds);
-                } else {
-                    mem_.writeRect(wPtr + 8, portBounds);
+                bool moved = (previewR.left != origR.left || previewR.top != origR.top);
+                bool bringFront = ((curModifiers_ & 0x0100u) == 0) && (w != frontWindow());
+                if (moved) {
+                    w->contentRect = previewR;
+                    if (auto* d = findDialogByPtr(wPtr)) d->bounds = w->contentRect;
+                    MacRect pr = mem_.readRect(wPtr + 16);
+                    MacRect portBounds = {
+                        static_cast<int16_t>(pr.top - w->contentRect.top),
+                        static_cast<int16_t>(pr.left - w->contentRect.left),
+                        static_cast<int16_t>(pr.top + static_cast<int>(mem_.screenHeight()) - w->contentRect.top),
+                        static_cast<int16_t>(pr.left + static_cast<int>(mem_.screenWidth()) - w->contentRect.left)
+                    };
+                    if ((mem_.read16(wPtr + 6) & 0xC000u) == 0xC000u) {
+                        uint32_t pm = mem_.derefHandle(mem_.read32(wPtr + 2));
+                        if (pm) mem_.writeRect(pm + 6, portBounds);
+                    } else {
+                        mem_.writeRect(wPtr + 8, portBounds);
+                    }
+                    MacRect strucR = {static_cast<int16_t>(w->contentRect.top - th),
+                                      static_cast<int16_t>(w->contentRect.left - 1),
+                                      static_cast<int16_t>(w->contentRect.bottom + 1),
+                                      static_cast<int16_t>(w->contentRect.right + 1)};
+                    if (uint32_t sr = mem_.read32(wPtr + 114)) setRegionRect(sr, strucR);
+                    if (uint32_t cr = mem_.read32(wPtr + 118)) setRegionRect(cr, w->contentRect);
                 }
-                MacRect strucR = {static_cast<int16_t>(w->contentRect.top - th), static_cast<int16_t>(w->contentRect.left - 1),
-                                  static_cast<int16_t>(w->contentRect.bottom + 1), static_cast<int16_t>(w->contentRect.right + 1)};
-                if (uint32_t sr = mem_.read32(wPtr + 114)) setRegionRect(sr, strucR);
-                if (uint32_t cr = mem_.read32(wPtr + 118)) setRegionRect(cr, w->contentRect);
-                redrawDesktopAndWindows();
+                if (bringFront) {
+                    HLEWindow copy = *w;
+                    windows_.erase(std::remove_if(windows_.begin(), windows_.end(),
+                                                  [wPtr](const HLEWindow& x) { return x.ptr == wPtr; }),
+                                   windows_.end());
+                    windows_.push_back(copy);
+                }
+                if (moved || bringFront) {
+                    redrawDesktopAndWindows();
+                    if (findDialogByPtr(wPtr)) drawDialog(wPtr);
+                    if ((currentPort_ & 0x00FFFFFFu) == wPtr) {
+                        syncQuickDrawFromPort(currentPort_);
+                    }
+                }
             }
             return true;
         }
@@ -7104,7 +7409,8 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
             }
             return true;
         }
-        // TextEdit Manager
+        // TextEdit Manager (authentic Mac OS 7.5.5 TERec offsets: selStart+32, selEnd+34, active+36,
+        // just+58, teLength+60, hText+62, txFont+74, txFace+76, txMode+78, txSize+80, inPort+82, nLines+94)
         case 0xA9CC: return true; // _TEInit
         case 0xA83D: return handleTEDispatch(); // _TEDispatch
         case 0xA83E: // _TEStyleNew(destRect, viewRect) -> TEHandle
@@ -7118,50 +7424,449 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                 if (viewR) mem_.writeRect(te + 8, mem_.readRect(viewR));
                 mem_.write16(te + 24, 14); // lineHeight
                 mem_.write16(te + 26, 11); // fontAscent
-                mem_.write32(te + 64, mem_.newHandle(0, true)); // hText
-                mem_.write16(te + 94, 1);  // nLines
+                mem_.write16(te + 32, 0);  // selStart
+                mem_.write16(te + 34, 0);  // selEnd
+                mem_.write16(te + 36, 0);  // active
+                mem_.write16(te + 58, 0);  // just (teFlushDefault / left)
+                mem_.write16(te + 60, 0);  // teLength
+                mem_.write32(te + 62, mem_.newHandle(0, true)); // hText (+62!)
+                int16_t curFont = currentPort_ ? static_cast<int16_t>(mem_.read16(currentPort_ + 68))
+                                               : static_cast<int16_t>(FONT_CHICAGO);
+                mem_.write16(te + 74, static_cast<uint16_t>(curFont)); // txFont
+                mem_.write16(te + 78, srcOr);                          // txMode
+                mem_.write16(te + 80, 12);                             // txSize
+                mem_.write32(te + 82, currentPort_);                   // inPort
+                mem_.write16(te + 94, 1);                              // nLines
             }
             mem_.write32(cpu_.a[7], hTE);
             return true;
         }
-        case 0xA9CD: { uint32_t h = cpu_.pop32(); if (h) mem_.disposeHandle(h); return true; } // _TEDispose
+        case 0xA9CD: { // _TEDispose(hTE)
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            if (teClickTrack_.active && teClickTrack_.hTE == h) teClickTrack_ = {};
+            if (h) {
+                uint32_t te = mem_.derefHandle(h);
+                if (te) {
+                    uint32_t txtH = mem_.read32(te + 62) & 0x00FFFFFFu;
+                    if (txtH) mem_.disposeHandle(txtH);
+                }
+                mem_.disposeHandle(h);
+            }
+            return true;
+        }
         case 0xA9CB: { // _TEGetText(hTE) -> CharsHandle
-            uint32_t hTE = cpu_.pop32();
-            uint32_t txtH = hTE ? mem_.read32(mem_.derefHandle(hTE) + 64) : 0;
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t te = hTE ? mem_.derefHandle(hTE) : 0;
+            uint32_t txtH = te ? mem_.read32(te + 62) : 0;
             mem_.write32(cpu_.a[7], txtH);
             return true;
         }
         case 0xA9CF: { // _TESetText(text, length, hTE)
-            uint32_t hTE = cpu_.pop32();
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
             uint32_t len = cpu_.pop32();
-            uint32_t ptr = cpu_.pop32();
+            uint32_t ptr = cpu_.pop32() & 0x00FFFFFFu;
             if (hTE) {
-                uint32_t te = mem_.derefHandle(hTE);
-                uint32_t txtH = mem_.read32(te + 64);
-                if (txtH && mem_.setHandleSize(txtH, len)) {
-                    if (ptr && len > 0) mem_.blockMove(ptr, mem_.derefHandle(txtH), len);
-                    mem_.write16(te + 60, static_cast<uint16_t>(len)); // teLength
+                uint32_t safeLen = std::min<uint32_t>(len, 32767u);
+                std::string s(safeLen, '\0');
+                if (ptr && safeLen > 0 && ptr + safeLen <= RAM_SIZE) {
+                    mem_.readBytes(ptr, s.data(), safeLen);
+                }
+                teWriteText(hTE, s);
+                if (uint32_t te = mem_.derefHandle(hTE)) {
+                    mem_.write16(te + 32, static_cast<uint16_t>(safeLen));
+                    mem_.write16(te + 34, static_cast<uint16_t>(safeLen));
                 }
             }
             return true;
         }
-        case 0xA9D0: // _TECalText
-        case 0xA9D5: // _TECopy
-        case 0xA9D6: // _TECut
-        case 0xA9D7: // _TEDelete
-        case 0xA9D8: // _TEActivate
-        case 0xA9D9: // _TEDeactivate
-        case 0xA9DA: // _TEIdle
-        case 0xA9DB: { cpu_.pop32(); return true; } // _TEPaste
-        case 0xA9D1: { cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); return true; } // _TESetSelect(selStart, selEnd, hTE)
-        case 0xA9D3: { cpu_.pop32(); cpu_.pop32(); return true; } // _TEUpdate(rUpdate, hTE)
-        case 0xA9D4: { cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); return true; } // _TEClick(pt, extend, hTE)
-        case 0xA9DC: { cpu_.pop32(); cpu_.pop16(); return true; } // _TEKey(key, hTE)
-        case 0xA9DD: { cpu_.pop32(); cpu_.pop16(); cpu_.pop16(); return true; } // _TEScroll(dh, dv, hTE)
-        case 0xA9DE: { cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); return true; } // _TEInsert(text, length, hTE)
+        case 0xA9D0: { // _TECalText(hTE)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
+                auto lines = teLayoutLines(hTE, teReadText(hTE));
+                mem_.write16(te + 94, static_cast<uint16_t>(std::max<size_t>(1, lines.size())));
+            }
+            return true;
+        }
+        case 0xA9D1: { // _TESetSelect(selStart, selEnd, hTE)
+            uint32_t hTE   = cpu_.pop32() & 0x00FFFFFFu;
+            int32_t  sEnd  = static_cast<int32_t>(cpu_.pop32());
+            int32_t  sBeg  = static_cast<int32_t>(cpu_.pop32());
+            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
+                int32_t len = static_cast<int32_t>(mem_.read16(te + 60));
+                int32_t a = std::clamp<int32_t>(sBeg, 0, len);
+                int32_t b = std::clamp<int32_t>(sEnd, 0, len);
+                if (a > b) std::swap(a, b);
+                mem_.write16(te + 32, static_cast<uint16_t>(a));
+                mem_.write16(te + 34, static_cast<uint16_t>(b));
+                teDraw(hTE, nullptr);
+            }
+            return true;
+        }
+        case 0xA9D3: { // _TEUpdate(rUpdate, hTE)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t rP  = cpu_.pop32() & 0x00FFFFFFu;
+            if (hTE) {
+                MacRect r{};
+                const MacRect* rp = nullptr;
+                if (rP && rP + 8u <= RAM_SIZE) {
+                    r = mem_.readRect(rP);
+                    rp = &r;
+                }
+                teDraw(hTE, rp);
+            }
+            return true;
+        }
+        case 0xA9D4: { // _TEClick(pt, fExtend, hTE) — live multi-frame drag-selection & double-click word select!
+            auto expandWordBounds = [](const std::string& s, int16_t off, int16_t& outStart, int16_t& outEnd) {
+                int len = static_cast<int>(s.size());
+                int pos = std::clamp<int>(off, 0, len);
+                auto isWord = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+                if (pos == len && pos > 0) --pos;
+                if (pos < len && isWord(static_cast<unsigned char>(s[static_cast<size_t>(pos)]))) {
+                    int a = pos, b = pos + 1;
+                    while (a > 0 && isWord(static_cast<unsigned char>(s[static_cast<size_t>(a - 1)]))) --a;
+                    while (b < len && isWord(static_cast<unsigned char>(s[static_cast<size_t>(b)]))) ++b;
+                    outStart = static_cast<int16_t>(a);
+                    outEnd   = static_cast<int16_t>(b);
+                } else {
+                    outStart = static_cast<int16_t>(std::clamp(pos, 0, len));
+                    outEnd   = static_cast<int16_t>(std::min(len, pos + 1));
+                }
+            };
+
+            if (!teClickTrack_.active) {
+                uint32_t hTE    = mem_.read32(cpu_.a[7] + 0) & 0x00FFFFFFu;
+                bool fExtend    = (mem_.read16(cpu_.a[7] + 4) & 0xFF00u) != 0;
+                uint32_t ptVal  = mem_.read32(cpu_.a[7] + 6);
+                uint32_t te     = hTE ? mem_.derefHandle(hTE) : 0;
+                if (!te) {
+                    cpu_.pop32(); cpu_.pop16(); cpu_.pop32();
+                    return true;
+                }
+                MacPoint startPt = {static_cast<int16_t>((ptVal >> 16) & 0xFFFF),
+                                    static_cast<int16_t>(ptVal & 0xFFFF)};
+                std::string text = teReadText(hTE);
+                int16_t hitOff = tePointToOffset(hTE, startPt);
+                bool dblClick = !fExtend && (ticks_ - lastTEClickTick_ <= 30) &&
+                                std::abs(static_cast<int>(startPt.h) - static_cast<int>(lastTEClickPt_.h)) <= 4 &&
+                                std::abs(static_cast<int>(startPt.v) - static_cast<int>(lastTEClickPt_.v)) <= 4;
+                lastTEClickTick_ = ticks_;
+                lastTEClickPt_ = startPt;
+
+                teClickTrack_ = {};
+                teClickTrack_.active = true;
+                teClickTrack_.hTE = hTE;
+                teClickTrack_.wordMode = dblClick;
+
+                int16_t selA = hitOff, selB = hitOff;
+                if (dblClick) {
+                    expandWordBounds(text, hitOff, selA, selB);
+                    teClickTrack_.anchorStart = selA;
+                    teClickTrack_.anchorEnd = selB;
+                } else if (fExtend) {
+                    int16_t oldA = static_cast<int16_t>(mem_.read16(te + 32));
+                    int16_t oldB = static_cast<int16_t>(mem_.read16(te + 34));
+                    int16_t anchor = (std::abs(hitOff - oldA) >= std::abs(hitOff - oldB)) ? oldA : oldB;
+                    teClickTrack_.anchorStart = anchor;
+                    teClickTrack_.anchorEnd = anchor;
+                    selA = std::min(anchor, hitOff);
+                    selB = std::max(anchor, hitOff);
+                } else {
+                    teClickTrack_.anchorStart = hitOff;
+                    teClickTrack_.anchorEnd = hitOff;
+                }
+
+                mem_.write16(te + 32, static_cast<uint16_t>(selA));
+                mem_.write16(te + 34, static_cast<uint16_t>(selB));
+                mem_.writePoint(te + 28, startPt);
+                mem_.write32(te + 46, ticks_);
+                teDraw(hTE, nullptr);
+            }
+
+            bool done = !mouseBtnDown_;
+            while (!events_.empty()) {
+                MacEvent ev = events_.front();
+                if (ev.what == MacEventWhat::mouseUp) {
+                    events_.pop_front();
+                    mousePos_ = ev.where;
+                    mouseBtnDown_ = false;
+                    done = true;
+                    break;
+                } else if (ev.what == MacEventWhat::nullEvent) {
+                    events_.pop_front();
+                } else {
+                    break;
+                }
+            }
+
+            if (uint32_t te = teClickTrack_.hTE ? mem_.derefHandle(teClickTrack_.hTE) : 0) {
+                uint32_t port = mem_.read32(te + 82) & 0x00FFFFFFu;
+                if (!port) port = currentPort_;
+                MacPoint localPt = mousePos_;
+                if (auto* w = findWindowByPtr(port)) {
+                    MacRect pr = mem_.readRect(w->ptr + 16);
+                    localPt = {static_cast<int16_t>(mousePos_.v - w->contentRect.top + pr.top),
+                               static_cast<int16_t>(mousePos_.h - w->contentRect.left + pr.left)};
+                }
+                std::string text = teReadText(teClickTrack_.hTE);
+                int16_t curOff = tePointToOffset(teClickTrack_.hTE, localPt);
+                int16_t selA = 0, selB = 0;
+                if (teClickTrack_.wordMode) {
+                    int16_t wA = curOff, wB = curOff;
+                    expandWordBounds(text, curOff, wA, wB);
+                    selA = std::min(teClickTrack_.anchorStart, wA);
+                    selB = std::max(teClickTrack_.anchorEnd, wB);
+                } else {
+                    selA = std::min(teClickTrack_.anchorStart, curOff);
+                    selB = std::max(teClickTrack_.anchorEnd, curOff);
+                }
+                int16_t prevA = static_cast<int16_t>(mem_.read16(te + 32));
+                int16_t prevB = static_cast<int16_t>(mem_.read16(te + 34));
+                if (selA != prevA || selB != prevB) {
+                    mem_.write16(te + 32, static_cast<uint16_t>(selA));
+                    mem_.write16(te + 34, static_cast<uint16_t>(selB));
+                    teDraw(teClickTrack_.hTE, nullptr);
+                }
+            }
+
+            if (!done) {
+                cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
+                idleYieldFrame_ = true;
+                cpu_.requestYield();
+                return true;
+            }
+
+            teClickTrack_.active = false;
+            cpu_.pop32(); // hTE
+            cpu_.pop16(); // fExtend
+            cpu_.pop32(); // pt
+            return true;
+        }
+        case 0xA9D5: { // _TECopy(hTE)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
+                std::string text = teReadText(hTE);
+                size_t a = std::min<size_t>(mem_.read16(te + 32), text.size());
+                size_t b = std::min<size_t>(mem_.read16(te + 34), text.size());
+                if (b > a) {
+                    teScrapText_ = text.substr(a, b - a);
+                    setHostClipboardText(teScrapText_);
+                }
+            }
+            return true;
+        }
+        case 0xA9D6: { // _TECut(hTE)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
+                std::string text = teReadText(hTE);
+                size_t a = std::min<size_t>(mem_.read16(te + 32), text.size());
+                size_t b = std::min<size_t>(mem_.read16(te + 34), text.size());
+                if (b > a) {
+                    teScrapText_ = text.substr(a, b - a);
+                    setHostClipboardText(teScrapText_);
+                    text.erase(a, b - a);
+                    teWriteText(hTE, text);
+                    if (uint32_t te2 = mem_.derefHandle(hTE)) {
+                        mem_.write16(te2 + 32, static_cast<uint16_t>(a));
+                        mem_.write16(te2 + 34, static_cast<uint16_t>(a));
+                    }
+                    teDraw(hTE, nullptr);
+                }
+            }
+            return true;
+        }
+        case 0xA9D7: { // _TEDelete(hTE)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
+                std::string text = teReadText(hTE);
+                size_t a = std::min<size_t>(mem_.read16(te + 32), text.size());
+                size_t b = std::min<size_t>(mem_.read16(te + 34), text.size());
+                if (b > a) {
+                    text.erase(a, b - a);
+                    teWriteText(hTE, text);
+                    if (uint32_t te2 = mem_.derefHandle(hTE)) {
+                        mem_.write16(te2 + 32, static_cast<uint16_t>(a));
+                        mem_.write16(te2 + 34, static_cast<uint16_t>(a));
+                    }
+                    teDraw(hTE, nullptr);
+                }
+            }
+            return true;
+        }
+        case 0xA9D8: // _TEActivate(hTE)
+        case 0xA9D9: { // _TEDeactivate(hTE)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
+                mem_.write16(te + 36, (op == 0xA9D8) ? 1u : 0u);
+                teDraw(hTE, nullptr);
+            }
+            return true;
+        }
+        case 0xA9DA: { cpu_.pop32(); return true; } // _TEIdle(hTE)
+        case 0xA9DB: { // _TEPaste(hTE)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
+                std::string clip = getHostClipboardText();
+                if (clip.empty()) clip = teScrapText_;
+                std::string text = teReadText(hTE);
+                size_t a = std::min<size_t>(mem_.read16(te + 32), text.size());
+                size_t b = std::min<size_t>(mem_.read16(te + 34), text.size());
+                if (b > a) text.erase(a, b - a);
+                if (text.size() + clip.size() > 32767u) {
+                    clip.resize(32767u - std::min<size_t>(text.size(), 32767u));
+                }
+                text.insert(a, clip);
+                size_t newPos = a + clip.size();
+                teWriteText(hTE, text);
+                if (uint32_t te2 = mem_.derefHandle(hTE)) {
+                    mem_.write16(te2 + 32, static_cast<uint16_t>(newPos));
+                    mem_.write16(te2 + 34, static_cast<uint16_t>(newPos));
+                }
+                teDraw(hTE, nullptr);
+            }
+            return true;
+        }
+        case 0xA9DC: { // _TEKey(key, hTE)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            uint8_t ch = static_cast<uint8_t>(cpu_.pop16() & 0xFFu);
+            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
+                std::string text = teReadText(hTE);
+                size_t a = std::min<size_t>(mem_.read16(te + 32), text.size());
+                size_t b = std::min<size_t>(mem_.read16(te + 34), text.size());
+                if (ch == 0x1C) { // Left arrow
+                    size_t np = (b > a) ? a : (a > 0 ? a - 1 : 0);
+                    mem_.write16(te + 32, static_cast<uint16_t>(np));
+                    mem_.write16(te + 34, static_cast<uint16_t>(np));
+                    teDraw(hTE, nullptr);
+                } else if (ch == 0x1D) { // Right arrow
+                    size_t np = (b > a) ? b : std::min(text.size(), b + 1);
+                    mem_.write16(te + 32, static_cast<uint16_t>(np));
+                    mem_.write16(te + 34, static_cast<uint16_t>(np));
+                    teDraw(hTE, nullptr);
+                } else if (ch == 0x08 || ch == 0x7F) { // Backspace
+                    if (b > a) {
+                        text.erase(a, b - a);
+                    } else if (a > 0) {
+                        text.erase(a - 1, 1);
+                        --a;
+                    }
+                    teWriteText(hTE, text);
+                    if (uint32_t te2 = mem_.derefHandle(hTE)) {
+                        mem_.write16(te2 + 32, static_cast<uint16_t>(a));
+                        mem_.write16(te2 + 34, static_cast<uint16_t>(a));
+                    }
+                    teDraw(hTE, nullptr);
+                } else if (ch == '\r' || ch == '\n' || (ch >= 0x20u && ch < 0x7Fu)) {
+                    if (b > a) text.erase(a, b - a);
+                    if (text.size() < 32767u) {
+                        text.insert(a, 1, static_cast<char>(ch == '\n' ? '\r' : ch));
+                        ++a;
+                    }
+                    teWriteText(hTE, text);
+                    if (uint32_t te2 = mem_.derefHandle(hTE)) {
+                        mem_.write16(te2 + 32, static_cast<uint16_t>(a));
+                        mem_.write16(te2 + 34, static_cast<uint16_t>(a));
+                    }
+                    teDraw(hTE, nullptr);
+                }
+            }
+            return true;
+        }
+        case 0xA9DD: { // _TEScroll(dh, dv, hTE)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t dv = static_cast<int16_t>(cpu_.pop16());
+            int16_t dh = static_cast<int16_t>(cpu_.pop16());
+            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
+                MacRect dr = mem_.readRect(te + 0);
+                dr.left = static_cast<int16_t>(dr.left + dh);
+                dr.right = static_cast<int16_t>(dr.right + dh);
+                dr.top = static_cast<int16_t>(dr.top + dv);
+                dr.bottom = static_cast<int16_t>(dr.bottom + dv);
+                mem_.writeRect(te + 0, dr);
+                teDraw(hTE, nullptr);
+            }
+            return true;
+        }
+        case 0xA9DE: { // _TEInsert(text, length, hTE)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t len = cpu_.pop32();
+            uint32_t ptr = cpu_.pop32() & 0x00FFFFFFu;
+            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
+                uint32_t safeLen = std::min<uint32_t>(len, 32767u);
+                std::string ins(safeLen, '\0');
+                if (ptr && safeLen > 0 && ptr + safeLen <= RAM_SIZE) {
+                    mem_.readBytes(ptr, ins.data(), safeLen);
+                }
+                std::string text = teReadText(hTE);
+                size_t a = std::min<size_t>(mem_.read16(te + 32), text.size());
+                size_t b = std::min<size_t>(mem_.read16(te + 34), text.size());
+                if (b > a) text.erase(a, b - a);
+                if (text.size() + ins.size() > 32767u) {
+                    ins.resize(32767u - std::min<size_t>(text.size(), 32767u));
+                }
+                text.insert(a, ins);
+                size_t np = a + ins.size();
+                teWriteText(hTE, text);
+                if (uint32_t te2 = mem_.derefHandle(hTE)) {
+                    mem_.write16(te2 + 32, static_cast<uint16_t>(np));
+                    mem_.write16(te2 + 34, static_cast<uint16_t>(np));
+                }
+                teDraw(hTE, nullptr);
+            }
+            return true;
+        }
         case 0xA813: { cpu_.pop32(); cpu_.pop16(); return true; } // _TEAutoView(fAuto, hTE)
-        case 0xA9DF: { cpu_.pop32(); cpu_.pop16(); return true; } // _TESetJust(just, hTE)
-        case 0xA9CE: { cpu_.pop16(); cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); return true; } // _TextBox(text, length, box, just)
+        case 0xA9DF: { // _TESetJust(just, hTE)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t just = static_cast<int16_t>(cpu_.pop16());
+            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
+                mem_.write16(te + 58, static_cast<uint16_t>(just));
+            }
+            return true;
+        }
+        case 0xA9CE: { // _TextBox(text, length, box, just)
+            int16_t just = static_cast<int16_t>(cpu_.pop16());
+            uint32_t boxP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t len  = cpu_.pop32();
+            uint32_t txtP = cpu_.pop32() & 0x00FFFFFFu;
+            if (boxP && boxP + 8u <= RAM_SIZE) {
+                MacRect box = mem_.readRect(boxP);
+                uint32_t safeLen = std::min<uint32_t>(len, 4096u);
+                std::string s(safeLen, '\0');
+                if (txtP && safeLen > 0 && txtP + safeLen <= RAM_SIZE) {
+                    mem_.readBytes(txtP, s.data(), safeLen);
+                }
+                syncQuickDrawFromPort(currentPort_);
+                qd_.fillRect(box, QuickDraw::PAT_WHITE);
+                int16_t font = qd_.state().txFont;
+                int lh = std::max(12, BitmapFonts::lineHeight(font) + 2);
+                int curY = box.top + lh - 3;
+                size_t p = 0;
+                int maxW = std::max(16, box.width() - 4);
+                while (p < s.size() && curY <= box.bottom) {
+                    size_t e = p;
+                    size_t lastSp = std::string::npos;
+                    while (e < s.size() && s[e] != '\r' && s[e] != '\n') {
+                        if (s[e] == ' ') lastSp = e;
+                        if (BitmapFonts::stringWidth(font, s.substr(p, e - p + 1)) > maxW && e > p) {
+                            if (lastSp != std::string::npos && lastSp > p) e = lastSp;
+                            break;
+                        }
+                        ++e;
+                    }
+                    std::string line = s.substr(p, e - p);
+                    int lw = BitmapFonts::stringWidth(font, line);
+                    int x = box.left + 2;
+                    if (just == 1) x = box.left + std::max(0, (box.width() - lw) / 2);
+                    else if (just == -1) x = box.right - lw - 2;
+                    qd_.drawStringAt(static_cast<int16_t>(x), static_cast<int16_t>(curY), line);
+                    p = e;
+                    if (p < s.size() && (s[p] == '\r' || s[p] == '\n' || s[p] == ' ')) ++p;
+                    curY += lh;
+                }
+            }
+            return true;
+        }
     }
     return false;
 }
@@ -9805,11 +10510,16 @@ bool Toolbox::handleTEDispatch() {
     int16_t sel = static_cast<int16_t>(cpu_.pop16());
     switch (sel) {
         case 0x0009: { // TEGetHeight(endLine:4, startLine:4, hTE:4) -> long(4)
-            cpu_.pop32(); // hTE
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
             int32_t startLine = static_cast<int32_t>(cpu_.pop32());
             int32_t endLine   = static_cast<int32_t>(cpu_.pop32());
+            int32_t lh = 14;
+            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
+                int16_t v = static_cast<int16_t>(mem_.read16(te + 24));
+                if (v > 0) lh = v;
+            }
             int32_t lines = std::max<int32_t>(1, endLine - startLine + 1);
-            mem_.write32(cpu_.a[7], static_cast<uint32_t>(lines * 14));
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(lines * lh));
             return true;
         }
         case 0x000B: { // TEUseStyleScrap(rangeStart:4, rangeEnd:4, newStyles:4, redraw:2, hTE:4) -> void (18B)
@@ -9821,7 +10531,26 @@ bool Toolbox::handleTEDispatch() {
             return true;
         }
         case 0x0007: { // TEStyleInsert(text:4, length:4, hST:4, hTE:4) -> void (16B)
-            cpu_.a[7] += 16;
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // hST
+            uint32_t len = cpu_.pop32();
+            uint32_t ptr = cpu_.pop32() & 0x00FFFFFFu;
+            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
+                uint32_t safeLen = std::min<uint32_t>(len, 32767u);
+                std::string ins(safeLen, '\0');
+                if (ptr && safeLen > 0 && ptr + safeLen <= RAM_SIZE) mem_.readBytes(ptr, ins.data(), safeLen);
+                std::string text = teReadText(hTE);
+                size_t a = std::min<size_t>(mem_.read16(te + 32), text.size());
+                size_t b = std::min<size_t>(mem_.read16(te + 34), text.size());
+                if (b > a) text.erase(a, b - a);
+                text.insert(a, ins);
+                teWriteText(hTE, text);
+                if (uint32_t te2 = mem_.derefHandle(hTE)) {
+                    mem_.write16(te2 + 32, static_cast<uint16_t>(a + ins.size()));
+                    mem_.write16(te2 + 34, static_cast<uint16_t>(a + ins.size()));
+                }
+                teDraw(hTE, nullptr);
+            }
             return true;
         }
         case 0x0003: { // TESetStyle(mode:2, newStyle:4, redraw:2, hTE:4) -> void (12B)
@@ -9831,6 +10560,219 @@ bool Toolbox::handleTEDispatch() {
         default:
             return false;
     }
+}
+
+std::string Toolbox::teReadText(uint32_t hTE) const {
+    uint32_t te = hTE ? mem_.derefHandle(hTE & 0x00FFFFFFu) : 0;
+    if (!te) return {};
+    uint32_t txtH = mem_.read32(te + 62) & 0x00FFFFFFu;
+    uint16_t len  = mem_.read16(te + 60);
+    if (!txtH || len == 0) return {};
+    uint32_t tp = mem_.derefHandle(txtH);
+    uint32_t sz = mem_.getHandleSize(txtH);
+    uint32_t n = std::min<uint32_t>(len, sz);
+    if (!tp || n == 0) return {};
+    std::string out(n, '\0');
+    mem_.readBytes(tp, out.data(), n);
+    return out;
+}
+
+void Toolbox::teWriteText(uint32_t hTE, const std::string& text) {
+    uint32_t te = hTE ? mem_.derefHandle(hTE & 0x00FFFFFFu) : 0;
+    if (!te) return;
+    uint32_t txtH = mem_.read32(te + 62) & 0x00FFFFFFu;
+    if (!txtH) {
+        txtH = mem_.newHandle(0, true);
+        te = mem_.derefHandle(hTE & 0x00FFFFFFu);
+        if (!te || !txtH) return;
+        mem_.write32(te + 62, txtH);
+    }
+    uint32_t n = static_cast<uint32_t>(std::min<size_t>(text.size(), 32767u));
+    if (mem_.setHandleSize(txtH, n)) {
+        uint32_t tp = mem_.derefHandle(txtH);
+        if (tp && n > 0) mem_.writeBytes(tp, text.data(), n);
+        te = mem_.derefHandle(hTE & 0x00FFFFFFu);
+        if (te) {
+            mem_.write16(te + 60, static_cast<uint16_t>(n));
+            auto lines = teLayoutLines(hTE, text);
+            mem_.write16(te + 94, static_cast<uint16_t>(std::max<size_t>(1, lines.size())));
+        }
+    }
+}
+
+std::vector<Toolbox::TELine> Toolbox::teLayoutLines(uint32_t hTE, const std::string& text) const {
+    std::vector<TELine> lines;
+    uint32_t te = hTE ? mem_.derefHandle(hTE & 0x00FFFFFFu) : 0;
+    if (!te) return lines;
+    MacRect dest = mem_.readRect(te + 0);
+    int16_t lh = static_cast<int16_t>(mem_.read16(te + 24));
+    if (lh <= 0) lh = 14;
+    int16_t font = static_cast<int16_t>(mem_.read16(te + 74));
+    int maxW = std::max(16, dest.width());
+
+    size_t pos = 0;
+    int16_t curY = dest.top;
+    while (pos <= text.size()) {
+        size_t start = pos;
+        size_t end = start;
+        size_t lastSp = std::string::npos;
+        while (end < text.size() && text[end] != '\r' && text[end] != '\n') {
+            if (text[end] == ' ') lastSp = end;
+            int w = BitmapFonts::stringWidth(font, text.substr(start, end - start + 1));
+            if (w > maxW && end > start) {
+                if (lastSp != std::string::npos && lastSp > start) end = lastSp;
+                break;
+            }
+            ++end;
+        }
+        lines.push_back({start, end, curY});
+        curY = static_cast<int16_t>(curY + lh);
+        if (end >= text.size()) break;
+        if (text[end] == '\r' || text[end] == '\n') {
+            pos = end + 1;
+            if (pos == text.size()) {
+                lines.push_back({pos, pos, curY});
+                break;
+            }
+        } else {
+            pos = (text[end] == ' ') ? (end + 1) : end;
+        }
+    }
+    if (lines.empty()) lines.push_back({0, 0, dest.top});
+    return lines;
+}
+
+int16_t Toolbox::tePointToOffset(uint32_t hTE, MacPoint localPt) const {
+    uint32_t te = hTE ? mem_.derefHandle(hTE & 0x00FFFFFFu) : 0;
+    if (!te) return 0;
+    std::string text = teReadText(hTE);
+    auto lines = teLayoutLines(hTE, text);
+    if (lines.empty()) return 0;
+
+    MacRect dest = mem_.readRect(te + 0);
+    int16_t lh = static_cast<int16_t>(mem_.read16(te + 24));
+    if (lh <= 0) lh = 14;
+    int16_t font = static_cast<int16_t>(mem_.read16(te + 74));
+    int16_t just = static_cast<int16_t>(mem_.read16(te + 58));
+
+    int lineIdx = 0;
+    if (localPt.v <= lines.front().yTop) {
+        lineIdx = 0;
+    } else if (localPt.v >= lines.back().yTop + lh) {
+        lineIdx = static_cast<int>(lines.size()) - 1;
+    } else {
+        lineIdx = std::clamp<int>((localPt.v - dest.top) / lh, 0, static_cast<int>(lines.size()) - 1);
+    }
+
+    const TELine& ln = lines[static_cast<size_t>(lineIdx)];
+    std::string sub = text.substr(ln.start, ln.end - ln.start);
+    int lw = BitmapFonts::stringWidth(font, sub);
+    int x0 = dest.left;
+    if (just == 1) x0 = dest.left + std::max(0, (dest.width() - lw) / 2);
+    else if (just == -1) x0 = dest.right - lw;
+
+    int relX = localPt.h - x0;
+    if (relX <= 0) return static_cast<int16_t>(ln.start);
+    int prevW = 0;
+    for (size_t i = 0; i < sub.size(); ++i) {
+        int curW = BitmapFonts::stringWidth(font, sub.substr(0, i + 1));
+        int mid = (prevW + curW) / 2;
+        if (relX < mid) return static_cast<int16_t>(ln.start + i);
+        prevW = curW;
+    }
+    return static_cast<int16_t>(ln.end);
+}
+
+void Toolbox::teDraw(uint32_t hTE, const MacRect* updateRect) {
+    uint32_t te = hTE ? mem_.derefHandle(hTE & 0x00FFFFFFu) : 0;
+    if (!te) return;
+    uint32_t port = mem_.read32(te + 82) & 0x00FFFFFFu;
+    if (!port) port = currentPort_;
+
+    PortSurface savedSurf = qd_.targetSurface();
+    GrafState saved = qd_.state();
+    if (port) syncQuickDrawFromPort(port);
+
+    MacRect dest = mem_.readRect(te + 0);
+    MacRect view = mem_.readRect(te + 8);
+    MacRect clipLocal = view;
+    if (updateRect && !updateRect->empty()) {
+        clipLocal.left   = std::max(clipLocal.left, updateRect->left);
+        clipLocal.top    = std::max(clipLocal.top, updateRect->top);
+        clipLocal.right  = std::min(clipLocal.right, updateRect->right);
+        clipLocal.bottom = std::min(clipLocal.bottom, updateRect->bottom);
+    }
+    if (!clipLocal.empty()) {
+        MacPoint orig = qd_.state().origin;
+        MacRect clipGlobal = {
+            static_cast<int16_t>(clipLocal.top + orig.v),
+            static_cast<int16_t>(clipLocal.left + orig.h),
+            static_cast<int16_t>(clipLocal.bottom + orig.v),
+            static_cast<int16_t>(clipLocal.right + orig.h)
+        };
+        qd_.setClipRect(clipGlobal);
+        qd_.penNormal();
+        qd_.setForeColor({0, 0, 0});
+        qd_.setBackColor({255, 255, 255});
+        qd_.fillRect(clipLocal, QuickDraw::PAT_WHITE);
+
+        std::string text = teReadText(hTE);
+        auto lines = teLayoutLines(hTE, text);
+        int16_t lh = static_cast<int16_t>(mem_.read16(te + 24));
+        if (lh <= 0) lh = 14;
+        int16_t asc = static_cast<int16_t>(mem_.read16(te + 26));
+        if (asc <= 0) asc = 11;
+        int16_t font = static_cast<int16_t>(mem_.read16(te + 74));
+        int16_t just = static_cast<int16_t>(mem_.read16(te + 58));
+        size_t selStart = std::min<size_t>(mem_.read16(te + 32), text.size());
+        size_t selEnd   = std::min<size_t>(mem_.read16(te + 34), text.size());
+        bool active     = (mem_.read16(te + 36) != 0);
+        if (selStart > selEnd) std::swap(selStart, selEnd);
+
+        qd_.state().txFont = font;
+        qd_.state().txMode = srcOr;
+
+        for (const auto& ln : lines) {
+            std::string sub = text.substr(ln.start, ln.end - ln.start);
+            int lw = BitmapFonts::stringWidth(font, sub);
+            int x0 = dest.left;
+            if (just == 1) x0 = dest.left + std::max(0, (dest.width() - lw) / 2);
+            else if (just == -1) x0 = dest.right - lw;
+
+            bool hasSelOnLine = (selEnd > selStart) && (selStart < ln.end || (selStart == ln.end && selEnd > ln.end)) &&
+                                (selEnd > ln.start);
+            MacRect selR{};
+            if (hasSelOnLine) {
+                size_t c0 = (selStart > ln.start) ? (selStart - ln.start) : 0;
+                size_t c1 = (selEnd < ln.end) ? (selEnd - ln.start) : sub.size();
+                int sx0 = x0 + BitmapFonts::stringWidth(font, sub.substr(0, c0));
+                int sx1 = x0 + BitmapFonts::stringWidth(font, sub.substr(0, c1));
+                if (selEnd > ln.end) sx1 = std::max(sx1 + 4, static_cast<int>(dest.right));
+                selR = {ln.yTop, static_cast<int16_t>(sx0), static_cast<int16_t>(ln.yTop + lh), static_cast<int16_t>(sx1)};
+                if (qd_.colorMode() && !selR.empty()) {
+                    // Authentic Mac OS 7.5.5 soft blue selection highlight!
+                    qd_.fillRectRGB(selR, {176, 210, 255});
+                }
+            }
+
+            if (!sub.empty()) {
+                qd_.setForeColor({0, 0, 0});
+                qd_.drawStringAt(static_cast<int16_t>(x0), static_cast<int16_t>(ln.yTop + asc), sub);
+            }
+
+            if (hasSelOnLine && !qd_.colorMode() && !selR.empty()) {
+                qd_.invertRect(selR);
+            } else if (selStart == selEnd && active && selStart >= ln.start && selStart <= ln.end) {
+                int cx = x0 + BitmapFonts::stringWidth(font, sub.substr(0, selStart - ln.start));
+                qd_.moveTo(static_cast<int16_t>(cx), ln.yTop);
+                qd_.lineTo(static_cast<int16_t>(cx), static_cast<int16_t>(ln.yTop + lh - 1));
+            }
+        }
+        mem_.markDisplayDirty();
+    }
+
+    qd_.state() = saved;
+    qd_.setTargetSurface(savedSurf);
 }
 
 } // namespace mac

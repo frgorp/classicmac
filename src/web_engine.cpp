@@ -2,6 +2,7 @@
 #include "fonts.h"
 
 #include <litehtml.h>
+#include <litehtml/el_image.h>
 #include <litehtml/render_item.h>
 #include <litehtml/render_image.h>
 #include <quickjs.h>
@@ -33,10 +34,14 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#if !defined(MACWEB_REAL_MACOS)
+#  include <random>
+#endif
 
 namespace mac {
 
@@ -56,6 +61,20 @@ canvas { display: inline-block; }
 progress, meter { display: inline-block; vertical-align: -0.15em; }
 details { display: block; }
 summary { display: block; padding-left: 16px; cursor: pointer; }
+dialog {
+  display: block;
+  position: fixed;
+  left: 16%;
+  right: 16%;
+  top: 52px;
+  padding: 16px 20px;
+  background-color: #ffffff;
+  color: #1f2328;
+  border: 2px solid #2b4370;
+  border-radius: 6px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
+  z-index: 10000;
+}
 source, track { display: none; }
 picture { display: inline; }
 textarea[rows="1"] { height: auto; }
@@ -72,6 +91,20 @@ canvas { display: inline-block; }
 progress, meter { display: inline-block; vertical-align: -0.15em; }
 details { display: block; }
 summary { display: block; padding-left: 16px; cursor: pointer; }
+dialog {
+  display: block;
+  position: fixed;
+  left: 16%;
+  right: 16%;
+  top: 52px;
+  padding: 16px 20px;
+  background-color: #ffffff;
+  color: #1f2328;
+  border: 2px solid #2b4370;
+  border-radius: 6px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
+  z-index: 10000;
+}
 source, track { display: none; }
 picture { display: inline; }
 textarea[rows="1"] { height: auto; }
@@ -1766,7 +1799,8 @@ static void blitRgbaBilinear(QuickDraw& qd, const DecodedImage& img,
                              const litehtml::position* radBox,
                              const litehtml::border_radiuses* rad,
                              float opacityMul,
-                             const std::function<float(int, int)>* maskFn = nullptr) {
+                             const std::function<float(int, int)>* maskFn = nullptr,
+                             const std::function<void(RGBColor&, uint8_t&)>* filterFn = nullptr) {
     if (!img.ready || img.width <= 0 || img.height <= 0 || dstW <= 0 || dstH <= 0 || opacityMul <= 0.001f) return;
     int cx0 = std::max(dstX, clip.x0);
     int cy0 = std::max(dstY, clip.y0);
@@ -1789,8 +1823,8 @@ static void blitRgbaBilinear(QuickDraw& qd, const DecodedImage& img,
     const bool exactSize = (sw == dstW && sh == dstH);
     const bool needRoundClip = clip.hasRoundedClips() && !clip.isRectFullyInsideRoundedClips(cx0, cy0, cx1, cy1);
 
-    // Ultra-fast integer 1:1 blit for unclipped, unrounded, unmasked opaque/alpha images (95% of scroll frames!)
-    if (exactSize && !useRad && !maskFn && !needRoundClip && opacityMul >= 0.996f && color) {
+    // Ultra-fast integer 1:1 blit for unclipped, unrounded, unmasked, unfiltered opaque/alpha images
+    if (exactSize && !useRad && !maskFn && !filterFn && !needRoundClip && opacityMul >= 0.996f && color) {
         const int fbW = qd.screenWidth();
         const uint8_t* cfb = qd.colorFramebuffer();
         for (int gy = cy0; gy < cy1; ++gy) {
@@ -1872,10 +1906,16 @@ static void blitRgbaBilinear(QuickDraw& qd, const DecodedImage& img,
             uint8_t effA = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(a * cov * opacityMul)), 0, 255));
             if (effA == 0) continue;
 
+            RGBColor rgb{r, g, b};
+            if (filterFn) {
+                (*filterFn)(rgb, effA);
+                if (effA == 0) continue;
+            }
+
             if (color) {
-                blendPixelFast(qd, gx, gy, {r, g, b}, effA);
+                blendPixelFast(qd, gx, gy, rgb, effA);
             } else if (effA >= 64) {
-                int lum = (r * 77 + g * 150 + b * 29) >> 8;
+                int lum = (rgb.r * 77 + rgb.g * 150 + rgb.b * 29) >> 8;
                 bool black = (lum < kBayer4x4[gy & 3][gx & 3]);
                 qd.setPixelGlobal(gx, gy, black);
             }
@@ -2179,6 +2219,249 @@ static std::string maybeEnhanceArchiveOrgHtml(const std::string& url, const std:
     return out;
 }
 
+struct ActiveFilter {
+    float grayscale = 0.0f;   // 0..1
+    float brightness = 1.0f;  // >= 0
+    float invert = 0.0f;      // 0..1
+    float opacity = 1.0f;     // 0..1
+    size_t opacityDepth = 0;
+
+    bool isIdentity() const {
+        return grayscale <= 0.001f && std::fabs(brightness - 1.0f) <= 0.001f &&
+               invert <= 0.001f && opacity >= 0.999f;
+    }
+
+    void apply(RGBColor& c, uint8_t& a) const {
+        float r = static_cast<float>(c.r);
+        float g = static_cast<float>(c.g);
+        float b = static_cast<float>(c.b);
+        if (std::fabs(brightness - 1.0f) > 0.001f) {
+            r = std::clamp(r * brightness, 0.0f, 255.0f);
+            g = std::clamp(g * brightness, 0.0f, 255.0f);
+            b = std::clamp(b * brightness, 0.0f, 255.0f);
+        }
+        if (grayscale > 0.001f) {
+            float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            r = r + (lum - r) * grayscale;
+            g = g + (lum - g) * grayscale;
+            b = b + (lum - b) * grayscale;
+        }
+        if (invert > 0.001f) {
+            r = r + ((255.0f - r) - r) * invert;
+            g = g + ((255.0f - g) - g) * invert;
+            b = b + ((255.0f - b) - b) * invert;
+        }
+        c.r = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(r)), 0, 255));
+        c.g = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(g)), 0, 255));
+        c.b = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(b)), 0, 255));
+        if (opacity < 0.999f) {
+            a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(static_cast<float>(a) * opacity)), 0, 255));
+        }
+    }
+};
+
+static ActiveFilter parseCssFilterString(const std::string& raw) {
+    ActiveFilter f;
+    std::string low = toLowerASCII(trimASCII(raw));
+    if (low.empty() || low == "none") return f;
+    size_t pos = 0;
+    while (pos < low.size()) {
+        while (pos < low.size() && std::isspace(static_cast<unsigned char>(low[pos]))) ++pos;
+        size_t fnStart = pos;
+        while (pos < low.size() && (std::isalpha(static_cast<unsigned char>(low[pos])) || low[pos] == '-')) ++pos;
+        std::string fn = low.substr(fnStart, pos - fnStart);
+        while (pos < low.size() && std::isspace(static_cast<unsigned char>(low[pos]))) ++pos;
+        if (pos >= low.size() || low[pos] != '(') { ++pos; continue; }
+        size_t close = low.find(')', pos + 1);
+        if (close == std::string::npos) break;
+        std::string arg = trimASCII(low.substr(pos + 1, close - (pos + 1)));
+        pos = close + 1;
+
+        float val = 1.0f;
+        if (!arg.empty()) {
+            bool pct = (arg.back() == '%');
+            val = std::strtof(arg.c_str(), nullptr);
+            if (pct) val *= 0.01f;
+        }
+        if (fn == "grayscale") {
+            f.grayscale = std::clamp(val, 0.0f, 1.0f);
+        } else if (fn == "brightness") {
+            f.brightness = std::clamp(val, 0.0f, 8.0f);
+        } else if (fn == "invert") {
+            f.invert = std::clamp(val, 0.0f, 1.0f);
+        } else if (fn == "opacity") {
+            f.opacity = std::clamp(f.opacity * std::clamp(val, 0.0f, 1.0f), 0.0f, 1.0f);
+        }
+    }
+    return f;
+}
+
+static std::string extractInlineFilterValue(const std::string& styleStr) {
+    if (styleStr.empty()) return {};
+    size_t pos = 0;
+    while (pos < styleStr.size()) {
+        size_t semi = styleStr.find(';', pos);
+        if (semi == std::string::npos) semi = styleStr.size();
+        std::string decl = styleStr.substr(pos, semi - pos);
+        pos = semi + 1;
+        size_t colon = decl.find(':');
+        if (colon == std::string::npos) continue;
+        std::string prop = toLowerASCII(trimASCII(decl.substr(0, colon)));
+        if (prop == "filter") {
+            std::string v = trimASCII(decl.substr(colon + 1));
+            size_t imp = toLowerASCII(v).find("!important");
+            if (imp != std::string::npos) v = trimASCII(v.substr(0, imp));
+            return v;
+        }
+    }
+    return {};
+}
+
+static std::string propagateCssFilterRules(const std::string& html) {
+    std::string low = toLowerASCII(html);
+    if (low.find("<style") == std::string::npos || low.find("filter") == std::string::npos) {
+        return html;
+    }
+    struct FilterRule {
+        std::string tag;
+        std::string id;
+        std::string cls;
+        std::string filterVal;
+    };
+    std::vector<FilterRule> rules;
+    size_t sp = 0;
+    while ((sp = low.find("<style", sp)) != std::string::npos && rules.size() < 64) {
+        size_t gt = html.find('>', sp);
+        if (gt == std::string::npos) break;
+        size_t en = low.find("</style>", gt + 1);
+        if (en == std::string::npos) break;
+        std::string css = html.substr(gt + 1, en - (gt + 1));
+        sp = en + 8;
+
+        size_t rpos = 0;
+        while (rpos < css.size() && rules.size() < 64) {
+            size_t ob = css.find('{', rpos);
+            if (ob == std::string::npos) break;
+            size_t cb = css.find('}', ob + 1);
+            if (cb == std::string::npos) break;
+            std::string selList = trimASCII(css.substr(rpos, ob - rpos));
+            std::string body = css.substr(ob + 1, cb - ob - 1);
+            rpos = cb + 1;
+            if (!selList.empty() && selList[0] == '@') continue;
+            std::string fval = extractInlineFilterValue(body);
+            if (fval.empty() || toLowerASCII(fval) == "none") continue;
+
+            size_t sStart = 0;
+            while (sStart < selList.size() && rules.size() < 64) {
+                size_t comma = selList.find(',', sStart);
+                if (comma == std::string::npos) comma = selList.size();
+                std::string sel = trimASCII(selList.substr(sStart, comma - sStart));
+                sStart = comma + 1;
+                if (sel.empty() || sel.find(' ') != std::string::npos ||
+                    sel.find('>') != std::string::npos || sel.find(':') != std::string::npos) {
+                    continue;
+                }
+                FilterRule r;
+                r.filterVal = fval;
+                if (sel[0] == '#') {
+                    r.id = sel.substr(1);
+                } else if (sel[0] == '.') {
+                    r.cls = sel.substr(1);
+                } else {
+                    size_t dot = sel.find('.');
+                    size_t hash = sel.find('#');
+                    if (dot != std::string::npos) {
+                        r.tag = toLowerASCII(sel.substr(0, dot));
+                        r.cls = sel.substr(dot + 1);
+                    } else if (hash != std::string::npos) {
+                        r.tag = toLowerASCII(sel.substr(0, hash));
+                        r.id = sel.substr(hash + 1);
+                    } else {
+                        r.tag = toLowerASCII(sel);
+                    }
+                }
+                if (!r.tag.empty() || !r.id.empty() || !r.cls.empty()) {
+                    rules.push_back(std::move(r));
+                }
+            }
+        }
+    }
+    if (rules.empty()) return html;
+
+    auto classListHas = [](const std::string& clsAttr, const std::string& want) -> bool {
+        if (clsAttr.empty() || want.empty()) return false;
+        size_t i = 0;
+        while (i < clsAttr.size()) {
+            while (i < clsAttr.size() && std::isspace(static_cast<unsigned char>(clsAttr[i]))) ++i;
+            size_t j = i;
+            while (j < clsAttr.size() && !std::isspace(static_cast<unsigned char>(clsAttr[j]))) ++j;
+            if (j - i == want.size() && clsAttr.compare(i, want.size(), want) == 0) return true;
+            i = j;
+        }
+        return false;
+    };
+
+    std::string out;
+    out.reserve(html.size() + 256);
+    size_t pos = 0;
+    while (pos < html.size()) {
+        size_t lt = html.find('<', pos);
+        if (lt == std::string::npos) {
+            out.append(html, pos, html.size() - pos);
+            break;
+        }
+        out.append(html, pos, lt - pos);
+        if (lt + 1 >= html.size() || html[lt + 1] == '/' || html[lt + 1] == '!' || html[lt + 1] == '?') {
+            out.push_back('<');
+            pos = lt + 1;
+            continue;
+        }
+        size_t gt = html.find('>', lt + 1);
+        if (gt == std::string::npos) {
+            out.append(html, lt, html.size() - lt);
+            break;
+        }
+        std::string tag = html.substr(lt, gt - lt + 1);
+        size_t tnEnd = 1;
+        while (tnEnd < tag.size() &&
+               (std::isalnum(static_cast<unsigned char>(tag[tnEnd])) || tag[tnEnd] == '-')) {
+            ++tnEnd;
+        }
+        std::string tn = toLowerASCII(tag.substr(1, tnEnd - 1));
+        if (tn == "style" || tn == "script") {
+            out += tag;
+            size_t en = low.find("</" + tn + ">", gt + 1);
+            if (en == std::string::npos) {
+                out.append(html, gt + 1, html.size() - (gt + 1));
+                break;
+            }
+            out.append(html, gt + 1, (en + tn.size() + 3) - (gt + 1));
+            pos = en + tn.size() + 3;
+            continue;
+        }
+        svg::SvgAttrMap attrs = svg::parseTagAttrs(tag.substr(1, tag.size() - 2));
+        if (!attrs.has("data-mw-filter")) {
+            std::string eid = attrs.get("id");
+            std::string ecls = attrs.get("class");
+            std::string matched;
+            for (const auto& r : rules) {
+                if (!r.tag.empty() && r.tag != tn) continue;
+                if (!r.id.empty() && r.id != eid) continue;
+                if (!r.cls.empty() && !classListHas(ecls, r.cls)) continue;
+                matched = r.filterVal;
+            }
+            if (!matched.empty()) {
+                size_t ins = tag.size() - 1;
+                if (ins > 0 && tag[ins - 1] == '/') --ins;
+                tag.insert(ins, " data-mw-filter=\"" + escapeHtml(matched) + "\"");
+            }
+        }
+        out += tag;
+        pos = gt + 1;
+    }
+    return out;
+}
+
 static std::string preprocessModernHtml(const std::string& url, const std::string& html, int viewportWidth = 800) {
     std::string work = maybeEnhanceYouTubeWatchHtml(url, html);
     work = maybeEnhanceArchiveOrgHtml(url, work);
@@ -2354,10 +2637,10 @@ static std::string preprocessModernHtml(const std::string& url, const std::strin
                 fixed.append(out, en, 8);
                 sp = en + 8;
             }
-            return fixed;
+            return propagateCssFilterRules(fixed);
         }
     }
-    return out;
+    return propagateCssFilterRules(out);
 }
 
 } // namespace
@@ -2369,7 +2652,7 @@ class QuickDrawHtmlContainer;
 // =========================================================================
 class FormControlElement : public litehtml::html_tag {
 public:
-    enum class Kind { Hidden, Text, Password, Textarea, Submit, Reset, Button, Checkbox, Radio, Select };
+    enum class Kind { Hidden, Text, Password, Textarea, Submit, Reset, Button, Checkbox, Radio, Select, Range, Color, Date };
 
     struct SelectOption {
         std::string value;
@@ -2396,6 +2679,10 @@ public:
     int sizeAttr = 20;
     int colsAttr = 24;
     int rowsAttr = 3;
+    double rangeMin = 0.0;
+    double rangeMax = 100.0;
+    double rangeStep = 1.0;
+    double rangeVal = 50.0;
     size_t cursor = 0;
     bool focused = false;
     std::vector<SelectOption> options;
@@ -2403,6 +2690,16 @@ public:
     int defaultSelectedIdx = 0;
     bool optionsParsed = false;
     litehtml::position lastDocPos{0_px, 0_px, 0_px, 0_px};
+
+    static std::string formatRangeValue(double v, double step) {
+        if (step >= 1.0 && std::fabs(step - std::round(step)) < 1e-6 &&
+            std::fabs(v - std::round(v)) < 1e-6) {
+            return std::to_string(static_cast<long long>(std::llround(v)));
+        }
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.4g", v);
+        return buf;
+    }
 
     bool is_replaced() const override { return !nativeCssButton; }
 
@@ -2529,7 +2826,32 @@ public:
             else if (t == "password") kind = Kind::Password;
             else if (t == "checkbox") kind = Kind::Checkbox;
             else if (t == "radio") kind = Kind::Radio;
-            else kind = Kind::Text;
+            else if (t == "range") {
+                kind = Kind::Range;
+                if (const char* mn = get_attr("min"); mn && *mn) rangeMin = std::atof(mn);
+                if (const char* mx = get_attr("max"); mx && *mx) rangeMax = std::atof(mx);
+                if (rangeMax <= rangeMin) rangeMax = rangeMin + 100.0;
+                if (const char* st = get_attr("step"); st && *st) {
+                    if (toLowerASCII(st) == "any") rangeStep = 0.0;
+                    else {
+                        double sv = std::atof(st);
+                        if (sv > 0.0) rangeStep = sv;
+                    }
+                }
+                rangeVal = (val && *val) ? std::atof(val) : (rangeMin + rangeMax) * 0.5;
+                rangeVal = std::clamp(rangeVal, rangeMin, rangeMax);
+                value = formatRangeValue(rangeVal, rangeStep);
+                defaultValue = value;
+            } else if (t == "color") {
+                kind = Kind::Color;
+                if (value.empty() || value[0] != '#') {
+                    value = "#000000";
+                    defaultValue = value;
+                }
+            } else if (t == "date") {
+                kind = Kind::Date;
+                if (placeholder.empty()) placeholder = "YYYY-MM-DD";
+            } else kind = Kind::Text;
         }
         cursor = value.size();
     }
@@ -2583,7 +2905,7 @@ public:
     }
 
     bool isTextEditable() const {
-        return kind == Kind::Text || kind == Kind::Password || kind == Kind::Textarea;
+        return kind == Kind::Text || kind == Kind::Password || kind == Kind::Textarea || kind == Kind::Date;
     }
 
     const std::string& tagName() const { return tagName_; }
@@ -3022,6 +3344,104 @@ private:
     QuickDrawHtmlContainer* owner_ = nullptr;
 };
 
+class DialogElement : public litehtml::html_tag {
+public:
+    DialogElement(const std::shared_ptr<litehtml::document>& doc, QuickDrawHtmlContainer* owner)
+        : litehtml::html_tag(doc), owner_(owner) {}
+
+    bool isOpen = false;
+    bool isModal = false;
+
+    void parse_attributes() override {
+        litehtml::html_tag::parse_attributes();
+        isOpen = (get_attr("open") != nullptr);
+        isModal = (get_attr("data-mw-modal") != nullptr);
+    }
+
+    void compute_styles(bool recursive = true) override {
+        litehtml::html_tag::compute_styles(recursive);
+        if (!isOpen) {
+            m_css->set_display(litehtml::display_none);
+        }
+    }
+
+    void draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y, const litehtml::position* clip,
+              const litehtml::clipping* clip_chain, const std::shared_ptr<litehtml::render_item>& ri) override;
+
+    std::string dump_get_name() override { return "dialog"; }
+
+private:
+    QuickDrawHtmlContainer* owner_ = nullptr;
+};
+
+class FilteredElement : public litehtml::html_tag {
+public:
+    FilteredElement(const std::shared_ptr<litehtml::document>& doc,
+                    QuickDrawHtmlContainer* owner,
+                    const std::string& tagName)
+        : litehtml::html_tag(doc), owner_(owner), tagName_(tagName) {}
+
+    ActiveFilter filter_;
+
+    void parse_attributes() override {
+        litehtml::html_tag::parse_attributes();
+        std::string fstr;
+        if (const char* st = get_attr("style"); st && *st) {
+            fstr = extractInlineFilterValue(st);
+        }
+        if (fstr.empty()) {
+            if (const char* mf = get_attr("data-mw-filter"); mf && *mf) fstr = mf;
+        }
+        filter_ = parseCssFilterString(fstr);
+    }
+
+    void compute_styles(bool recursive = true) override {
+        litehtml::html_tag::compute_styles(recursive);
+        // Per CSS Filter Effects Level 1, a non-none filter creates a stacking context.
+        // Ensuring opacity < 1.0 (0.9995 rounds identically to 255/255) lets litehtml wrap
+        // this element AND all its children in push_opacity/pop_opacity so filter applies cleanly!
+        if (!filter_.isIdentity() && m_css->get_opacity() >= 1.0f) {
+            m_css->set_opacity(0.9995f);
+        }
+    }
+
+    void draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y, const litehtml::position* clip,
+              const litehtml::clipping* clip_chain, const std::shared_ptr<litehtml::render_item>& ri) override;
+
+    std::string dump_get_name() override { return tagName_; }
+
+private:
+    QuickDrawHtmlContainer* owner_ = nullptr;
+    std::string tagName_;
+};
+
+class FilteredImageElement : public litehtml::el_image {
+public:
+    FilteredImageElement(const std::shared_ptr<litehtml::document>& doc,
+                         QuickDrawHtmlContainer* owner)
+        : litehtml::el_image(doc), owner_(owner) {}
+
+    ActiveFilter filter_;
+
+    void parse_attributes() override {
+        litehtml::el_image::parse_attributes();
+        std::string fstr;
+        if (const char* st = get_attr("style"); st && *st) {
+            fstr = extractInlineFilterValue(st);
+        }
+        if (fstr.empty()) {
+            if (const char* mf = get_attr("data-mw-filter"); mf && *mf) fstr = mf;
+        }
+        filter_ = parseCssFilterString(fstr);
+    }
+
+    void draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y, const litehtml::position* clip,
+              const litehtml::clipping* clip_chain, const std::shared_ptr<litehtml::render_item>& ri) override;
+
+private:
+    QuickDrawHtmlContainer* owner_ = nullptr;
+};
+
 // =========================================================================
 // litehtml HEAD document_container backed by QuickDraw + TrueType + SVG
 // =========================================================================
@@ -3057,9 +3477,119 @@ public:
     MacRect clientRect = {0, 0, 768, 1024};
     int originOffsetX = 0;
     int originOffsetY = 0;
+    int currentScrollY = 0;
+    bool inTextShadow = false;
+    bool modalBackdropDrawn = false;
     std::string caption;
     std::string baseUrl;
     std::string clickedUrl;
+
+    // Recorded visible text runs from the latest draw pass for character-exact selection & copy
+    struct RenderedTextRun {
+        std::string text;
+        float vpX = 0.0f;
+        float vpY = 0.0f;
+        float docX = 0.0f;
+        float docY = 0.0f;
+        float width = 0.0f;
+        float height = 14.0f;
+        int lineGroup = 0;
+        bool useTrueType = false;
+        TTFontSpec ttSpec;
+        int16_t bmpFontId = FONT_GENEVA;
+        uint8_t bmpStyle = STYLE_PLAIN;
+    };
+    std::vector<RenderedTextRun> textRuns;
+    bool selectAllActive = false;
+    int selScrollY = 0;
+    float selAnchorDocX = 0.0f;
+    float selAnchorDocY = 0.0f;
+    float selFocusDocX = 0.0f;
+    float selFocusDocY = 0.0f;
+    bool selHasDocCoords = false;
+
+    // CSS position: sticky tracking
+    struct StickyItem {
+        std::weak_ptr<litehtml::render_item> item;
+        float naturalRelY = 0.0f;
+        float parentAbsTop = 0.0f;
+        float parentContentH = 0.0f;
+        float itemBoxH = 0.0f;
+        float topOffsetPx = 0.0f;
+        bool hasTop = false;
+        float bottomOffsetPx = 0.0f;
+        bool hasBottom = false;
+    };
+    std::vector<StickyItem> stickyItems;
+
+    void collectStickyItems(const std::shared_ptr<litehtml::document>& doc) {
+        stickyItems.clear();
+        if (!doc || !doc->root_render()) return;
+        std::function<void(const std::shared_ptr<litehtml::render_item>&, float, float)> walk;
+        walk = [&](const std::shared_ptr<litehtml::render_item>& ri, float parentAbsY, float parentH) {
+            if (!ri) return;
+            auto el = ri->src_el();
+            float myRelY = ri->pos().y.value();
+            float myAbsY = parentAbsY + myRelY;
+            float myContentH = ri->pos().height.value();
+            if (el && el->css().get_position() == litehtml::element_position_sticky) {
+                const auto& offs = el->css().get_offsets();
+                bool hasT = !offs.top.is_predefined();
+                bool hasB = !offs.bottom.is_predefined();
+                if (hasT || hasB) {
+                    StickyItem si;
+                    si.item = ri;
+                    si.naturalRelY = myRelY;
+                    si.parentAbsTop = parentAbsY;
+                    si.parentContentH = std::max(parentH, myRelY + myContentH);
+                    si.itemBoxH = std::max(1.0f, ri->height().value());
+                    if (hasT) {
+                        si.hasTop = true;
+                        si.topOffsetPx = doc->to_pixels(offs.top, el->css().get_font_metrics(),
+                                                        litehtml::pixel_t(clientRect.height())).value();
+                    }
+                    if (hasB) {
+                        si.hasBottom = true;
+                        si.bottomOffsetPx = doc->to_pixels(offs.bottom, el->css().get_font_metrics(),
+                                                           litehtml::pixel_t(clientRect.height())).value();
+                    }
+                    stickyItems.push_back(std::move(si));
+                }
+            }
+            for (const auto& ch : ri->children()) {
+                walk(ch, myAbsY, myContentH);
+            }
+        };
+        walk(doc->root_render(), 0.0f, doc->height().value());
+    }
+
+    void updateStickyPositions(int scrollY, int viewportH) {
+        for (const auto& s : stickyItems) {
+            auto ri = s.item.lock();
+            if (!ri) continue;
+            float naturalDocY = s.parentAbsTop + s.naturalRelY;
+            float targetDocY = naturalDocY;
+            if (s.hasTop) {
+                float maxDocY = s.parentAbsTop + std::max(s.naturalRelY, s.parentContentH - s.itemBoxH);
+                float stickY = static_cast<float>(scrollY) + s.topOffsetPx;
+                targetDocY = std::clamp(std::max(naturalDocY, stickY), naturalDocY, maxDocY);
+            } else if (s.hasBottom) {
+                float minDocY = s.parentAbsTop;
+                float stickY = static_cast<float>(scrollY + viewportH) - s.bottomOffsetPx - s.itemBoxH;
+                targetDocY = std::clamp(std::min(naturalDocY, stickY), minDocY, naturalDocY);
+            }
+            ri->pos().y = litehtml::pixel_t(targetDocY - s.parentAbsTop);
+        }
+    }
+
+    // CSS filter stack (grayscale / brightness / invert / opacity)
+    std::vector<ActiveFilter> filterStack;
+    bool hasActiveFilter() const { return !filterStack.empty(); }
+    void applyActiveFilters(RGBColor& c, uint8_t& a) const {
+        for (const auto& f : filterStack) {
+            f.apply(c, a);
+        }
+    }
 
     std::vector<std::weak_ptr<FormControlElement>> formControls;
     std::vector<std::weak_ptr<MediaElement>> mediaElements;
@@ -3384,6 +3914,46 @@ public:
         }
 
         RGBColor col = qd_.colorMode() ? RGBColor{opt.color.red, opt.color.green, opt.color.blue} : RGBColor{0, 0, 0};
+        if (hasActiveFilter()) {
+            applyActiveFilters(col, effAlpha);
+            if (effAlpha == 0) return;
+        }
+
+        // Record visible non-shadow text runs for character-exact text selection & copy!
+        if (!inTextShadow && textRuns.size() < 4096) {
+            size_t tlenRec = std::strlen(text);
+            float runW = opt.pos.width.value();
+            if (runW <= 0.0f) {
+                if (fh && fh->useTrueType) {
+                    runW = TrueTypeFonts::instance().measureText(fh->ttSpec, text, tlenRec);
+                } else {
+                    runW = static_cast<float>(BitmapFonts::stringWidth(
+                        fh ? fh->bmpFontId : static_cast<int16_t>(FONT_GENEVA),
+                        text, fh ? fh->bmpStyle : static_cast<uint8_t>(STYLE_PLAIN)));
+                }
+            }
+            float runH = opt.pos.height.value();
+            if (runH <= 0.0f) {
+                runH = (fh && fh->useTrueType)
+                           ? std::max(10.0f, fh->cachedMetrics.height)
+                           : static_cast<float>(std::max(10, BitmapFonts::lineHeight(fh ? fh->bmpFontId : static_cast<int16_t>(FONT_GENEVA))));
+            }
+            RenderedTextRun r;
+            r.text.assign(text, tlenRec);
+            r.vpX = opt.pos.x.value() + static_cast<float>(tdx);
+            r.vpY = opt.pos.y.value() + static_cast<float>(tdy);
+            r.docX = r.vpX;
+            r.docY = r.vpY + static_cast<float>(currentScrollY);
+            r.width = runW;
+            r.height = runH;
+            r.useTrueType = (fh && fh->useTrueType);
+            if (fh) {
+                r.ttSpec = fh->ttSpec;
+                r.bmpFontId = fh->bmpFontId;
+                r.bmpStyle = fh->bmpStyle;
+            }
+            textRuns.push_back(std::move(r));
+        }
 
         if (fh && fh->useTrueType) {
             MacRect prevClip = curSt.clipRect;
@@ -3456,6 +4026,8 @@ public:
     void draw_text_shadow(litehtml::uint_ptr hdc, const char* text,
                           const litehtml::text_shadow_paint& shadow,
                           const litehtml::draw_text_opt& opt) override {
+        bool prevShadow = inTextShadow;
+        inTextShadow = true;
         float blur = std::clamp(shadow.blur.value(), 0.0f, 12.0f);
         if (blur <= 0.6f) {
             litehtml::draw_text_opt sh = opt;
@@ -3463,6 +4035,7 @@ public:
             sh.pos.y += shadow.y;
             sh.color = shadow.color;
             draw_text(hdc, text, sh);
+            inTextShadow = prevShadow;
             return;
         }
         // Soft multi-tap Gaussian approximation for blurred CSS text-shadow
@@ -3479,6 +4052,7 @@ public:
                 static_cast<int>(std::lround(shadow.color.alpha * kW[k])), 6, 255));
             draw_text(hdc, text, sh);
         }
+        inTextShadow = prevShadow;
     }
 
     litehtml::pixel_t pt_to_px(float pt) const override {
@@ -3664,9 +4238,15 @@ public:
             maskSampler = [this](int gx, int gy) { return sampleMaskStack(gx, gy); };
             maskPtr = &maskSampler;
         }
+        std::function<void(RGBColor&, uint8_t&)> filterCb;
+        const std::function<void(RGBColor&, uint8_t&)>* filterPtr = nullptr;
+        if (hasActiveFilter()) {
+            filterCb = [this](RGBColor& c, uint8_t& a) { applyActiveFilters(c, a); };
+            filterPtr = &filterCb;
+        }
 
         if (layer.repeat == litehtml::background_repeat_no_repeat) {
-            blitRgbaBilinear(qd_, *snap, ox, oy, dstW, dstH, cb, &radBox, &layer.border_radius, op, maskPtr);
+            blitRgbaBilinear(qd_, *snap, ox, oy, dstW, dstH, cb, &radBox, &layer.border_radius, op, maskPtr, filterPtr);
         } else {
             bool repX = (layer.repeat == litehtml::background_repeat_repeat || layer.repeat == litehtml::background_repeat_repeat_x);
             bool repY = (layer.repeat == litehtml::background_repeat_repeat || layer.repeat == litehtml::background_repeat_repeat_y);
@@ -3677,7 +4257,7 @@ public:
             int tiles = 0;
             for (int ty = startY; ty < endY && tiles < 512; ty += dstH) {
                 for (int tx = startX; tx < endX && tiles < 512; tx += dstW) {
-                    blitRgbaBilinear(qd_, *snap, tx, ty, dstW, dstH, cb, &radBox, &layer.border_radius, op, maskPtr);
+                    blitRgbaBilinear(qd_, *snap, tx, ty, dstW, dstH, cb, &radBox, &layer.border_radius, op, maskPtr, filterPtr);
                     ++tiles;
                 }
             }
@@ -3688,6 +4268,10 @@ public:
                          const litehtml::web_color& color, const litehtml::clipping* clip) override {
         float op = currentOpacity();
         uint8_t effA = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(color.alpha * op)), 0, 255));
+        RGBColor baseRgb{color.red, color.green, color.blue};
+        if (hasActiveFilter()) {
+            applyActiveFilters(baseRgb, effA);
+        }
         if (effA == 0) return;
 
         auto mat = currentTransform();
@@ -3714,7 +4298,7 @@ public:
             int y0 = std::max(cb.y0, gyOff + static_cast<int>(std::floor(minY - 1.0)));
             int x1 = std::min(cb.x1, gxOff + static_cast<int>(std::ceil(maxX + 1.0)));
             int y1 = std::min(cb.y1, gyOff + static_cast<int>(std::ceil(maxY + 1.0)));
-            RGBColor rgb{color.red, color.green, color.blue};
+            RGBColor rgb = baseRgb;
             bool rounded = hasAnyRadius(layer.border_radius);
             bool masked = !maskStack.empty();
             float scaleApprox = std::max(0.25f, static_cast<float>(std::sqrt(std::fabs(det))));
@@ -3758,7 +4342,7 @@ public:
         int y1 = std::min(cb.y1, static_cast<int>(std::ceil(by + bh)));
         if (x0 >= x1 || y0 >= y1) return;
 
-        RGBColor rgb{color.red, color.green, color.blue};
+        RGBColor rgb = baseRgb;
         bool rounded = hasAnyRadius(layer.border_radius);
         bool masked = !maskStack.empty();
         bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(x0, y0, x1, y1);
@@ -3922,7 +4506,9 @@ public:
                 float t = (len2 > 1e-6f) ? ((fx - sx) * vx + (fy - sy) * vy) / len2 : 0.0f;
                 auto c = sampleGradientStops(grad.color_points, t);
                 uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(c.alpha * cov * op)), 0, 255));
-                if (a > 0) blendPixelFast(qd_, gx, gy, {c.red, c.green, c.blue}, a);
+                RGBColor gc{c.red, c.green, c.blue};
+                if (hasActiveFilter()) applyActiveFilters(gc, a);
+                if (a > 0) blendPixelFast(qd_, gx, gy, gc, a);
             }
         }
     }
@@ -3972,7 +4558,9 @@ public:
                 float t = std::sqrt(dxn * dxn + dyn * dyn);
                 auto c = sampleGradientStops(grad.color_points, t);
                 uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(c.alpha * cov * op)), 0, 255));
-                if (a > 0) blendPixelFast(qd_, gx, gy, {c.red, c.green, c.blue}, a);
+                RGBColor gc{c.red, c.green, c.blue};
+                if (hasActiveFilter()) applyActiveFilters(gc, a);
+                if (a > 0) blendPixelFast(qd_, gx, gy, gc, a);
             }
         }
     }
@@ -4023,7 +4611,9 @@ public:
                 float t = ang / (2.0f * kPi);
                 auto c = sampleGradientStops(grad.color_points, t);
                 uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(c.alpha * cov * op)), 0, 255));
-                if (a > 0) blendPixelFast(qd_, gx, gy, {c.red, c.green, c.blue}, a);
+                RGBColor gc{c.red, c.green, c.blue};
+                if (hasActiveFilter()) applyActiveFilters(gc, a);
+                if (a > 0) blendPixelFast(qd_, gx, gy, gc, a);
             }
         }
     }
@@ -4181,7 +4771,9 @@ public:
                     if (dLeft < best)  { best = dLeft;  sb = &borders.left; }
                     if (dRight < best) { sb = &borders.right; }
                     uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(ring * sb->color.alpha * op)), 0, 255));
-                    if (a > 0) blendPixelFast(qd_, gx, gy, {sb->color.red, sb->color.green, sb->color.blue}, a);
+                    RGBColor bc{sb->color.red, sb->color.green, sb->color.blue};
+                    if (hasActiveFilter()) applyActiveFilters(bc, a);
+                    if (a > 0) blendPixelFast(qd_, gx, gy, bc, a);
                 }
             }
             return;
@@ -4195,6 +4787,8 @@ public:
             if (sx0 >= sx1 || sy0 >= sy1) return;
             RGBColor col = qd_.colorMode() ? RGBColor{b.color.red, b.color.green, b.color.blue} : RGBColor{0, 0, 0};
             uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(b.color.alpha * op)), 0, 255));
+            if (hasActiveFilter()) applyActiveFilters(col, a);
+            if (a == 0) return;
             int bwPx = std::max(1, static_cast<int>(std::lround(b.width.value())));
             bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(sx0, sy0, sx1, sy1);
             if (!needRoundClip && b.style == litehtml::border_style_solid && a >= 253 && qd_.colorMode()) {
@@ -4412,6 +5006,10 @@ public:
         opacityStack.push_back(std::clamp(opacity, 0.0f, 1.0f));
     }
     void pop_opacity(litehtml::uint_ptr) override {
+        size_t depth = opacityStack.size();
+        while (!filterStack.empty() && filterStack.back().opacityDepth >= depth) {
+            filterStack.pop_back();
+        }
         if (!opacityStack.empty()) opacityStack.pop_back();
     }
 
@@ -4575,7 +5173,13 @@ public:
         ActiveClipBox cb = computeClipBox(qd_, originOffsetX + tdx, originOffsetY + tdy, clip);
         int dx = qd_.state().origin.h + originOffsetX + tdx + static_cast<int>(std::lround(pos.x.value()));
         int dy = qd_.state().origin.v + originOffsetY + tdy + static_cast<int>(std::lround(pos.y.value()));
-        blitRgbaBilinear(qd_, entry.raster, dx, dy, w, h, cb, nullptr, nullptr, currentOpacity());
+        std::function<void(RGBColor&, uint8_t&)> filterCb;
+        const std::function<void(RGBColor&, uint8_t&)>* filterPtr = nullptr;
+        if (hasActiveFilter()) {
+            filterCb = [this](RGBColor& c, uint8_t& a) { applyActiveFilters(c, a); };
+            filterPtr = &filterCb;
+        }
+        blitRgbaBilinear(qd_, entry.raster, dx, dy, w, h, cb, nullptr, nullptr, currentOpacity(), nullptr, filterPtr);
     }
 
     void set_caption(const char* cap) override {
@@ -4632,7 +5236,7 @@ public:
         viewport.height = litehtml::pixel_t(clientRect.height());
     }
 
-    litehtml::element::ptr create_element(const char* tag_name, const litehtml::string_map&,
+    litehtml::element::ptr create_element(const char* tag_name, const litehtml::string_map& attributes,
                                           const std::shared_ptr<litehtml::document>& doc) override {
         if (!tag_name) return nullptr;
         std::string t = toLowerASCII(tag_name);
@@ -4661,6 +5265,30 @@ public:
             auto el = std::make_shared<SummaryElement>(doc, this);
             summaryElements.push_back(el);
             return el;
+        }
+        if (t == "dialog") {
+            return std::make_shared<DialogElement>(doc, this);
+        }
+        // Check for CSS `filter:` (inline style or propagated `data-mw-filter`)
+        bool hasFilter = false;
+        auto itMf = attributes.find("data-mw-filter");
+        if (itMf != attributes.end() && !itMf->second.empty()) {
+            hasFilter = true;
+        } else {
+            auto itSt = attributes.find("style");
+            if (itSt != attributes.end() && !extractInlineFilterValue(itSt->second).empty()) {
+                hasFilter = true;
+            }
+        }
+        if (hasFilter) {
+            if (t == "img") {
+                return std::make_shared<FilteredImageElement>(doc, this);
+            }
+            if (t != "svg" && t != "table" && t != "tr" && t != "td" && t != "th" &&
+                t != "style" && t != "script" && t != "link" && t != "title" && t != "meta" &&
+                t != "head" && t != "html" && t != "br" && t != "hr" && t != "a") {
+                return std::make_shared<FilteredElement>(doc, this, t);
+            }
         }
         return nullptr;
     }
@@ -4696,6 +5324,22 @@ void FormControlElement::get_content_size(litehtml::size& sz, litehtml::pixel_t 
         sz.height = 0_px;
         return;
     }
+    int mw = std::max(80, static_cast<int>(max_width.value()));
+    if (kind == Kind::Range) {
+        sz.width = litehtml::pixel_t(std::min(mw, 140));
+        sz.height = 20_px;
+        return;
+    }
+    if (kind == Kind::Color) {
+        sz.width = 48_px;
+        sz.height = 24_px;
+        return;
+    }
+    if (kind == Kind::Date) {
+        sz.width = litehtml::pixel_t(std::min(mw, 136));
+        sz.height = 22_px;
+        return;
+    }
     if ((kind == Kind::Textarea || tagName_ == "textarea") && value.empty()) {
         std::string txt;
         get_text(txt);
@@ -4709,7 +5353,6 @@ void FormControlElement::get_content_size(litehtml::size& sz, litehtml::pixel_t 
     }
     int cols = (kind == Kind::Textarea) ? colsAttr : sizeAttr;
     int w = 0, h = 0;
-    int mw = std::max(80, static_cast<int>(max_width.value()));
     if (owner_ && owner_->widgets) {
         owner_->widgets->measureControl(widgetKind(), label, cols, rowsAttr, mw, w, h);
     } else {
@@ -4736,6 +5379,7 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
         pos.width += ri->padding_left() + ri->padding_right() + ri->border_left() + ri->border_right();
         pos.height += ri->padding_top() + ri->padding_bottom() + ri->border_top() + ri->border_bottom();
         lastDocPos = pos;
+        lastDocPos.y += litehtml::pixel_t(owner_->currentScrollY);
         litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
         return;
     }
@@ -4748,6 +5392,7 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
     pos.x += x;
     pos.y += y;
     lastDocPos = pos;
+    lastDocPos.y += litehtml::pixel_t(owner_->currentScrollY);
     if (clip && !pos.does_intersect(clip)) return;
     if (pos.width.value() <= 0.0f || pos.height.value() <= 0.0f) return;
 
@@ -4765,6 +5410,76 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
     int h = std::max(10, static_cast<int>(std::lround(pos.height.value())));
     MacRect r = {static_cast<int16_t>(ly), static_cast<int16_t>(lx),
                  static_cast<int16_t>(ly + h), static_cast<int16_t>(lx + w)};
+
+    // Custom HTML5 <input type="range"> horizontal slider
+    if (kind == Kind::Range) {
+        int gx0 = saved.origin.h + lx;
+        int gy0 = saved.origin.v + ly;
+        int trackX0 = gx0 + 7;
+        int trackX1 = gx0 + w - 7;
+        int trackY = gy0 + h / 2;
+        double span = rangeMax - rangeMin;
+        double frac = (span > 1e-9) ? std::clamp((rangeVal - rangeMin) / span, 0.0, 1.0) : 0.0;
+        int thumbX = trackX0 + static_cast<int>(std::lround(frac * static_cast<double>(std::max(1, trackX1 - trackX0))));
+        RGBColor trackCol = qd.colorMode() ? RGBColor{206, 212, 222} : RGBColor{180, 180, 180};
+        RGBColor fillCol  = qd.colorMode() ? RGBColor{26, 115, 232}  : RGBColor{0, 0, 0};
+        RGBColor borderCol = qd.colorMode() ? RGBColor{128, 138, 156} : RGBColor{0, 0, 0};
+        for (int gy = trackY - 2; gy <= trackY + 2; ++gy) {
+            if (gy < cb.y0 || gy >= cb.y1) continue;
+            for (int gx = trackX0; gx <= trackX1; ++gx) {
+                if (gx < cb.x0 || gx >= cb.x1) continue;
+                bool isEdge = (gy == trackY - 2 || gy == trackY + 2 || gx == trackX0 || gx == trackX1);
+                RGBColor c = isEdge ? borderCol : (gx <= thumbX ? fillCol : trackCol);
+                blendPixelFast(qd, gx, gy, c, 255);
+            }
+        }
+        float rad = 6.5f;
+        int kx0 = std::max(cb.x0, thumbX - 8), kx1 = std::min(cb.x1, thumbX + 9);
+        int ky0 = std::max(cb.y0, trackY - 8), ky1 = std::min(cb.y1, trackY + 9);
+        RGBColor thumbFill = {255, 255, 255};
+        RGBColor thumbRing = qd.colorMode() ? RGBColor{26, 115, 232} : RGBColor{0, 0, 0};
+        for (int gy = ky0; gy < ky1; ++gy) {
+            for (int gx = kx0; gx < kx1; ++gx) {
+                float d = std::hypot(static_cast<float>(gx - thumbX), static_cast<float>(gy - trackY));
+                if (d > rad + 0.5f) continue;
+                RGBColor c = (d >= rad - 1.6f) ? thumbRing : thumbFill;
+                uint8_t a = (d <= rad - 0.5f) ? 255 : static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((rad + 0.5f - d) * 255.0f)), 0, 255));
+                if (a > 0) blendPixelFast(qd, gx, gy, c, a);
+            }
+        }
+        qd.state() = saved;
+        return;
+    }
+
+    // Custom HTML5 <input type="color"> color swatch button
+    if (kind == Kind::Color) {
+        if (qd.colorMode()) {
+            qd.fillRectRGB(r, {236, 238, 244});
+            qd.setForeColor({118, 126, 142});
+            qd.frameRect(r);
+        } else {
+            qd.fillRect(r, QuickDraw::PAT_WHITE);
+            qd.frameRect(r);
+        }
+        svg::RGBA parsed{0, 0, 0, 255, false, false, false, {}};
+        svg::RGBA fallbackBlack{0, 0, 0, 255, false, false, false, {}};
+        svg::parseSvgColor(value, parsed, fallbackBlack);
+        MacRect inner = {static_cast<int16_t>(r.top + 4), static_cast<int16_t>(r.left + 4),
+                         static_cast<int16_t>(r.bottom - 4), static_cast<int16_t>(r.right - 4)};
+        if (inner.right > inner.left && inner.bottom > inner.top) {
+            if (qd.colorMode()) {
+                qd.fillRectRGB(inner, {parsed.r, parsed.g, parsed.b});
+                qd.setForeColor({60, 66, 76});
+                qd.frameRect(inner);
+            } else {
+                int lum = (parsed.r * 3 + parsed.g * 6 + parsed.b) / 10;
+                qd.fillRect(inner, lum < 120 ? QuickDraw::PAT_BLACK : QuickDraw::PAT_LTGRAY);
+                qd.frameRect(inner);
+            }
+        }
+        qd.state() = saved;
+        return;
+    }
 
     WidgetPaintState st;
     st.bounds = r;
@@ -4814,6 +5529,24 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
     } else {
         MacToolboxWidgetAdapter fallback;
         fallback.drawControl(qd, st);
+    }
+
+    // For HTML5 <input type="date">, paint a crisp mini calendar badge on the right side
+    if (kind == Kind::Date && w >= 48 && h >= 14) {
+        int bx = r.right - 16;
+        int by = r.top + (h - 11) / 2;
+        MacRect calR = {static_cast<int16_t>(by), static_cast<int16_t>(bx),
+                        static_cast<int16_t>(by + 11), static_cast<int16_t>(bx + 11)};
+        if (qd.colorMode()) {
+            qd.fillRectRGB(calR, {255, 255, 255});
+            qd.fillRectRGB({calR.top, calR.left, static_cast<int16_t>(calR.top + 3), calR.right}, {26, 115, 232});
+            qd.setForeColor({76, 86, 106});
+            qd.frameRect(calR);
+        } else {
+            qd.fillRect(calR, QuickDraw::PAT_WHITE);
+            qd.fillRect({calR.top, calR.left, static_cast<int16_t>(calR.top + 3), calR.right}, QuickDraw::PAT_BLACK);
+            qd.frameRect(calR);
+        }
     }
     qd.state() = saved;
 }
@@ -4939,6 +5672,7 @@ void SummaryElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml:
     pos.width += ri->padding_left() + ri->padding_right() + ri->border_left() + ri->border_right();
     pos.height += ri->padding_top() + ri->padding_bottom() + ri->border_top() + ri->border_bottom();
     lastDocPos = pos;
+    if (owner_) lastDocPos.y += litehtml::pixel_t(owner_->currentScrollY);
 
     litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
     if (!owner_) return;
@@ -4978,6 +5712,57 @@ void SummaryElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml:
             }
         }
     }
+}
+
+void DialogElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
+                         const litehtml::position* clip, const litehtml::clipping* clip_chain,
+                         const std::shared_ptr<litehtml::render_item>& ri) {
+    if (!isOpen) return;
+    if (owner_ && isModal && !owner_->modalBackdropDrawn) {
+        owner_->modalBackdropDrawn = true;
+        QuickDraw& qd = owner_->qd();
+        ActiveClipBox cb = computeClipBox(qd, owner_->originOffsetX, owner_->originOffsetY, nullptr);
+        if (qd.colorMode()) {
+            for (int gy = cb.y0; gy < cb.y1; ++gy) {
+                for (int gx = cb.x0; gx < cb.x1; ++gx) {
+                    blendPixelFast(qd, gx, gy, {16, 24, 40}, 76);
+                }
+            }
+        }
+    }
+    litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
+}
+
+void FilteredElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
+                           const litehtml::position* clip, const litehtml::clipping* clip_chain,
+                           const std::shared_ptr<litehtml::render_item>& ri) {
+    if (!owner_ || filter_.isIdentity()) {
+        litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
+        return;
+    }
+    ActiveFilter af = filter_;
+    if (!owner_->opacityStack.empty()) {
+        // Bound to draw_element_layer's opacity layer so pop_opacity pops this AFTER all children paint!
+        af.opacityDepth = owner_->opacityStack.size();
+        owner_->filterStack.push_back(af);
+        litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
+    } else {
+        owner_->filterStack.push_back(af);
+        litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
+        owner_->filterStack.pop_back();
+    }
+}
+
+void FilteredImageElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
+                                const litehtml::position* clip, const litehtml::clipping* clip_chain,
+                                const std::shared_ptr<litehtml::render_item>& ri) {
+    if (!owner_ || filter_.isIdentity()) {
+        litehtml::el_image::draw(hdc, x, y, clip, clip_chain, ri);
+        return;
+    }
+    owner_->filterStack.push_back(filter_);
+    litehtml::el_image::draw(hdc, x, y, clip, clip_chain, ri);
+    owner_->filterStack.pop_back();
 }
 
 // =========================================================================
@@ -5240,6 +6025,7 @@ void MediaElement::draw(litehtml::uint_ptr, litehtml::pixel_t x, litehtml::pixel
     pos.x += x;
     pos.y += y;
     lastDocPos = pos;
+    lastDocPos.y += litehtml::pixel_t(owner_->currentScrollY);
     if (clip && !pos.does_intersect(clip)) return;
     int w = static_cast<int>(std::lround(pos.width.value()));
     int h = static_cast<int>(std::lround(pos.height.value()));
@@ -5470,10 +6256,24 @@ struct JsExecContext {
     std::vector<std::string>* consoleLog = nullptr;
     std::vector<WebEngine::ConsoleEntry>* consoleEntries = nullptr;
     std::function<void(const std::string&, const std::string&, const HttpResponse&, int)> onNetwork;
+    std::function<void(const std::string&, bool)> onHistoryState;
+    std::function<int(int, bool)> onScroll;
+    std::function<int()> getScrollY;
+    std::function<void(const std::string&)> onClipboardWrite;
     std::shared_ptr<litehtml::document> liveDoc;
     std::unordered_map<std::string, CanvasSurface>* canvasSurfaces = nullptr;
     bool canvasDirty = false;
 };
+
+struct WebClipboardStore {
+    sync::mutex mu;
+    std::string text;
+};
+
+static WebClipboardStore& webClipboardStore() {
+    static WebClipboardStore store;
+    return store;
+}
 
 struct WebStorageStore {
     sync::mutex mu;
@@ -6005,8 +6805,103 @@ static JSValue jsLiveQuery(JSContext* ctx, JSValueConst, int argc, JSValueConst*
     return arr;
 }
 
+static JSValue jsHistoryState(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
+    if (!jctx || argc < 1) return JS_UNDEFINED;
+    const char* u = JS_ToCString(ctx, argv[0]);
+    bool replace = (argc >= 2 && JS_ToBool(ctx, argv[1]) > 0);
+    if (u) {
+        std::string url(u);
+        JS_FreeCString(ctx, u);
+        std::string resolved = HttpClient::resolveUrl(jctx->pageUrl, url);
+        jctx->pageUrl = resolved;
+        if (jctx->onHistoryState) jctx->onHistoryState(resolved, replace);
+        return JS_NewString(ctx, resolved.c_str());
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsScrollOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
+    if (!jctx || argc < 1) return JS_NewInt32(ctx, 0);
+    double dy = 0.0;
+    JS_ToFloat64(ctx, &dy, argv[0]);
+    bool relative = (argc >= 2 && JS_ToBool(ctx, argv[1]) > 0);
+    int newY = 0;
+    if (jctx->onScroll) {
+        newY = jctx->onScroll(static_cast<int>(std::lround(dy)), relative);
+    }
+    return JS_NewInt32(ctx, newY);
+}
+
+static JSValue jsGetScrollY(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
+    int y = (jctx && jctx->getScrollY) ? jctx->getScrollY() : 0;
+    return JS_NewInt32(ctx, y);
+}
+
+static JSValue jsRandomBytes(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    int32_t count = 0;
+    if (argc >= 1) JS_ToInt32(ctx, &count, argv[0]);
+    count = std::clamp<int32_t>(count, 0, 65536);
+    JSValue arr = JS_NewArray(ctx);
+    static std::atomic<uint64_t> sCounter{1};
+    uint64_t state = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    state ^= sCounter.fetch_add(0x9E3779B97F4A7C15ULL) * 0xBF58476D1CE4E5B9ULL;
+    state ^= reinterpret_cast<uintptr_t>(ctx);
+#if !defined(MACWEB_REAL_MACOS)
+    try {
+        std::random_device rd;
+        state ^= (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    } catch (...) {}
+#endif
+    auto nextByte = [&]() -> uint8_t {
+        state += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z = z ^ (z >> 31);
+        return static_cast<uint8_t>(z & 0xFFu);
+    };
+    for (int32_t i = 0; i < count; ++i) {
+        JS_SetPropertyUint32(ctx, arr, static_cast<uint32_t>(i), JS_NewInt32(ctx, nextByte()));
+    }
+    return arr;
+}
+
+static JSValue jsClipboardWrite(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
+    std::string txt;
+    if (argc >= 1) {
+        size_t len = 0;
+        const char* s = JS_ToCStringLen(ctx, &len, argv[0]);
+        if (s) { txt.assign(s, len); JS_FreeCString(ctx, s); }
+    }
+    {
+        auto& cb = webClipboardStore();
+        sync::lock_guard<sync::mutex> lk(cb.mu);
+        cb.text = txt;
+    }
+    if (jctx && jctx->onClipboardWrite) {
+        jctx->onClipboardWrite(txt);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsClipboardRead(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    std::string txt;
+    {
+        auto& cb = webClipboardStore();
+        sync::lock_guard<sync::mutex> lk(cb.mu);
+        txt = cb.text;
+    }
+    return JS_NewStringLen(ctx, txt.data(), txt.size());
+}
+
 // Web Platform APIs (EventTarget, localStorage/sessionStorage per-origin, URL/URLSearchParams,
-// atob/btoa, performance.now, setTimeout/rAF pump, fetch/XHR, classList, dataset, Canvas 2D!)
+// atob/btoa, performance.now, setTimeout/rAF pump, fetch/XHR, classList, dataset, Canvas 2D,
+// history, scrollTo/scrollBy, TextEncoder/TextDecoder, AbortController, crypto, clipboard, Observers!)
 static const char* kWebApiPolyfillJS = R"JS(
 (function(g) {
   function makeStorage(isSession) {
@@ -6076,18 +6971,186 @@ static const char* kWebApiPolyfillJS = R"JS(
   };
 
   if (g.location && g.location.href) {
-    var parsedLoc = new g.URL(g.location.href);
-    g.location.protocol = parsedLoc.protocol;
-    g.location.host = parsedLoc.host;
-    g.location.hostname = parsedLoc.hostname;
-    g.location.port = parsedLoc.port;
-    g.location.pathname = parsedLoc.pathname;
-    g.location.search = parsedLoc.search;
-    g.location.hash = parsedLoc.hash;
-    g.location.origin = parsedLoc.origin;
+    function syncLocationFields(hrefStr) {
+      var parsedLoc = new g.URL(hrefStr);
+      g.location.href = parsedLoc.href;
+      g.location.protocol = parsedLoc.protocol;
+      g.location.host = parsedLoc.host;
+      g.location.hostname = parsedLoc.hostname;
+      g.location.port = parsedLoc.port;
+      g.location.pathname = parsedLoc.pathname;
+      g.location.search = parsedLoc.search;
+      g.location.hash = parsedLoc.hash;
+      g.location.origin = parsedLoc.origin;
+    }
+    syncLocationFields(g.location.href);
     g.location.assign = function(u) { g.location.href = String(u); };
     g.location.replace = function(u) { g.location.href = String(u); };
+    g.__macweb_sync_location = syncLocationFields;
   }
+
+  // History API (pushState / replaceState)
+  g.history = {
+    state: null,
+    length: 1,
+    pushState: function(state, title, url) {
+      this.state = state !== undefined ? state : null;
+      this.length += 1;
+      if (url !== undefined && url !== null && String(url).length > 0) {
+        var resolved = g.__macweb_history_state(String(url), false);
+        if (resolved && g.__macweb_sync_location) g.__macweb_sync_location(resolved);
+        if (g.document) g.document.URL = g.location.href;
+      }
+    },
+    replaceState: function(state, title, url) {
+      this.state = state !== undefined ? state : null;
+      if (url !== undefined && url !== null && String(url).length > 0) {
+        var resolved = g.__macweb_history_state(String(url), true);
+        if (resolved && g.__macweb_sync_location) g.__macweb_sync_location(resolved);
+        if (g.document) g.document.URL = g.location.href;
+      }
+    },
+    back: function() {},
+    forward: function() {},
+    go: function() {}
+  };
+
+  // Window Scroll API (scrollTo / scrollBy / scrollY / pageYOffset)
+  Object.defineProperty(g, 'scrollY', { enumerable: true, configurable: true, get: function() { return g.__macweb_get_scroll_y(); } });
+  Object.defineProperty(g, 'pageYOffset', { enumerable: true, configurable: true, get: function() { return g.__macweb_get_scroll_y(); } });
+  Object.defineProperty(g, 'scrollX', { enumerable: true, configurable: true, get: function() { return 0; } });
+  Object.defineProperty(g, 'pageXOffset', { enumerable: true, configurable: true, get: function() { return 0; } });
+  g.scrollTo = function(xOrOpts, y) {
+    var top = (typeof xOrOpts === 'object' && xOrOpts !== null) ? (Number(xOrOpts.top) || 0) : (Number(y) || 0);
+    g.__macweb_scroll(top, false);
+    if (g.dispatchEvent) g.dispatchEvent(new g.Event('scroll'));
+  };
+  g.scroll = g.scrollTo;
+  g.scrollBy = function(dxOrOpts, dy) {
+    var delta = (typeof dxOrOpts === 'object' && dxOrOpts !== null) ? (Number(dxOrOpts.top) || 0) : (Number(dy) || 0);
+    g.__macweb_scroll(delta, true);
+    if (g.dispatchEvent) g.dispatchEvent(new g.Event('scroll'));
+  };
+
+  // Web Crypto API (getRandomValues / randomUUID)
+  g.crypto = {
+    getRandomValues: function(typedArray) {
+      if (!typedArray || !typedArray.buffer || typeof typedArray.byteLength !== 'number') {
+        throw new TypeError('Expected TypedArray');
+      }
+      var bytes = g.__macweb_random_bytes(typedArray.byteLength);
+      var view = new Uint8Array(typedArray.buffer, typedArray.byteOffset, typedArray.byteLength);
+      for (var i = 0; i < view.length; i++) view[i] = bytes[i] & 255;
+      return typedArray;
+    },
+    randomUUID: function() {
+      var b = new Uint8Array(16);
+      this.getRandomValues(b);
+      b[6] = (b[6] & 0x0f) | 0x40;
+      b[8] = (b[8] & 0x3f) | 0x80;
+      var hex = [];
+      for (var i = 0; i < 16; i++) hex.push((b[i] < 16 ? '0' : '') + b[i].toString(16));
+      return hex.slice(0,4).join('') + '-' + hex.slice(4,6).join('') + '-' +
+             hex.slice(6,8).join('') + '-' + hex.slice(8,10).join('') + '-' + hex.slice(10,16).join('');
+    }
+  };
+
+  // Clipboard API (navigator.clipboard.writeText / readText)
+  if (g.navigator) {
+    g.navigator.clipboard = {
+      writeText: function(txt) {
+        g.__macweb_clipboard_write(String(txt === undefined || txt === null ? '' : txt));
+        return Promise.resolve();
+      },
+      readText: function() {
+        return Promise.resolve(g.__macweb_clipboard_read());
+      }
+    };
+  }
+
+  // Encoding API (TextEncoder / TextDecoder)
+  function TextEncoder() {
+    this.encoding = 'utf-8';
+  }
+  TextEncoder.prototype.encode = function(str) {
+    var s = String(str === undefined || str === null ? '' : str);
+    var out = [];
+    for (var i = 0; i < s.length; i++) {
+      var cp = s.charCodeAt(i);
+      if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.length) {
+        var lo = s.charCodeAt(i + 1);
+        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+          cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+          i++;
+        }
+      }
+      if (cp < 0x80) {
+        out.push(cp);
+      } else if (cp < 0x800) {
+        out.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+      } else if (cp < 0x10000) {
+        out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+      } else {
+        out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+      }
+    }
+    return new Uint8Array(out);
+  };
+  TextEncoder.prototype.encodeInto = function(str, dest) {
+    var encoded = this.encode(str);
+    var n = Math.min(encoded.length, dest.length);
+    for (var i = 0; i < n; i++) dest[i] = encoded[i];
+    return { read: String(str || '').length, written: n };
+  };
+  g.TextEncoder = TextEncoder;
+
+  function TextDecoder(label, opts) {
+    var enc = String(label || 'utf-8').trim().toLowerCase();
+    if (enc === 'latin1' || enc === 'iso-8859-1' || enc === 'windows-1252' || enc === 'ascii') {
+      this.encoding = enc;
+    } else {
+      this.encoding = 'utf-8';
+    }
+    this.fatal = !!(opts && opts.fatal);
+    this.ignoreBOM = !!(opts && opts.ignoreBOM);
+  }
+  TextDecoder.prototype.decode = function(input) {
+    if (!input) return '';
+    var bytes;
+    if (input instanceof Uint8Array) bytes = input;
+    else if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+    else if (input.buffer instanceof ArrayBuffer) bytes = new Uint8Array(input.buffer, input.byteOffset || 0, input.byteLength || input.buffer.byteLength);
+    else return '';
+    if (this.encoding !== 'utf-8') {
+      var s1 = '';
+      for (var k = 0; k < bytes.length; k++) s1 += String.fromCharCode(bytes[k]);
+      return s1;
+    }
+    var i = 0;
+    if (!this.ignoreBOM && bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) i = 3;
+    var out = '';
+    while (i < bytes.length) {
+      var b0 = bytes[i++];
+      if (b0 < 0x80) {
+        out += String.fromCharCode(b0);
+      } else if ((b0 & 0xE0) === 0xC0 && i < bytes.length) {
+        var b1 = bytes[i++];
+        out += String.fromCharCode(((b0 & 0x1F) << 6) | (b1 & 0x3F));
+      } else if ((b0 & 0xF0) === 0xE0 && i + 1 < bytes.length) {
+        var b1b = bytes[i++], b2 = bytes[i++];
+        out += String.fromCharCode(((b0 & 0x0F) << 12) | ((b1b & 0x3F) << 6) | (b2 & 0x3F));
+      } else if ((b0 & 0xF8) === 0xF0 && i + 2 < bytes.length) {
+        var c1 = bytes[i++], c2 = bytes[i++], c3 = bytes[i++];
+        var cp = ((b0 & 0x07) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
+        cp -= 0x10000;
+        out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+      } else {
+        out += '\uFFFD';
+      }
+    }
+    return out;
+  };
+  g.TextDecoder = TextDecoder;
 
   // Real Event / CustomEvent + EventTarget mixin (addEventListener / removeEventListener / dispatchEvent)
   g.Event = function(type, opts) {
@@ -6150,6 +7213,35 @@ static const char* kWebApiPolyfillJS = R"JS(
   }
 
   attachEventTarget(g);
+
+  // AbortSignal & AbortController
+  function AbortSignal() {
+    this.aborted = false;
+    this.reason = undefined;
+    this.onabort = null;
+    attachEventTarget(this);
+  }
+  AbortSignal.prototype.throwIfAborted = function() {
+    if (this.aborted) throw this.reason;
+  };
+  AbortSignal.abort = function(reason) {
+    var s = new AbortSignal();
+    s.aborted = true;
+    s.reason = reason !== undefined ? reason : { name: 'AbortError', message: 'The operation was aborted.' };
+    return s;
+  };
+  g.AbortSignal = AbortSignal;
+
+  function AbortController() {
+    this.signal = new AbortSignal();
+  }
+  AbortController.prototype.abort = function(reason) {
+    if (this.signal.aborted) return;
+    this.signal.aborted = true;
+    this.signal.reason = reason !== undefined ? reason : { name: 'AbortError', message: 'The operation was aborted.' };
+    this.signal.dispatchEvent(new g.Event('abort', { bubbles: false }));
+  };
+  g.AbortController = AbortController;
 
   // Real setTimeout / requestAnimationFrame pump (bounded, non-blocking)
   var __timers = [];
@@ -6379,6 +7471,54 @@ static const char* kWebApiPolyfillJS = R"JS(
   doc.__canvases = [];
   doc.__created = [];
 
+  var __mutObservers = [];
+  function notifyMutation(target, type, detail) {
+    if (!__mutObservers.length) return;
+    for (var i = 0; i < __mutObservers.length; i++) {
+      var obs = __mutObservers[i];
+      for (var j = 0; j < obs._targets.length; j++) {
+        var cfg = obs._targets[j];
+        var matches = (cfg.target === target);
+        if (!matches && cfg.opts.subtree) {
+          var p = target ? target.parentNode : null;
+          var depth = 0;
+          while (p && depth < 16) {
+            if (p === cfg.target) { matches = true; break; }
+            p = p.parentNode;
+            depth++;
+          }
+        }
+        if (!matches) continue;
+        if (type === 'attributes' && !cfg.opts.attributes) continue;
+        if (type === 'childList' && !cfg.opts.childList) continue;
+        if (type === 'characterData' && !cfg.opts.characterData && !cfg.opts.childList) continue;
+        var rec = {
+          type: type,
+          target: target,
+          addedNodes: (detail && detail.addedNodes) || [],
+          removedNodes: (detail && detail.removedNodes) || [],
+          attributeName: (detail && detail.attributeName) || null,
+          oldValue: (detail && detail.oldValue !== undefined) ? detail.oldValue : null
+        };
+        obs._records.push(rec);
+        if (!obs._scheduled) {
+          obs._scheduled = true;
+          (function(o) {
+            Promise.resolve().then(function() {
+              o._scheduled = false;
+              if (o._records.length > 0 && typeof o._cb === 'function') {
+                var batch = o._records.slice();
+                o._records.length = 0;
+                try { o._cb(batch, o); } catch (e) { g.console.error('[MutationObserver] ' + e); }
+              }
+            });
+          })(obs);
+        }
+        break;
+      }
+    }
+  }
+
   function makeElement(tag) {
     var upper = String(tag || 'DIV').toUpperCase();
     var _innerHTML = '';
@@ -6391,6 +7531,8 @@ static const char* kWebApiPolyfillJS = R"JS(
       id: '',
       value: '',
       checked: false,
+      open: false,
+      returnValue: '',
       width: 300,
       height: 150,
       href: '',
@@ -6409,8 +7551,11 @@ static const char* kWebApiPolyfillJS = R"JS(
       __dirtyClass: false,
       __dirtyStyle: false,
       __dirtyDataset: false,
+      __dirtyOpen: false,
+      __isModal: false,
       setAttribute: function(k, v) {
         var lk = String(k || '').toLowerCase();
+        var oldVal = Object.prototype.hasOwnProperty.call(this.attributes, lk) ? this.attributes[lk] : null;
         var sv = String(v);
         this.attributes[lk] = sv;
         if (lk === 'id') { this.id = sv; if (sv) doc.__elementsById[sv] = this; }
@@ -6420,10 +7565,12 @@ static const char* kWebApiPolyfillJS = R"JS(
         else if (lk === 'type') this.type = sv;
         else if (lk === 'media') this.media = sv;
         else if (lk === 'src') this.src = sv;
+        else if (lk === 'open') { this.open = true; this.__dirtyOpen = true; }
         else if (lk === 'width') this.width = parseInt(sv, 10) || this.width;
         else if (lk === 'height') this.height = parseInt(sv, 10) || this.height;
         else if (lk === 'style') { applyInlineStyleString(this.style, sv); this.__dirtyStyle = true; }
         else if (lk.indexOf('data-') === 0) { this.dataset[cssPropToCamel(lk.slice(5))] = sv; this.__dirtyDataset = true; }
+        notifyMutation(this, 'attributes', { attributeName: lk, oldValue: oldVal });
       },
       getAttribute: function(k) {
         var lk = String(k || '').toLowerCase();
@@ -6435,14 +7582,17 @@ static const char* kWebApiPolyfillJS = R"JS(
         if (lk === 'type' && this.type) return this.type;
         if (lk === 'media' && this.media) return this.media;
         if (lk === 'src' && this.src) return this.src;
+        if (lk === 'open' && this.open) return '';
         if (lk.indexOf('data-') === 0) {
           var dk = cssPropToCamel(lk.slice(5));
           if (Object.prototype.hasOwnProperty.call(this.dataset, dk)) return this.dataset[dk];
         }
         return null;
       },
+      hasAttribute: function(k) { return this.getAttribute(k) !== null; },
       removeAttribute: function(k) {
         var lk = String(k || '').toLowerCase();
+        var oldVal = Object.prototype.hasOwnProperty.call(this.attributes, lk) ? this.attributes[lk] : null;
         delete this.attributes[lk];
         if (lk === 'id' && this.id) {
           if (doc.__elementsById[this.id] === this) delete doc.__elementsById[this.id];
@@ -6453,7 +7603,32 @@ static const char* kWebApiPolyfillJS = R"JS(
         else if (lk === 'type') this.type = '';
         else if (lk === 'media') this.media = '';
         else if (lk === 'src') this.src = '';
+        else if (lk === 'open') { this.open = false; this.__isModal = false; this.__dirtyOpen = true; }
         else if (lk.indexOf('data-') === 0) { delete this.dataset[cssPropToCamel(lk.slice(5))]; this.__dirtyDataset = true; }
+        notifyMutation(this, 'attributes', { attributeName: lk, oldValue: oldVal });
+      },
+      show: function() {
+        this.open = true;
+        this.__isModal = false;
+        this.attributes['open'] = '';
+        this.__dirtyOpen = true;
+        notifyMutation(this, 'attributes', { attributeName: 'open', oldValue: null });
+      },
+      showModal: function() {
+        this.open = true;
+        this.__isModal = true;
+        this.attributes['open'] = '';
+        this.__dirtyOpen = true;
+        notifyMutation(this, 'attributes', { attributeName: 'open', oldValue: null });
+      },
+      close: function(retVal) {
+        if (retVal !== undefined) this.returnValue = String(retVal);
+        this.open = false;
+        this.__isModal = false;
+        delete this.attributes['open'];
+        this.__dirtyOpen = true;
+        notifyMutation(this, 'attributes', { attributeName: 'open', oldValue: '' });
+        this.dispatchEvent(new g.Event('close', { bubbles: false }));
       },
       appendChild: function(c) {
         if (!c) return c;
@@ -6470,6 +7645,7 @@ static const char* kWebApiPolyfillJS = R"JS(
           this.children.push(c);
           if (c.id) doc.__elementsById[c.id] = c;
         }
+        notifyMutation(this, 'childList', { addedNodes: [c] });
         return c;
       },
       removeChild: function(c) {
@@ -6478,6 +7654,7 @@ static const char* kWebApiPolyfillJS = R"JS(
         var ni = this.childNodes.indexOf(c);
         if (ni >= 0) this.childNodes.splice(ni, 1);
         if (c) { c.parentNode = null; c.parentElement = null; }
+        notifyMutation(this, 'childList', { removedNodes: [c] });
         return c;
       },
       insertBefore: function(c, ref) {
@@ -6499,6 +7676,7 @@ static const char* kWebApiPolyfillJS = R"JS(
           else this.children.push(c);
           if (c.id) doc.__elementsById[c.id] = c;
         }
+        notifyMutation(this, 'childList', { addedNodes: [c] });
         return c;
       },
       append: function() {
@@ -6537,7 +7715,11 @@ static const char* kWebApiPolyfillJS = R"JS(
         }
         return null;
       },
-      getBoundingClientRect: function() { return {top:0,left:0,right:0,bottom:0,width:0,height:0}; },
+      getBoundingClientRect: function() {
+        var bw = parseFloat(this.style && this.style.width) || Number(this.width) || (this === doc.documentElement ? (g.innerWidth || 800) : 100);
+        var bh = parseFloat(this.style && this.style.height) || Number(this.height) || (this === doc.documentElement ? (g.innerHeight || 600) : 24);
+        return { top: 0, left: 0, x: 0, y: 0, right: bw, bottom: bh, width: bw, height: bh };
+      },
       focus: function() {}, blur: function() {},
       click: function() { this.dispatchEvent(new g.Event('click', { bubbles: true, cancelable: true })); }
     };
@@ -6546,29 +7728,108 @@ static const char* kWebApiPolyfillJS = R"JS(
     Object.defineProperty(el, 'className', {
       enumerable: true,
       get: function() { return _className; },
-      set: function(v) { _className = String(v || ''); this.attributes['class'] = _className; this.__dirtyClass = true; }
+      set: function(v) {
+        var oldC = _className;
+        _className = String(v || '');
+        this.attributes['class'] = _className;
+        this.__dirtyClass = true;
+        if (oldC !== _className) notifyMutation(this, 'attributes', { attributeName: 'class', oldValue: oldC });
+      }
     });
     Object.defineProperty(el, 'innerHTML', {
       enumerable: true,
       get: function() { return _innerHTML; },
-      set: function(v) { _innerHTML = String(v === undefined || v === null ? '' : v); _textContent = _innerHTML.replace(/<[^>]*>/g, ''); this.__dirtyHtml = true; this.__dirtyText = false; }
+      set: function(v) {
+        _innerHTML = String(v === undefined || v === null ? '' : v);
+        _textContent = _innerHTML.replace(/<[^>]*>/g, '');
+        this.__dirtyHtml = true; this.__dirtyText = false;
+        notifyMutation(this, 'childList', { addedNodes: [] });
+      }
     });
     Object.defineProperty(el, 'textContent', {
       enumerable: true,
       get: function() { return _textContent; },
-      set: function(v) { _textContent = String(v === undefined || v === null ? '' : v); _innerHTML = _textContent; this.__dirtyText = true; this.__dirtyHtml = false; }
+      set: function(v) {
+        var oldT = _textContent;
+        _textContent = String(v === undefined || v === null ? '' : v);
+        _innerHTML = _textContent;
+        this.__dirtyText = true; this.__dirtyHtml = false;
+        notifyMutation(this, 'characterData', { oldValue: oldT });
+      }
     });
     el.classList = makeClassList(el);
     return el;
   }
 
-  g.MutationObserver = function() { this.observe = function() {}; this.disconnect = function() {}; this.takeRecords = function() { return []; }; };
-  g.ResizeObserver = function() { this.observe = function() {}; this.unobserve = function() {}; this.disconnect = function() {}; };
+  // Functional MutationObserver
+  g.MutationObserver = function(cb) {
+    this._cb = cb;
+    this._targets = [];
+    this._records = [];
+    this._scheduled = false;
+    this.observe = function(target, opts) {
+      if (!target) return;
+      var o = opts || {};
+      this._targets.push({
+        target: target,
+        opts: {
+          childList: !!o.childList,
+          attributes: !!o.attributes || (!o.childList && !o.characterData),
+          characterData: !!o.characterData,
+          subtree: !!o.subtree
+        }
+      });
+      if (__mutObservers.indexOf(this) < 0) __mutObservers.push(this);
+    };
+    this.disconnect = function() {
+      this._targets = [];
+      this._records = [];
+      var idx = __mutObservers.indexOf(this);
+      if (idx >= 0) __mutObservers.splice(idx, 1);
+    };
+    this.takeRecords = function() {
+      var r = this._records.slice();
+      this._records.length = 0;
+      return r;
+    };
+  };
+
+  // Functional ResizeObserver
+  g.ResizeObserver = function(cb) {
+    this._cb = cb;
+    this._targets = [];
+    this.observe = function(target) {
+      if (!target || this._targets.indexOf(target) >= 0) return;
+      this._targets.push(target);
+      var self = this;
+      Promise.resolve().then(function() {
+        if (self._targets.indexOf(target) < 0 || typeof self._cb !== 'function') return;
+        var rect = (typeof target.getBoundingClientRect === 'function')
+            ? target.getBoundingClientRect()
+            : { x: 0, y: 0, top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 };
+        try {
+          self._cb([{ target: target, contentRect: rect }], self);
+        } catch (e) {
+          g.console.error('[ResizeObserver] ' + e);
+        }
+      });
+    };
+    this.unobserve = function(target) {
+      var idx = this._targets.indexOf(target);
+      if (idx >= 0) this._targets.splice(idx, 1);
+    };
+    this.disconnect = function() {
+      this._targets = [];
+    };
+  };
   g.IntersectionObserver = function() { this.observe = function() {}; this.unobserve = function() {}; this.disconnect = function() {}; };
   g.getComputedStyle = function(el) { return { getPropertyValue: function(k) { return (el && el.style && el.style.getPropertyValue) ? el.style.getPropertyValue(k) : ''; } }; };
   g.matchMedia = function(q) { return { matches: false, media: String(q || ''), addListener: function(){}, removeListener: function(){}, addEventListener: function(){}, removeEventListener: function(){} }; };
 
   g.fetch = function(url, opts) {
+    if (opts && opts.signal && opts.signal.aborted) {
+      return Promise.reject(opts.signal.reason || new Error('AbortError'));
+    }
     var method = (opts && opts.method) ? String(opts.method) : 'GET';
     var body = (opts && opts.body !== undefined && opts.body !== null) ? String(opts.body) : '';
     var r = g.__macweb_fetch_sync(String(url), method, body);
@@ -6623,7 +7884,7 @@ static const char* kWebApiPolyfillJS = R"JS(
   doc.__applyInlineStyle = function(el, cssText) {
     if (el && el.style) applyInlineStyleString(el.style, cssText);
   };
-  doc.__registerPageElement = function(tag, id, cls, styleStr, textVal, valueVal, w, h, canvasKey) {
+  doc.__registerPageElement = function(tag, id, cls, styleStr, textVal, valueVal, w, h, canvasKey, isOpen) {
     var el = makeElement(tag);
     el.id = String(id || '');
     el.parentNode = doc.body;
@@ -6632,6 +7893,7 @@ static const char* kWebApiPolyfillJS = R"JS(
     if (styleStr) { applyInlineStyleString(el.style, styleStr); el.__dirtyStyle = false; }
     if (textVal) { el.textContent = String(textVal); el.__dirtyText = false; el.__dirtyHtml = false; }
     if (valueVal) el.value = String(valueVal);
+    if (isOpen) { el.open = true; el.attributes['open'] = ''; el.__dirtyOpen = false; }
     if (w > 0) el.width = w;
     if (h > 0) el.height = h;
     if (canvasKey) el.__canvasKey = String(canvasKey);
@@ -6779,6 +8041,12 @@ static void setupBrowserGlobals(JSContext* ctx, const std::string& url, const st
     JS_SetPropertyStr(ctx, global, "__macweb_atob", JS_NewCFunction(ctx, jsAtob, "__macweb_atob", 1));
     JS_SetPropertyStr(ctx, global, "__macweb_canvas_op", JS_NewCFunction(ctx, jsCanvasOp, "__macweb_canvas_op", 13));
     JS_SetPropertyStr(ctx, global, "__macweb_live_query", JS_NewCFunction(ctx, jsLiveQuery, "__macweb_live_query", 2));
+    JS_SetPropertyStr(ctx, global, "__macweb_history_state", JS_NewCFunction(ctx, jsHistoryState, "__macweb_history_state", 2));
+    JS_SetPropertyStr(ctx, global, "__macweb_scroll", JS_NewCFunction(ctx, jsScrollOp, "__macweb_scroll", 2));
+    JS_SetPropertyStr(ctx, global, "__macweb_get_scroll_y", JS_NewCFunction(ctx, jsGetScrollY, "__macweb_get_scroll_y", 0));
+    JS_SetPropertyStr(ctx, global, "__macweb_random_bytes", JS_NewCFunction(ctx, jsRandomBytes, "__macweb_random_bytes", 1));
+    JS_SetPropertyStr(ctx, global, "__macweb_clipboard_write", JS_NewCFunction(ctx, jsClipboardWrite, "__macweb_clipboard_write", 1));
+    JS_SetPropertyStr(ctx, global, "__macweb_clipboard_read", JS_NewCFunction(ctx, jsClipboardRead, "__macweb_clipboard_read", 0));
     JS_FreeValue(ctx, global);
 
     JSValue pf = JS_Eval(ctx, kWebApiPolyfillJS, std::strlen(kWebApiPolyfillJS), "<webapi>", JS_EVAL_TYPE_GLOBAL);
@@ -7212,6 +8480,49 @@ static bool findTagRangeById(const std::string& html, const std::string& targetI
     return false;
 }
 
+static void removeTagBooleanAttr(std::string& tag, const std::string& attrName) {
+    std::string ltag = toLowerASCII(tag);
+    std::string lowAttr = toLowerASCII(attrName);
+    size_t pos = 0;
+    while ((pos = ltag.find(lowAttr, pos)) != std::string::npos) {
+        bool prevWs = (pos > 0 && std::isspace(static_cast<unsigned char>(tag[pos - 1])));
+        size_t a = pos + lowAttr.size();
+        bool nextOk = (a < tag.size() && (tag[a] == '>' || tag[a] == '/' || tag[a] == '=' ||
+                                          std::isspace(static_cast<unsigned char>(tag[a]))));
+        if (prevWs && nextOk) {
+            size_t end = a;
+            if (end < tag.size() && tag[end] == '=') {
+                ++end;
+                if (end < tag.size() && (tag[end] == '"' || tag[end] == '\'')) {
+                    char q = tag[end++];
+                    size_t eq = tag.find(q, end);
+                    end = (eq == std::string::npos) ? tag.size() - 1 : eq + 1;
+                } else {
+                    while (end < tag.size() && !std::isspace(static_cast<unsigned char>(tag[end])) && tag[end] != '>') ++end;
+                }
+            }
+            tag.erase(pos - 1, end - (pos - 1));
+            return;
+        }
+        pos = a;
+    }
+}
+
+static bool hasTagBooleanAttr(const std::string& tag, const std::string& attrName) {
+    std::string ltag = toLowerASCII(tag);
+    std::string lowAttr = toLowerASCII(attrName);
+    size_t pos = 0;
+    while ((pos = ltag.find(lowAttr, pos)) != std::string::npos) {
+        bool prevWs = (pos > 0 && std::isspace(static_cast<unsigned char>(tag[pos - 1])));
+        size_t a = pos + lowAttr.size();
+        bool nextOk = (a < tag.size() && (tag[a] == '>' || tag[a] == '/' || tag[a] == '=' ||
+                                          std::isspace(static_cast<unsigned char>(tag[a]))));
+        if (prevWs && nextOk) return true;
+        pos = a;
+    }
+    return false;
+}
+
 static void replaceOrInsertTagAttr(std::string& tag, const std::string& attrName, const std::string& newVal) {
     std::string ltag = toLowerASCII(tag);
     std::string needle = toLowerASCII(attrName) + "=";
@@ -7404,6 +8715,29 @@ std::string WebEngine::evalConsole(const std::string& expr) {
         tempJctx.onNetwork = [this](const std::string& m, const std::string& u, const HttpResponse& r, int d) {
             recordNetworkFromResponse(m, u, r, d);
         };
+        tempJctx.onHistoryState = [this](const std::string& newUrl, bool replace) {
+            if (newUrl.empty()) return;
+            currentUrl_ = newUrl;
+            container_->baseUrl = newUrl;
+            if (replace && historyIdx_ >= 0 && historyIdx_ < static_cast<int>(history_.size())) {
+                history_[historyIdx_] = newUrl;
+            } else {
+                if (historyIdx_ + 1 < static_cast<int>(history_.size())) {
+                    history_.resize(static_cast<size_t>(historyIdx_ + 1));
+                }
+                history_.push_back(newUrl);
+                historyIdx_ = static_cast<int>(history_.size()) - 1;
+            }
+        };
+        tempJctx.onScroll = [this](int val, bool relative) -> int {
+            if (relative) scrollBy(val);
+            else scrollTo(val);
+            return scrollY_;
+        };
+        tempJctx.getScrollY = [this]() -> int { return scrollY_; };
+        tempJctx.onClipboardWrite = [this](const std::string& txt) {
+            if (onClipboardWrite_) onClipboardWrite_(txt);
+        };
         JS_SetInterruptHandler(tempRt, jsInterruptHandler, &tempJctx);
         JS_SetContextOpaque(tempCtx, &tempJctx);
         setupBrowserGlobals(tempCtx, currentUrl_, pageTitle_);
@@ -7471,7 +8805,8 @@ std::string WebEngine::evalConsole(const std::string& expr) {
     drainJsJobs(rt, *jctxPtr);
 
     std::string afterHref = readLocationHref(ctx);
-    std::string nextUrl = (!afterHref.empty() && afterHref != beforeHref) ? afterHref : std::string();
+    std::string nextUrl = (!afterHref.empty() && afterHref != beforeHref && afterHref != currentUrl_)
+                              ? afterHref : std::string();
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue docObj = JS_GetPropertyStr(ctx, global, "document");
     if (JS_IsObject(docObj)) {
@@ -8099,6 +9434,29 @@ std::string WebEngine::executePageScripts(const std::string& html) {
     st->jctx.onNetwork = [this](const std::string& m, const std::string& u, const HttpResponse& r, int d) {
         recordNetworkFromResponse(m, u, r, d);
     };
+    st->jctx.onHistoryState = [this](const std::string& newUrl, bool replace) {
+        if (newUrl.empty()) return;
+        currentUrl_ = newUrl;
+        container_->baseUrl = newUrl;
+        if (replace && historyIdx_ >= 0 && historyIdx_ < static_cast<int>(history_.size())) {
+            history_[historyIdx_] = newUrl;
+        } else {
+            if (historyIdx_ + 1 < static_cast<int>(history_.size())) {
+                history_.resize(static_cast<size_t>(historyIdx_ + 1));
+            }
+            history_.push_back(newUrl);
+            historyIdx_ = static_cast<int>(history_.size()) - 1;
+        }
+    };
+    st->jctx.onScroll = [this](int val, bool relative) -> int {
+        if (relative) scrollBy(val);
+        else scrollTo(val);
+        return scrollY_;
+    };
+    st->jctx.getScrollY = [this]() -> int { return scrollY_; };
+    st->jctx.onClipboardWrite = [this](const std::string& txt) {
+        if (onClipboardWrite_) onClipboardWrite_(txt);
+    };
     JS_SetInterruptHandler(st->rt, jsInterruptHandler, &st->jctx);
     JS_SetContextOpaque(st->ctx, &st->jctx);
     setupBrowserGlobals(st->ctx, currentUrl_, pageTitle_);
@@ -8172,6 +9530,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
         std::string value;
         std::string canvasKey;
         int w = 0, h = 0;
+        bool isOpen = false;
         std::vector<std::pair<std::string, std::string>> dataAttrs;
     };
     std::vector<InitialDomEl> initialEls;
@@ -8209,6 +9568,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                     ide.cls = a.get("class");
                     ide.style = a.get("style");
                     ide.value = a.get("value");
+                    ide.isOpen = hasTagBooleanAttr(html.substr(lt, gt - lt + 1), "open");
                     if (isCanvas) {
                         int cw = a.has("width") ? std::clamp(std::atoi(a.get("width").c_str()), 1, 1024) : 300;
                         int ch = a.has("height") ? std::clamp(std::atoi(a.get("height").c_str()), 1, 1024) : 150;
@@ -8294,7 +9654,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
             JSValue regElFn = JS_GetPropertyStr(ctx, docObj, "__registerPageElement");
             if (JS_IsFunction(ctx, regElFn)) {
                 for (const auto& ide : initialEls) {
-                    JSValue argv[9] = {
+                    JSValue argv[10] = {
                         JS_NewString(ctx, ide.tag.c_str()),
                         JS_NewString(ctx, ide.id.c_str()),
                         JS_NewString(ctx, ide.cls.c_str()),
@@ -8303,10 +9663,11 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                         JS_NewString(ctx, ide.value.c_str()),
                         JS_NewInt32(ctx, ide.w),
                         JS_NewInt32(ctx, ide.h),
-                        JS_NewString(ctx, ide.canvasKey.c_str())
+                        JS_NewString(ctx, ide.canvasKey.c_str()),
+                        JS_NewBool(ctx, ide.isOpen ? 1 : 0)
                     };
-                    JSValue elVal = JS_Call(ctx, regElFn, docObj, 9, argv);
-                    for (int k = 0; k < 9; ++k) JS_FreeValue(ctx, argv[k]);
+                    JSValue elVal = JS_Call(ctx, regElFn, docObj, 10, argv);
+                    for (int k = 0; k < 10; ++k) JS_FreeValue(ctx, argv[k]);
                     if (JS_IsObject(elVal) && !ide.dataAttrs.empty()) {
                         JSValue ds = JS_GetPropertyStr(ctx, elVal, "dataset");
                         for (const auto& dk : ide.dataAttrs) {
@@ -8445,6 +9806,9 @@ bool WebEngine::syncJsDomMutationsToHtml() {
         std::vector<std::pair<std::string, std::string>> styleEntries;
         bool hasDataset = false;
         std::vector<std::pair<std::string, std::string>> dataEntries;
+        bool hasOpen = false;
+        bool newOpen = false;
+        bool newModal = false;
     };
     std::vector<ElementPatch> patches;
 
@@ -8627,6 +9991,7 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                     bool dClass = readBool("__dirtyClass");
                     bool dStyle = readBool("__dirtyStyle");
                     bool dData = readBool("__dirtyDataset");
+                    bool dOpen = readBool("__dirtyOpen");
 
                     // Also detect direct el.style.color = ... mutations (since style is a plain object)
                     std::vector<std::pair<std::string, std::string>> curStyle;
@@ -8661,9 +10026,15 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                     JS_FreeValue(ctx, dsObj);
                     if (!curData.empty()) dData = true;
 
-                    if (dHtml || dText || dClass || dStyle || dData) {
+                    if (dHtml || dText || dClass || dStyle || dData || dOpen) {
                         ElementPatch ep;
                         ep.id = eid;
+                        if (dOpen) {
+                            ep.hasOpen = true;
+                            ep.newOpen = readBool("open");
+                            ep.newModal = readBool("__isModal");
+                            JS_SetPropertyStr(ctx, el, "__dirtyOpen", JS_NewBool(ctx, 0));
+                        }
                         if (dHtml) {
                             ep.hasHtml = true;
                             ep.newHtml = jsReadPropOrAttr(ctx, el, "innerHTML");
@@ -8807,6 +10178,20 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                 }
             }
         }
+        if (ep.hasOpen) {
+            if (ep.newOpen) {
+                if (!hasTagBooleanAttr(newOpen, "open")) {
+                    size_t ins = newOpen.size() - 1;
+                    if (ins > 0 && newOpen[ins - 1] == '/') --ins;
+                    newOpen.insert(ins, " open");
+                }
+                if (ep.newModal) replaceOrInsertTagAttr(newOpen, "data-mw-modal", "1");
+                else removeTagBooleanAttr(newOpen, "data-mw-modal");
+            } else {
+                removeTagBooleanAttr(newOpen, "open");
+                removeTagBooleanAttr(newOpen, "data-mw-modal");
+            }
+        }
 
         if (cStart != std::string::npos && (ep.hasHtml || ep.hasText)) {
             std::string repInner = ep.hasHtml ? ep.newHtml : escapeHtml(ep.newText);
@@ -8929,12 +10314,15 @@ bool WebEngine::dispatchJsElementEvent(const std::string& elId, const std::strin
 void WebEngine::loadHtml(const std::string& url, const std::string& html, bool runScripts) {
     stopAllMedia();
     resetPageJs();
+    clearTextSelection();
     currentUrl_ = url;
     pageTitle_ = url;
     hoveredUrl_.clear();
+    overSelectableText_ = false;
     scrollY_ = 0;
     jsFallbackActive_ = false;
     container_->canvasSurfaces.clear();
+    container_->textRuns.clear();
 
     pageGen_.fetch_add(1);
     pageQueuedImages_ = 0;
@@ -8970,6 +10358,7 @@ void WebEngine::loadHtml(const std::string& url, const std::string& html, bool r
     container_->caption.clear();
     container_->baseUrl = url;
     container_->clickedUrl.clear();
+    container_->formControls.clear();
 
     // Prefetch external <link rel="stylesheet"> in parallel so litehtml::createFromString hits RAM cache!
     prefetchStylesheets(currentHtml_, url);
@@ -9000,6 +10389,24 @@ void WebEngine::rebuildDocument(int width) {
     layoutWidth_ = std::max(160, width);
     int vpH = std::max(260, container_->clientRect.height());
     container_->clientRect = {0, 0, static_cast<int16_t>(vpH), static_cast<int16_t>(layoutWidth_)};
+
+    // Preserve live user-edited form control values across same-page reflows / DOM mutations
+    // (window resize, <details> toggle, <dialog> showModal/close); fresh loadHtml() clears formControls first.
+    struct SavedControlState {
+        FormControlElement::Kind kind;
+        std::string ctrlName;
+        std::string value;
+        bool checked = false;
+        int selectedIdx = 0;
+        double rangeVal = 0.0;
+    };
+    std::vector<SavedControlState> savedControls;
+    for (const auto& wp : container_->formControls) {
+        if (auto c = wp.lock()) {
+            savedControls.push_back({c->kind, c->ctrlName, c->value, c->checked, c->selectedIdx, c->rangeVal});
+        }
+    }
+
     container_->formControls.clear();
     container_->mediaElements.clear();
     container_->detailsElements.clear();
@@ -9014,6 +10421,9 @@ void WebEngine::rebuildDocument(int width) {
     container_->opacityStack.clear();
     container_->transformStack.clear();
     container_->maskStack.clear();
+    container_->filterStack.clear();
+    container_->stickyItems.clear();
+    container_->textRuns.clear();
 
     static const std::string kCombinedMasterCSS = std::string(litehtml::master_css) + "\n" + kExtraUserAgentCSS;
     static const std::string kCombinedMasterCSSNoScript =
@@ -9021,8 +10431,21 @@ void WebEngine::rebuildDocument(int width) {
     const std::string& masterCss = (!jsEnabled_ || jsFallbackActive_) ? kCombinedMasterCSSNoScript : kCombinedMasterCSS;
     doc_ = litehtml::document::createFromString(currentHtml_, container_.get(), masterCss);
     if (doc_) {
+        if (!savedControls.empty() && savedControls.size() == container_->formControls.size()) {
+            for (size_t i = 0; i < savedControls.size(); ++i) {
+                auto nc = container_->formControls[i].lock();
+                if (nc && nc->kind == savedControls[i].kind && nc->ctrlName == savedControls[i].ctrlName) {
+                    nc->value = savedControls[i].value;
+                    nc->checked = savedControls[i].checked;
+                    nc->selectedIdx = savedControls[i].selectedIdx;
+                    nc->rangeVal = savedControls[i].rangeVal;
+                    nc->cursor = nc->value.size();
+                }
+            }
+        }
         doc_->render(litehtml::pixel_t(layoutWidth_));
         contentHeight_ = static_cast<int>(std::ceil(doc_->height().value()));
+        container_->collectStickyItems(doc_);
     } else {
         contentHeight_ = 0;
     }
@@ -9032,6 +10455,7 @@ void WebEngine::rebuildDocument(int width) {
 void WebEngine::navigate(const std::string& rawUrl, bool addToHistory) {
     std::string url = trimASCII(rawUrl);
     if (url.empty()) return;
+    clearTextSelection();
 
     if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0 && url.rfind("about:", 0) != 0) {
         url = "https://" + url;
@@ -9187,6 +10611,7 @@ bool WebEngine::poll() {
         doc_->invalidate_layout_cache();
         doc_->render(litehtml::pixel_t(layoutWidth_));
         contentHeight_ = static_cast<int>(std::ceil(doc_->height().value()));
+        container_->collectStickyItems(doc_);
         scrollTo(prevScroll);
         updated = true;
     }
@@ -9269,7 +10694,203 @@ void WebEngine::scrollBy(int dy) {
 void WebEngine::scrollTo(int y) {
     int maxScroll = std::max(0, contentHeight_ - container_->clientRect.height());
     scrollY_ = std::clamp(y, 0, maxScroll);
+    if (doc_) {
+        container_->updateStickyPositions(scrollY_, container_->clientRect.height());
+    }
 }
+
+namespace {
+
+static size_t utf8NextChar(const std::string& s, size_t pos) {
+    if (pos >= s.size()) return s.size();
+    unsigned char c = static_cast<unsigned char>(s[pos]);
+    size_t step = 1;
+    if ((c & 0xE0) == 0xC0) step = 2;
+    else if ((c & 0xF0) == 0xE0) step = 3;
+    else if ((c & 0xF8) == 0xF0) step = 4;
+    return std::min(s.size(), pos + step);
+}
+
+static size_t utf8PrevChar(const std::string& s, size_t pos) {
+    if (pos == 0) return 0;
+    size_t p = std::min(pos, s.size()) - 1;
+    while (p > 0 && (static_cast<unsigned char>(s[p]) & 0xC0) == 0x80) --p;
+    return p;
+}
+
+static bool isWordByte(unsigned char c) {
+    return std::isalnum(c) != 0 || c == '_' || c == '\'' || c >= 0x80;
+}
+
+static float measureTextRunPrefix(const QuickDrawHtmlContainer::RenderedTextRun& run, size_t byteLen) {
+    if (byteLen == 0) return 0.0f;
+    if (byteLen >= run.text.size()) return run.width;
+    if (run.useTrueType) {
+        return TrueTypeFonts::instance().measureText(run.ttSpec, run.text.data(), byteLen);
+    }
+    return static_cast<float>(BitmapFonts::stringWidth(run.bmpFontId, run.text.substr(0, byteLen), run.bmpStyle));
+}
+
+static size_t hitTestCharInRun(const QuickDrawHtmlContainer::RenderedTextRun& run, float docX) {
+    if (run.text.empty() || docX <= run.docX) return 0;
+    if (docX >= run.docX + run.width) return run.text.size();
+    float relX = docX - run.docX;
+    size_t cur = 0;
+    float prevX = 0.0f;
+    while (cur < run.text.size()) {
+        size_t next = utf8NextChar(run.text, cur);
+        float nextX = measureTextRunPrefix(run, next);
+        if (relX < (prevX + nextX) * 0.5f) return cur;
+        prevX = nextX;
+        cur = next;
+    }
+    return run.text.size();
+}
+
+static void sortAndGroupTextRuns(std::vector<QuickDrawHtmlContainer::RenderedTextRun>& runs) {
+    if (runs.empty()) return;
+    std::stable_sort(runs.begin(), runs.end(), [](const auto& a, const auto& b) {
+        if (a.docY != b.docY) return a.docY < b.docY;
+        return a.docX < b.docX;
+    });
+    int grp = 0;
+    float curTop = runs[0].docY;
+    float curH = runs[0].height;
+    runs[0].lineGroup = 0;
+    for (size_t i = 1; i < runs.size(); ++i) {
+        float tol = std::max(4.0f, std::min(curH, runs[i].height) * 0.48f);
+        if (runs[i].docY - curTop > tol) {
+            ++grp;
+            curTop = runs[i].docY;
+            curH = runs[i].height;
+        } else {
+            curH = std::max(curH, runs[i].height);
+        }
+        runs[i].lineGroup = grp;
+    }
+    std::stable_sort(runs.begin(), runs.end(), [](const auto& a, const auto& b) {
+        if (a.lineGroup != b.lineGroup) return a.lineGroup < b.lineGroup;
+        return a.docX < b.docX;
+    });
+}
+
+static bool hitTestTextPosition(const std::vector<QuickDrawHtmlContainer::RenderedTextRun>& runs,
+                                float docX, float docY,
+                                size_t& outRunIdx, size_t& outCharIdx,
+                                bool requireNearRun = false) {
+    if (runs.empty()) return false;
+    // 1. Direct bounding-box hit on a run
+    for (size_t i = 0; i < runs.size(); ++i) {
+        const auto& r = runs[i];
+        if (docY >= r.docY - 2.0f && docY <= r.docY + r.height + 2.0f &&
+            docX >= r.docX - 3.0f && docX <= r.docX + r.width + 3.0f) {
+            outRunIdx = i;
+            outCharIdx = hitTestCharInRun(r, docX);
+            return true;
+        }
+    }
+    // 2. Find closest visual line vertically, then nearest horizontal position on that line
+    size_t bestIdx = 0;
+    float bestVertDist = 1e9f;
+    float bestHorizDist = 1e9f;
+    for (size_t i = 0; i < runs.size(); ++i) {
+        const auto& r = runs[i];
+        float vyDist = 0.0f;
+        if (docY < r.docY) vyDist = r.docY - docY;
+        else if (docY > r.docY + r.height) vyDist = docY - (r.docY + r.height);
+        float vxDist = 0.0f;
+        if (docX < r.docX) vxDist = r.docX - docX;
+        else if (docX > r.docX + r.width) vxDist = docX - (r.docX + r.width);
+
+        if (vyDist + 2.0f < bestVertDist ||
+            (std::fabs(vyDist - bestVertDist) <= 2.0f && vxDist < bestHorizDist)) {
+            bestVertDist = vyDist;
+            bestHorizDist = vxDist;
+            bestIdx = i;
+        }
+    }
+    if (requireNearRun && (bestVertDist > 16.0f || bestHorizDist > 48.0f)) {
+        return false;
+    }
+    outRunIdx = bestIdx;
+    outCharIdx = hitTestCharInRun(runs[bestIdx], docX);
+    return true;
+}
+
+static std::string extractVisibleDocumentText(const std::shared_ptr<litehtml::document>& doc, bool hideNoscript) {
+    if (!doc || !doc->root()) return {};
+    auto body = doc->root()->select_one("body");
+    auto root = body ? body : doc->root();
+    std::string out;
+    bool needSpace = false;
+    bool needNewline = false;
+
+    auto isBlockTag = [](const std::string& t) {
+        return t == "p" || t == "div" || t == "h1" || t == "h2" || t == "h3" || t == "h4" ||
+               t == "h5" || t == "h6" || t == "li" || t == "tr" || t == "blockquote" ||
+               t == "pre" || t == "section" || t == "article" || t == "header" || t == "footer" ||
+               t == "main" || t == "nav" || t == "aside" || t == "hr" || t == "br" || t == "dialog";
+    };
+
+    std::function<void(const std::shared_ptr<litehtml::element>&, int)> walk;
+    walk = [&](const std::shared_ptr<litehtml::element>& el, int depth) {
+        if (!el || depth > 48 || out.size() > 131072) return;
+        if (el->is_text()) {
+            std::string t;
+            el->get_text(t);
+            std::string clean;
+            clean.reserve(t.size());
+            bool prevSp = false;
+            for (unsigned char ch : t) {
+                if (std::isspace(ch)) {
+                    if (!prevSp) { clean.push_back(' '); prevSp = true; }
+                } else {
+                    clean.push_back(static_cast<char>(ch));
+                    prevSp = false;
+                }
+            }
+            std::string trimmed = trimASCII(clean);
+            if (!trimmed.empty()) {
+                if (needNewline && !out.empty()) {
+                    if (out.back() != '\n') out.push_back('\n');
+                } else if (needSpace && !out.empty() && out.back() != ' ' && out.back() != '\n') {
+                    out.push_back(' ');
+                }
+                needNewline = false;
+                needSpace = false;
+                out += trimmed;
+                if (!clean.empty() && clean.back() == ' ') needSpace = true;
+            } else if (!clean.empty()) {
+                needSpace = true;
+            }
+            return;
+        }
+        const char* tn = el->get_tagName();
+        std::string low = tn ? toLowerASCII(tn) : "";
+        if (low == "script" || low == "style" || low == "template" || low == "head" ||
+            low == "meta" || low == "link" || (hideNoscript && low == "noscript")) {
+            return;
+        }
+        if (el->css().get_display() == litehtml::display_none ||
+            el->css().get_visibility() != litehtml::visibility_visible) {
+            return;
+        }
+        bool blk = isBlockTag(low);
+        if (blk && !out.empty()) needNewline = true;
+        if (low == "br") { needNewline = true; return; }
+        auto* tag = dynamic_cast<litehtml::html_tag*>(el.get());
+        if (tag) {
+            for (const auto& ch : tag->children()) {
+                walk(ch, depth + 1);
+            }
+        }
+        if (blk && !out.empty()) needNewline = true;
+    };
+    walk(root, 0);
+    return trimASCII(out);
+}
+
+} // namespace
 
 void WebEngine::render(const MacRect& viewport, bool drawScrollbar) {
     int sbW = drawScrollbar ? 16 : 0;
@@ -9277,6 +10898,8 @@ void WebEngine::render(const MacRect& viewport, bool drawScrollbar) {
                          static_cast<int16_t>(std::max<int>(viewport.left + 40, viewport.right - sbW))};
     int vw = std::max(100, contentVp.width());
     int vh = std::max(1, contentVp.height());
+    selLastContentW_ = vw;
+    selLastViewportH_ = vh;
     bool heightChanged = (std::abs(vh - container_->clientRect.height()) > 4);
     container_->clientRect = {0, 0, static_cast<int16_t>(vh), static_cast<int16_t>(vw)};
 
@@ -9286,6 +10909,7 @@ void WebEngine::render(const MacRect& viewport, bool drawScrollbar) {
         doc_->media_changed();
         doc_->render(litehtml::pixel_t(layoutWidth_));
         contentHeight_ = static_cast<int>(std::ceil(doc_->height().value()));
+        container_->collectStickyItems(doc_);
     }
 
     GrafState saved = qd_.state();
@@ -9306,13 +10930,97 @@ void WebEngine::render(const MacRect& viewport, bool drawScrollbar) {
     else qd_.fillRect(contentVp, QuickDraw::PAT_WHITE);
 
     if (doc_) {
+        // Draw with viewport-anchored origin so `position: fixed` stays locked to (0,0)
+        // while normal-flow elements scroll by `-scrollY_` and `position: sticky` clamps cleanly!
         container_->originOffsetX = contentVp.left;
-        container_->originOffsetY = contentVp.top - scrollY_;
+        container_->originOffsetY = contentVp.top;
+        container_->currentScrollY = scrollY_;
+        container_->modalBackdropDrawn = false;
+        container_->textRuns.clear();
         container_->opacityStack.clear();
         container_->transformStack.clear();
         container_->maskStack.clear();
-        litehtml::position clipPos(0_px, litehtml::pixel_t(scrollY_), litehtml::pixel_t(vw), litehtml::pixel_t(vh));
-        doc_->draw(0, 0_px, 0_px, &clipPos);
+        container_->filterStack.clear();
+        container_->updateStickyPositions(scrollY_, vh);
+
+        litehtml::position clipPos(0_px, 0_px, litehtml::pixel_t(vw), litehtml::pixel_t(vh));
+        doc_->draw(0, 0_px, litehtml::pixel_t(-scrollY_), &clipPos);
+        sortAndGroupTextRuns(container_->textRuns);
+
+        // Render soft blue Mac OS 7.5.5 selection highlight ({176, 210, 255}) in color mode
+        // or crisp XOR invert in 1-bit monochrome mode!
+        if ((hasSelection_ || container_->selectAllActive) && !container_->textRuns.empty()) {
+            const auto& runs = container_->textRuns;
+            size_t r0 = 0, c0 = 0, r1 = runs.size() - 1, c1 = runs.back().text.size();
+            bool validRange = true;
+            if (!container_->selectAllActive) {
+                size_t ar = selAnchorRun_, ac = selAnchorChar_;
+                size_t fr = selFocusRun_, fc = selFocusChar_;
+                if (container_->selScrollY != scrollY_ && container_->selHasDocCoords) {
+                    hitTestTextPosition(runs, container_->selAnchorDocX, container_->selAnchorDocY, ar, ac, false);
+                    hitTestTextPosition(runs, container_->selFocusDocX, container_->selFocusDocY, fr, fc, false);
+                } else {
+                    ar = std::min(ar, runs.size() - 1);
+                    fr = std::min(fr, runs.size() - 1);
+                    ac = std::min(ac, runs[ar].text.size());
+                    fc = std::min(fc, runs[fr].text.size());
+                }
+                if (ar < fr || (ar == fr && ac <= fc)) {
+                    r0 = ar; c0 = ac; r1 = fr; c1 = fc;
+                } else {
+                    r0 = fr; c0 = fc; r1 = ar; c1 = ac;
+                }
+                validRange = (r0 != r1 || c0 != c1);
+            }
+            if (validRange) {
+                int clipX0 = std::max<int>(0, clip.left);
+                int clipY0 = std::max<int>(0, clip.top);
+                int clipX1 = std::min<int>(qd_.screenWidth(), clip.right);
+                int clipY1 = std::min<int>(qd_.screenHeight(), clip.bottom);
+                const int sw = qd_.screenWidth();
+                const uint8_t* cfb = qd_.colorFramebuffer();
+                for (size_t i = r0; i <= r1 && i < runs.size(); ++i) {
+                    const auto& run = runs[i];
+                    size_t sc = (i == r0) ? std::min(c0, run.text.size()) : 0;
+                    size_t ec = (i == r1) ? std::min(c1, run.text.size()) : run.text.size();
+                    if (ec <= sc) continue;
+                    float x0 = measureTextRunPrefix(run, sc);
+                    float x1 = measureTextRunPrefix(run, ec);
+                    // Bridge normal inter-word spaces on the same visual line into one seamless Mac highlight ribbon
+                    if (i < r1 && ec == run.text.size() && i + 1 < runs.size()) {
+                        const auto& next = runs[i + 1];
+                        float gap = next.vpX - (run.vpX + x1);
+                        if (next.lineGroup == run.lineGroup && gap > 0.0f && gap <= std::max(24.0f, run.height * 1.4f)) {
+                            x1 = next.vpX - run.vpX;
+                        }
+                    }
+                    int gx0 = std::max(clipX0, saved.origin.h + contentVp.left + static_cast<int>(std::floor(run.vpX + x0)));
+                    int gx1 = std::min(clipX1, saved.origin.h + contentVp.left + static_cast<int>(std::ceil(run.vpX + x1)));
+                    int gy0 = std::max(clipY0, saved.origin.v + contentVp.top + static_cast<int>(std::floor(run.vpY)));
+                    int gy1 = std::min(clipY1, saved.origin.v + contentVp.top + static_cast<int>(std::ceil(run.vpY + run.height)));
+                    if (gx0 >= gx1 || gy0 >= gy1) continue;
+                    if (qd_.colorMode()) {
+                        for (int gy = gy0; gy < gy1; ++gy) {
+                            const uint8_t* row = cfb + static_cast<size_t>(gy * sw) * 3;
+                            for (int gx = gx0; gx < gx1; ++gx) {
+                                const uint8_t* p = row + static_cast<size_t>(gx) * 3;
+                                qd_.setPixelRGBGlobal(gx, gy, {
+                                    static_cast<uint8_t>((static_cast<uint32_t>(p[0]) * 176u + 127u) / 255u),
+                                    static_cast<uint8_t>((static_cast<uint32_t>(p[1]) * 210u + 127u) / 255u),
+                                    static_cast<uint8_t>((static_cast<uint32_t>(p[2]) * 255u + 127u) / 255u)
+                                });
+                            }
+                        }
+                    } else {
+                        for (int gy = gy0; gy < gy1; ++gy) {
+                            for (int gx = gx0; gx < gx1; ++gx) {
+                                qd_.setPixelGlobal(gx, gy, !qd_.getPixelGlobal(gx, gy));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Draw any open <select> popup dropdown menu on top of the page
@@ -9606,7 +11314,10 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
                 c->kind == FormControlElement::Kind::Text ||
                 c->kind == FormControlElement::Kind::Password ||
                 c->kind == FormControlElement::Kind::Textarea ||
-                c->kind == FormControlElement::Kind::Select) {
+                c->kind == FormControlElement::Kind::Select ||
+                c->kind == FormControlElement::Kind::Range ||
+                c->kind == FormControlElement::Kind::Color ||
+                c->kind == FormControlElement::Kind::Date) {
                 appendField(c->ctrlName, c->value);
             } else if ((c->kind == FormControlElement::Kind::Checkbox ||
                         c->kind == FormControlElement::Kind::Radio) && c->checked) {
@@ -9765,6 +11476,7 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
         if (docX >= r.x.value() && docX < r.x.value() + r.width.value() &&
             docY >= r.y.value() && docY < r.y.value() + r.height.value()) {
             if (c->isTextEditable()) {
+                clearTextSelection();
                 blurFocusedInput();
                 c->focused = true;
                 if (c->kind != FormControlElement::Kind::Textarea && !c->value.empty()) {
@@ -9779,6 +11491,50 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                     c->cursor = c->value.size();
                 }
                 container_->focusedControl = c;
+                return true;
+            }
+            if (c->kind == FormControlElement::Kind::Range) {
+                clearTextSelection();
+                blurFocusedInput();
+                float trackX0 = r.x.value() + 7.0f;
+                float trackW = std::max(1.0f, r.width.value() - 14.0f);
+                double frac = std::clamp((static_cast<double>(docX) - trackX0) / trackW, 0.0, 1.0);
+                double rawV = c->rangeMin + frac * (c->rangeMax - c->rangeMin);
+                if (c->rangeStep > 1e-9) {
+                    rawV = c->rangeMin + std::round((rawV - c->rangeMin) / c->rangeStep) * c->rangeStep;
+                }
+                c->rangeVal = std::clamp(rawV, c->rangeMin, c->rangeMax);
+                c->value = FormControlElement::formatRangeValue(c->rangeVal, c->rangeStep);
+                const char* cid = c->get_attr("id");
+                const char* oin = c->get_attr("oninput");
+                const char* och = c->get_attr("onchange");
+                if (jsEnabled_ && ((cid && *cid) || (oin && *oin) || (och && *och))) {
+                    dispatchJsElementEvent(cid ? cid : "", oin ? oin : "", "input", c->value);
+                    dispatchJsElementEvent(cid ? cid : "", och ? och : "", "change", c->value);
+                }
+                return true;
+            }
+            if (c->kind == FormControlElement::Kind::Color) {
+                clearTextSelection();
+                blurFocusedInput();
+                static const char* kPalette[] = {
+                    "#e53935", "#fb8c00", "#fdd835", "#43a047", "#1e88e5",
+                    "#8e24aa", "#d81b60", "#00897b", "#3949ab", "#212121"
+                };
+                constexpr int kPalCount = static_cast<int>(sizeof(kPalette) / sizeof(kPalette[0]));
+                std::string curLow = toLowerASCII(c->value);
+                int nextIdx = 0;
+                for (int pi = 0; pi < kPalCount; ++pi) {
+                    if (curLow == kPalette[pi]) { nextIdx = (pi + 1) % kPalCount; break; }
+                }
+                c->value = kPalette[nextIdx];
+                const char* cid = c->get_attr("id");
+                const char* oin = c->get_attr("oninput");
+                const char* och = c->get_attr("onchange");
+                if (jsEnabled_ && ((cid && *cid) || (oin && *oin) || (och && *och))) {
+                    dispatchJsElementEvent(cid ? cid : "", oin ? oin : "", "input", c->value);
+                    dispatchJsElementEvent(cid ? cid : "", och ? och : "", "change", c->value);
+                }
                 return true;
             }
             if (c->kind == FormControlElement::Kind::Checkbox) {
@@ -9853,7 +11609,10 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                             oc->kind == FormControlElement::Kind::Text ||
                             oc->kind == FormControlElement::Kind::Password ||
                             oc->kind == FormControlElement::Kind::Textarea ||
-                            oc->kind == FormControlElement::Kind::Select) {
+                            oc->kind == FormControlElement::Kind::Select ||
+                            oc->kind == FormControlElement::Kind::Range ||
+                            oc->kind == FormControlElement::Kind::Color ||
+                            oc->kind == FormControlElement::Kind::Date) {
                             appendField(oc->ctrlName, oc->value);
                         } else if ((oc->kind == FormControlElement::Kind::Checkbox ||
                                     oc->kind == FormControlElement::Kind::Radio) && oc->checked) {
@@ -9913,6 +11672,7 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                         litehtml::pixel_t(vx), litehtml::pixel_t(vy), noopRedraw);
 
     if (!container_->clickedUrl.empty()) {
+        clearTextSelection();
         std::string target = HttpClient::resolveUrl(currentUrl_, container_->clickedUrl);
         navigate(target, true);
         return true;
@@ -9945,11 +11705,10 @@ bool WebEngine::handleMouseMove(int vx, int vy, const MacRect& viewport, bool ha
     int sbW = hasScrollbar ? 16 : 0;
     int contentW = std::max(40, viewport.width() - sbW);
     if (!doc_ || !doc_->root_render() || vx < 0 || vy < 0 || vx >= contentW || vy >= viewport.height()) {
-        if (!hoveredUrl_.empty()) {
-            hoveredUrl_.clear();
-            return true;
-        }
-        return false;
+        bool changed = !hoveredUrl_.empty() || overSelectableText_;
+        hoveredUrl_.clear();
+        overSelectableText_ = false;
+        return changed;
     }
     int docX = vx;
     int docY = vy + scrollY_;
@@ -9977,11 +11736,230 @@ bool WebEngine::handleMouseMove(int vx, int vy, const MacRect& viewport, bool ha
         }
         cur = cur->parent();
     }
+
+    // Detect hover over selectable text or editable input (for I-beam cursor feedback)
+    bool nextOverText = false;
+    if (nextHref.empty()) {
+        for (const auto& r : container_->textRuns) {
+            if (docX >= r.docX - 1.0f && docX <= r.docX + r.width + 1.0f &&
+                docY >= r.docY - 1.0f && docY <= r.docY + r.height + 1.0f) {
+                nextOverText = true;
+                break;
+            }
+        }
+        if (!nextOverText) {
+            for (const auto& wp : container_->formControls) {
+                auto fc = wp.lock();
+                if (!fc || !fc->isTextEditable()) continue;
+                const auto& r = fc->lastDocPos;
+                if (r.width.value() > 0 && r.height.value() > 0 &&
+                    docX >= r.x.value() && docX < r.x.value() + r.width.value() &&
+                    docY >= r.y.value() && docY < r.y.value() + r.height.value()) {
+                    nextOverText = true;
+                    break;
+                }
+            }
+        }
+    }
+    overSelectableText_ = nextOverText;
+
     if (nextHref != hoveredUrl_) {
         hoveredUrl_ = std::move(nextHref);
         return true;
     }
     return hoverRedraw;
+}
+
+// =========================================================================
+// Interactive Page Text Selection & Copy (Click-Drag, Double-Click, Cmd+A/C)
+// =========================================================================
+
+bool WebEngine::beginTextSelection(int vx, int vy, const MacRect& viewport, bool hasScrollbar, bool doubleClick) {
+    int sbW = hasScrollbar ? 16 : 0;
+    selLastContentW_ = std::max(40, viewport.width() - sbW);
+    selLastViewportH_ = std::max(1, viewport.height());
+    container_->selectAllActive = false;
+
+    if (vx < 0 || vy < 0 || vx >= selLastContentW_ || vy >= selLastViewportH_ || container_->textRuns.empty()) {
+        clearTextSelection();
+        return false;
+    }
+
+    float docX = static_cast<float>(vx);
+    float docY = static_cast<float>(vy + scrollY_);
+    size_t runIdx = 0, charIdx = 0;
+    if (!hitTestTextPosition(container_->textRuns, docX, docY, runIdx, charIdx, doubleClick)) {
+        clearTextSelection();
+        return false;
+    }
+
+    if (doubleClick) {
+        const auto& run = container_->textRuns[runIdx];
+        if (run.text.empty()) {
+            clearTextSelection();
+            return false;
+        }
+        size_t pos = std::min(charIdx, run.text.size());
+        if (pos == run.text.size() && pos > 0) pos = utf8PrevChar(run.text, pos);
+        bool wantWord = isWordByte(static_cast<unsigned char>(run.text[pos]));
+        bool wantSpace = std::isspace(static_cast<unsigned char>(run.text[pos])) != 0;
+        auto matchesClass = [&](unsigned char ch) {
+            if (wantWord) return isWordByte(ch);
+            if (wantSpace) return std::isspace(ch) != 0;
+            return !isWordByte(ch) && std::isspace(ch) == 0;
+        };
+        size_t start = pos;
+        while (start > 0) {
+            size_t prev = utf8PrevChar(run.text, start);
+            if (!matchesClass(static_cast<unsigned char>(run.text[prev]))) break;
+            start = prev;
+        }
+        size_t end = utf8NextChar(run.text, pos);
+        while (end < run.text.size()) {
+            if (!matchesClass(static_cast<unsigned char>(run.text[end]))) break;
+            end = utf8NextChar(run.text, end);
+        }
+        selAnchorRun_ = runIdx;
+        selAnchorChar_ = start;
+        selFocusRun_ = runIdx;
+        selFocusChar_ = end;
+        selectingText_ = false;
+        hasSelection_ = (end > start);
+        container_->selScrollY = scrollY_;
+        container_->selAnchorDocX = run.docX + measureTextRunPrefix(run, start);
+        container_->selAnchorDocY = run.docY + run.height * 0.5f;
+        container_->selFocusDocX = run.docX + measureTextRunPrefix(run, end);
+        container_->selFocusDocY = run.docY + run.height * 0.5f;
+        container_->selHasDocCoords = hasSelection_;
+        return hasSelection_;
+    }
+
+    selAnchorRun_ = runIdx;
+    selAnchorChar_ = charIdx;
+    selFocusRun_ = runIdx;
+    selFocusChar_ = charIdx;
+    selectingText_ = true;
+    hasSelection_ = false;
+    container_->selScrollY = scrollY_;
+    container_->selAnchorDocX = docX;
+    container_->selAnchorDocY = docY;
+    container_->selFocusDocX = docX;
+    container_->selFocusDocY = docY;
+    container_->selHasDocCoords = true;
+    return true;
+}
+
+bool WebEngine::updateTextSelection(int vx, int vy) {
+    if (!selectingText_ || container_->textRuns.empty()) return false;
+    int cx = std::clamp(vx, 0, std::max(0, selLastContentW_ - 1));
+    int cy = std::clamp(vy, 0, std::max(0, selLastViewportH_ - 1));
+    float docX = static_cast<float>(cx);
+    float docY = static_cast<float>(cy + scrollY_);
+    size_t runIdx = 0, charIdx = 0;
+    if (!hitTestTextPosition(container_->textRuns, docX, docY, runIdx, charIdx, false)) {
+        return false;
+    }
+    bool changed = (runIdx != selFocusRun_ || charIdx != selFocusChar_);
+    selFocusRun_ = runIdx;
+    selFocusChar_ = charIdx;
+    hasSelection_ = (selAnchorRun_ != selFocusRun_ || selAnchorChar_ != selFocusChar_);
+    container_->selScrollY = scrollY_;
+    container_->selFocusDocX = docX;
+    container_->selFocusDocY = docY;
+    container_->selHasDocCoords = true;
+    return changed;
+}
+
+void WebEngine::endTextSelection() {
+    selectingText_ = false;
+    if (!container_->selectAllActive) {
+        hasSelection_ = (selAnchorRun_ != selFocusRun_ || selAnchorChar_ != selFocusChar_);
+    }
+}
+
+bool WebEngine::isSelectingText() const {
+    return selectingText_;
+}
+
+bool WebEngine::hasTextSelection() const {
+    return hasSelection_ || (container_ && container_->selectAllActive);
+}
+
+void WebEngine::clearTextSelection() {
+    selectingText_ = false;
+    hasSelection_ = false;
+    selAnchorRun_ = selAnchorChar_ = selFocusRun_ = selFocusChar_ = 0;
+    if (container_) {
+        container_->selectAllActive = false;
+        container_->selHasDocCoords = false;
+    }
+}
+
+void WebEngine::selectAllText() {
+    selectingText_ = false;
+    if (!doc_ && (!container_ || container_->textRuns.empty())) {
+        clearTextSelection();
+        return;
+    }
+    container_->selectAllActive = true;
+    hasSelection_ = true;
+    if (!container_->textRuns.empty()) {
+        selAnchorRun_ = 0;
+        selAnchorChar_ = 0;
+        selFocusRun_ = container_->textRuns.size() - 1;
+        selFocusChar_ = container_->textRuns.back().text.size();
+        container_->selScrollY = scrollY_;
+    }
+}
+
+std::string WebEngine::selectedText() const {
+    if (!hasTextSelection() || !container_) return {};
+    if (container_->selectAllActive && doc_ && doc_->root()) {
+        std::string full = extractVisibleDocumentText(doc_, jsEnabled_ && !jsFallbackActive_);
+        if (!full.empty()) return full;
+    }
+    const auto& runs = container_->textRuns;
+    if (runs.empty()) return {};
+
+    size_t r0 = 0, c0 = 0, r1 = runs.size() - 1, c1 = runs.back().text.size();
+    if (!container_->selectAllActive) {
+        size_t ar = std::min(selAnchorRun_, runs.size() - 1);
+        size_t fr = std::min(selFocusRun_, runs.size() - 1);
+        size_t ac = std::min(selAnchorChar_, runs[ar].text.size());
+        size_t fc = std::min(selFocusChar_, runs[fr].text.size());
+        if (ar < fr || (ar == fr && ac <= fc)) {
+            r0 = ar; c0 = ac; r1 = fr; c1 = fc;
+        } else {
+            r0 = fr; c0 = fc; r1 = ar; c1 = ac;
+        }
+        if (r0 == r1 && c0 == c1) return {};
+    }
+
+    std::string out;
+    bool havePrev = false;
+    int prevLine = -1;
+    float prevRight = 0.0f;
+    for (size_t i = r0; i <= r1 && i < runs.size(); ++i) {
+        const auto& run = runs[i];
+        size_t sc = (i == r0) ? std::min(c0, run.text.size()) : 0;
+        size_t ec = (i == r1) ? std::min(c1, run.text.size()) : run.text.size();
+        if (ec <= sc) continue;
+        std::string part = run.text.substr(sc, ec - sc);
+        if (havePrev) {
+            if (run.lineGroup != prevLine) {
+                if (!out.empty() && out.back() != '\n') out.push_back('\n');
+            } else if (run.docX - prevRight > 2.5f &&
+                       !out.empty() && !std::isspace(static_cast<unsigned char>(out.back())) &&
+                       !part.empty() && !std::isspace(static_cast<unsigned char>(part.front()))) {
+                out.push_back(' ');
+            }
+        }
+        out += part;
+        havePrev = true;
+        prevLine = run.lineGroup;
+        prevRight = run.docX + measureTextRunPrefix(run, ec);
+    }
+    return out;
 }
 
 void WebEngine::endScrollbarDrag() {

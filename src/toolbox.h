@@ -434,6 +434,44 @@ private:
         MacRect drawnRect{};
     };
     GrowTrackState growTrack_{};
+    struct DragTrackState {
+        bool active = false;
+        uint32_t windowPtr = 0;
+        MacRect origRect{};
+        MacRect limitRect{};
+        MacPoint startPt{};
+        int16_t titleH = 19;
+        bool outlineDrawn = false;
+        MacRect drawnRect{};
+    };
+    DragTrackState dragTrack_{};
+    struct TEClickTrackState {
+        bool active = false;
+        uint32_t hTE = 0;
+        int16_t anchorStart = 0;
+        int16_t anchorEnd = 0;
+        bool wordMode = false;
+    };
+    TEClickTrackState teClickTrack_{};
+    uint32_t lastTEClickTick_ = 0;
+    MacPoint lastTEClickPt_{};
+    std::string teScrapText_;
+
+    // Native 68k MacWeb live auto-refresh & text selection state
+    bool webUsedInApp_ = false;
+    bool webNeedsRepaint_ = false;
+    MacRect webViewportLocal_{};
+    MacRect webViewportGlobal_{};
+    uint32_t lastWebClickTick_ = 0;
+    MacPoint lastWebClickPt_{};
+    std::string lastWebUrl_;
+    std::string lastWebTitle_;
+    std::string lastWebStatus_;
+    size_t lastWebHtmlSize_ = 0;
+    int lastWebContentH_ = 0;
+    int lastWebScrollY_ = 0;
+    bool pollWebEngineChanges();
+    void snapshotWebEngineState();
     struct DoubleBufferStream {
         bool active = false;
         uint32_t chan = 0;
@@ -530,6 +568,18 @@ private:
     void drawStdFileDialog();
     void writeStdFileReply(uint32_t replyPtr, bool isPut, bool isStd7, bool good,
                            int32_t dirId, const std::string& name, uint32_t fileType);
+
+    // Live TextEdit (TE*) helpers
+    struct TELine {
+        size_t start = 0;
+        size_t end = 0;
+        int16_t yTop = 0;
+    };
+    std::string teReadText(uint32_t hTE) const;
+    void teWriteText(uint32_t hTE, const std::string& text);
+    std::vector<TELine> teLayoutLines(uint32_t hTE, const std::string& text) const;
+    int16_t tePointToOffset(uint32_t hTE, MacPoint localPt) const;
+    void teDraw(uint32_t hTE, const MacRect* updateRect = nullptr);
 
     // Helper to convert QuickDraw Region handle -> bounding MacRect
     MacRect regionToRect(uint32_t rgnHandle) const;

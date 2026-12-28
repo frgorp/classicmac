@@ -456,10 +456,12 @@ int main(int argc, char** argv) {
     int reqHeight = 0;
     int waitMs = 4000;
     struct HeadlessStep {
-        enum class Kind { Click, Type, Enter, Scroll };
+        enum class Kind { Click, Type, Enter, Scroll, SelectAll, DragSelect };
         Kind kind = Kind::Click;
         int x = 0;
         int y = 0;
+        int x2 = 0;
+        int y2 = 0;
         std::string text;
     };
     std::vector<HeadlessStep> steps;
@@ -525,6 +527,18 @@ int main(int argc, char** argv) {
             HeadlessStep st;
             st.kind = HeadlessStep::Kind::Enter;
             steps.push_back(std::move(st));
+        } else if (arg == "--select-all") {
+            HeadlessStep st;
+            st.kind = HeadlessStep::Kind::SelectAll;
+            steps.push_back(std::move(st));
+        } else if (arg == "--drag-select" && i + 1 < argc) {
+            int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+            if (std::sscanf(argv[++i], "%d,%d,%d,%d", &x1, &y1, &x2, &y2) == 4) {
+                HeadlessStep st;
+                st.kind = HeadlessStep::Kind::DragSelect;
+                st.x = x1; st.y = y1; st.x2 = x2; st.y2 = y2;
+                steps.push_back(std::move(st));
+            }
         } else if (arg == "--play-video") {
             playVideo = true;
         } else if (arg == "--widgets" && i + 1 < argc) {
@@ -597,6 +611,14 @@ int main(int argc, char** argv) {
                 web.render(vp, showChromeInHeadless);
             } else if (st.kind == HeadlessStep::Kind::Scroll) {
                 web.scrollTo(st.y);
+                web.render(vp, showChromeInHeadless);
+            } else if (st.kind == HeadlessStep::Kind::SelectAll) {
+                web.selectAllText();
+            } else if (st.kind == HeadlessStep::Kind::DragSelect) {
+                if (web.beginTextSelection(st.x, st.y, vp, showChromeInHeadless, false)) {
+                    web.updateTextSelection(st.x2, st.y2);
+                    web.endTextSelection();
+                }
             }
         }
         if (playVideo) {
@@ -708,6 +730,17 @@ int main(int argc, char** argv) {
     SDL_GL_SetSwapInterval(1);
     SDL_StartTextInput();
 
+    SDL_Cursor* arrowCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
+    SDL_Cursor* ibeamCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_IBEAM);
+    SDL_Cursor* handCursor  = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_HAND);
+    SDL_Cursor* activeCursor = arrowCursor;
+    auto setHostCursor = [&](SDL_Cursor* cur) {
+        if (cur && cur != activeCursor) {
+            SDL_SetCursor(cur);
+            activeCursor = cur;
+        }
+    };
+
     GLuint tex = 0;
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
@@ -747,6 +780,7 @@ int main(int argc, char** argv) {
             mouseCaptured = false;
         }
         web.endScrollbarDrag();
+        web.endTextSelection();
     };
 
     auto mapWindowToFB = [&](int wx, int wy, int& fx, int& fy) {
@@ -870,12 +904,19 @@ int main(int argc, char** argv) {
                     if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     auto vp = pageViewport();
                     if (vp.contains(fx, fy)) {
-                        if (web.handleClick(fx - vp.left, fy - vp.top, vp, true)) {
+                        int vx = fx - vp.left;
+                        int vy = fy - vp.top;
+                        if (ev.button.clicks >= 2 && web.beginTextSelection(vx, vy, vp, true, true)) {
+                            // Double-click word selection
+                        } else if (web.handleClick(vx, vy, vp, true)) {
                             TESetText(bar.urlEdit, web.currentUrl());
                             if (web.isDraggingScrollbar() || web.isHoldingScrollbar()) {
                                 SDL_CaptureMouse(SDL_TRUE);
                                 mouseCaptured = true;
                             }
+                        } else if (web.beginTextSelection(vx, vy, vp, true, false)) {
+                            SDL_CaptureMouse(SDL_TRUE);
+                            mouseCaptured = true;
                         }
                     }
                 }
@@ -886,16 +927,28 @@ int main(int argc, char** argv) {
                 bool leftDown = mouseCaptured || ((ev.motion.state & SDL_BUTTON_LMASK) != 0);
                 if (leftDown && (web.isDraggingScrollbar() || web.isHoldingScrollbar())) {
                     if (web.handleScrollbarDrag(fy)) dirty = true;
+                } else if (leftDown && web.isSelectingText()) {
+                    auto vp = pageViewport();
+                    if (web.updateTextSelection(fx - vp.left, fy - vp.top)) dirty = true;
                 } else if (!leftDown) {
                     auto vp = pageViewport();
                     if (vp.contains(fx, fy)) {
                         if (web.handleMouseMove(fx - vp.left, fy - vp.top, vp, true)) dirty = true;
-                    } else if (!web.hoveredUrl().empty()) {
-                        if (web.handleMouseMove(-1, -1, vp, true)) dirty = true;
+                        if (!web.hoveredUrl().empty()) setHostCursor(handCursor);
+                        else if (web.isOverSelectableText()) setHostCursor(ibeamCursor);
+                        else setHostCursor(arrowCursor);
+                    } else {
+                        if (!web.hoveredUrl().empty() || web.isOverSelectableText()) {
+                            if (web.handleMouseMove(-1, -1, vp, true)) dirty = true;
+                        }
+                        bool inTextBar = (bar.urlEdit && bar.urlEdit->viewRect.contains(fx, fy)) ||
+                                         (devtools.open && devtools.replEdit && devtools.replRect.contains(fx, fy));
+                        setHostCursor(inTextBar ? ibeamCursor : arrowCursor);
                     }
                 }
             } else if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT) {
                 releaseCapture();
+                dirty = true;
             } else if (ev.type == SDL_KEYDOWN) {
                 SDL_Keycode sym = ev.key.keysym.sym;
                 bool shift = (ev.key.keysym.mod & KMOD_SHIFT) != 0;
@@ -916,11 +969,24 @@ int main(int argc, char** argv) {
                     dirty = true;
                     continue;
                 }
+                if (cmd && sym == SDLK_a) {
+                    if (devtools.open && devtools.replEdit && devtools.replEdit->active) {
+                        mac::toolbox_ui::TESetSelect(devtools.replEdit, 0, mac::toolbox_ui::TEGetText(devtools.replEdit).size());
+                    } else if (bar.urlEdit && bar.urlEdit->active) {
+                        mac::toolbox_ui::TESetSelect(bar.urlEdit, 0, mac::toolbox_ui::TEGetText(bar.urlEdit).size());
+                    } else if (!web.hasFocusedInput()) {
+                        web.selectAllText();
+                    }
+                    dirty = true;
+                    continue;
+                }
                 if (cmd && (sym == SDLK_c || sym == SDLK_x || sym == SDLK_v)) {
                     if (sym == SDLK_c) {
                         std::string copied;
                         if (bar.urlEdit && bar.urlEdit->active) copied = mac::toolbox_ui::TEGetText(bar.urlEdit);
+                        else if (devtools.open && devtools.replEdit && devtools.replEdit->active) copied = mac::toolbox_ui::TEGetText(devtools.replEdit);
                         else if (web.hasFocusedInput()) copied = web.copyFocusedInput();
+                        else if (web.hasTextSelection()) copied = web.selectedText();
                         else copied = web.currentUrl();
                         if (!copied.empty()) SDL_SetClipboardText(copied.c_str());
                     } else if (sym == SDLK_x) {
@@ -1054,6 +1120,9 @@ int main(int argc, char** argv) {
 
     web.stopAllMedia();
     if (audioDev != 0) SDL_CloseAudioDevice(audioDev);
+    if (arrowCursor) SDL_FreeCursor(arrowCursor);
+    if (ibeamCursor) SDL_FreeCursor(ibeamCursor);
+    if (handCursor)  SDL_FreeCursor(handCursor);
     glDeleteTextures(1, &tex);
     SDL_StopTextInput();
     SDL_GL_DeleteContext(glCtx);

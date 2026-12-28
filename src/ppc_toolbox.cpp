@@ -1,4 +1,5 @@
 #include "ppc_toolbox.h"
+#include "web_engine.h"
 
 #include <algorithm>
 #include <cctype>
@@ -122,8 +123,22 @@ void PPCToolbox::reset() {
     curModifiers_ = 0x0080;
     keyMap_.fill(0);
     hasCustomCursor_ = false;
+    hasColorCursor_ = false;
     cursorHidden_ = false;
     cursorHideLevel_ = 0;
+    lastClickTick_ = 0;
+    lastClickPos_ = {0, 0};
+    lastClickWasDouble_ = false;
+    webLastViewport_ = {0, 0, 0, 0};
+    webLastWindowPtr_ = 0;
+    webLastHasScrollbar_ = true;
+    webHasRendered_ = false;
+    webNeedsRepaint_ = false;
+    webUrlBarHovered_ = false;
+    webUrlBarFocused_ = false;
+    webLastUrl_.clear();
+    webLastHtmlHash_ = 0;
+    webLastScrollY_ = 0;
     scrapText_.clear();
     scrapCount_ = 1;
     scrapInfoPtr_ = 0;
@@ -212,9 +227,11 @@ void PPCToolbox::initDataExports() {
     }
 
     // 2. Initialize main Color QuickDraw GDevice and screen CGrafPort
+    //    Keep depth=1 when already in 24-bit RGB24 Hi-Res mode (!indexedColorMode && colorMode)
+    //    so 'HRES' PowerPC apps (like MacWeb PPC) preserve crisp 24-bit TrueColor rendering!
     cqd_.initMainDevice(static_cast<int>(mem_.screenWidth()),
                         static_cast<int>(mem_.screenHeight()),
-                        mem_.indexedColorMode() ? 8 : (qd_.colorMode() ? 8 : 1));
+                        mem_.indexedColorMode() ? 8 : 1);
 
     screenPort_ = mem_.newPtr(108u, true);
     wMgrPort_   = mem_.newPtr(108u, true);
@@ -310,10 +327,15 @@ bool PPCToolbox::launchApplication(const std::string& appName,
         vfs_.mountVolume(*mountedVol);
     }
 
-    // Power Macintosh systems always provide 8-bit Color QuickDraw (640x480 default)
-    if (!mem_.indexedColorMode()) {
+    // Power Macintosh systems provide Color QuickDraw.
+    // Keep Hi-Res 24-bit RGB24 desktop mode for 'HRES'-aware PPC apps (e.g. MacWeb PPC)
+    // so TrueType fonts, PNG/JPEG/WebP images, Canvas, and blue text selection render crisply!
+    const bool isHiResApp = (rsrc.find(fourCC("HRES"), 0) != nullptr);
+    if (!mem_.indexedColorMode() && !isHiResApp) {
         qd_.setColorMode(true);
         qd_.setDisplayMode(640, 480, 8);
+    } else if (isHiResApp && !qd_.colorMode()) {
+        qd_.setColorMode(true);
     }
 
     mem_.writePString(lm::CurApName, appName, 31);
@@ -510,6 +532,40 @@ void PPCToolbox::tickFrame(uint32_t maxCycles) {
 
     if (!appRunning_ || appCrashed_) return;
 
+    // Auto-refresh pump for native PowerPC web apps (MacWeb PPC): whenever async HTML/CSS/
+    // images/JS timers/media or scrollbar hold repeat produces updates, mark the front window
+    // dirty and trigger an updateEvt so the page repaints live without requiring a click!
+    if (web_ && webHasRendered_) {
+        bool updated = web_->poll();
+        if (web_->isHoldingScrollbar() && web_->tickScrollbarHold(16)) {
+            updated = true;
+        }
+        if (web_->currentUrl() != webLastUrl_ ||
+            std::hash<std::string>{}(web_->pageHtml()) != webLastHtmlHash_ ||
+            web_->scrollY() != webLastScrollY_) {
+            updated = true;
+        }
+        if (updated) {
+            webNeedsRepaint_ = true;
+            if (PPCWindow* fw = frontWindow()) {
+                fw->needsUpdate = true;
+                bool hasUpd = false;
+                for (const auto& ev : events_) {
+                    if (ev.what == 6u && ev.message == fw->ptr) { hasUpd = true; break; }
+                }
+                if (!hasUpd) {
+                    PPCEvent ue;
+                    ue.what      = 6u; // updateEvt
+                    ue.message   = fw->ptr;
+                    ue.when      = ticks_;
+                    ue.where     = mousePos_;
+                    ue.modifiers = curModifiers_;
+                    events_.push_back(ue);
+                }
+            }
+        }
+    }
+
     tickVBLTasks();
     pumpDoubleBufferStreams();
     if (m68kFrameTick_) m68kFrameTick_();
@@ -550,7 +606,14 @@ void PPCToolbox::handleImportCall(uint32_t stubId) {
 // Input Injection
 // =========================================================================
 void PPCToolbox::postMouseDown(int x, int y, uint16_t modifiers) {
-    mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+    MacPoint pt = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+    int dx = std::abs(static_cast<int>(pt.h) - static_cast<int>(lastClickPos_.h));
+    int dy = std::abs(static_cast<int>(pt.v) - static_cast<int>(lastClickPos_.v));
+    lastClickWasDouble_ = (lastClickTick_ > 0u && (ticks_ - lastClickTick_) <= 24u && dx <= 5 && dy <= 5);
+    lastClickTick_ = ticks_;
+    lastClickPos_  = pt;
+
+    mousePos_ = pt;
     mouseBtnDown_ = true;
     curModifiers_ = static_cast<uint16_t>(modifiers & ~0x0080u);
     PPCEvent e;
@@ -565,6 +628,17 @@ void PPCToolbox::postMouseUp(int x, int y, uint16_t modifiers) {
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
     mouseBtnDown_ = false;
     curModifiers_ = static_cast<uint16_t>(modifiers | 0x0080u);
+    if (web_ && webHasRendered_) {
+        if (web_->isDraggingScrollbar() || web_->isHoldingScrollbar()) {
+            web_->endScrollbarDrag();
+            webNeedsRepaint_ = true;
+        }
+        if (web_->isSelectingText()) {
+            web_->endTextSelection();
+            webNeedsRepaint_ = true;
+            if (PPCWindow* fw = frontWindow()) fw->needsUpdate = true;
+        }
+    }
     PPCEvent e;
     e.what = 2; // mouseUp
     e.when = ticks_;
@@ -576,6 +650,55 @@ void PPCToolbox::postMouseUp(int x, int y, uint16_t modifiers) {
 void PPCToolbox::postMouseMove(int x, int y, bool buttonDown) {
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
     mouseBtnDown_ = buttonDown;
+
+    if (web_ && webHasRendered_ && !dragTrack_.active && !growTrack_.active &&
+        !menuTrack_.active && !ctrlTrack_.active && !boxTrack_.active) {
+        PPCWindow* fw = webLastWindowPtr_ ? findWindow(webLastWindowPtr_) : frontWindow();
+        if (fw && fw->visible && !fw->collapsed) {
+            int lx = x - fw->contentRect.left;
+            int ly = y - fw->contentRect.top;
+            webUrlBarHovered_ = (lx >= 4 && lx < fw->contentRect.width() - 4 && ly >= 23 && ly < 39);
+            if (buttonDown) {
+                if (web_->isDraggingScrollbar()) {
+                    if (web_->handleScrollbarDrag(y)) {
+                        webNeedsRepaint_ = true;
+                        fw->needsUpdate = true;
+                    }
+                } else if (web_->isSelectingText()) {
+                    int vx = lx - webLastViewport_.left;
+                    int vy = ly - webLastViewport_.top;
+                    if (web_->updateTextSelection(vx, vy)) {
+                        webNeedsRepaint_ = true;
+                        fw->needsUpdate = true;
+                    }
+                }
+            } else if (webLastViewport_.contains(static_cast<int16_t>(lx), static_cast<int16_t>(ly))) {
+                int vx = lx - webLastViewport_.left;
+                int vy = ly - webLastViewport_.top;
+                if (web_->handleMouseMove(vx, vy, webLastViewport_, webLastHasScrollbar_)) {
+                    webNeedsRepaint_ = true;
+                    fw->needsUpdate = true;
+                }
+            }
+        } else {
+            webUrlBarHovered_ = false;
+        }
+    } else {
+        webUrlBarHovered_ = false;
+    }
+}
+
+void PPCToolbox::postMouseWheel(int deltaY) {
+    if (!appRunning_ || !web_ || !webHasRendered_ || deltaY == 0) return;
+    web_->scrollBy(deltaY * 36);
+    webNeedsRepaint_ = true;
+    if (PPCWindow* fw = frontWindow()) fw->needsUpdate = true;
+}
+
+bool PPCToolbox::isOverSelectableText() const {
+    if (!appRunning_ || !web_ || !webHasRendered_) return false;
+    if (dragTrack_.active || growTrack_.active || menuTrack_.active || ctrlTrack_.active) return false;
+    return webUrlBarHovered_ || web_->isOverSelectableText();
 }
 
 void PPCToolbox::setKeyMapBit(uint8_t macVk, bool down) {
@@ -912,7 +1035,7 @@ void PPCToolbox::drawWindowChrome(const PPCWindow& w, bool active, bool eraseCon
     if (currentPort_) cqd_.syncQuickDrawFromPort(currentPort_);
 }
 
-void PPCToolbox::drawGrowOutlineXOR(const MacRect& contentRect, int16_t procID) {
+void PPCToolbox::drawGrowOutlineXOR(const MacRect& contentRect, int16_t procID, bool showGrowGuides) {
     GrafState savedState = qd_.state();
     PortSurface savedSurf = qd_.targetSurface();
 
@@ -944,8 +1067,8 @@ void PPCToolbox::drawGrowOutlineXOR(const MacRect& contentRect, int16_t procID) 
         qd_.fillSpanLocal(contentRect.top, outer.left + 1, outer.right - 1, QuickDraw::PAT_GRAY, patXor);
     }
 
-    // Classic Mac scrollbar/grow-box interior guide lines (16px inset from right & bottom)
-    if (contentRect.width() > 32 && contentRect.height() > 32) {
+    // Classic Mac scrollbar/grow-box interior guide lines (GrowWindow only; DragWindow uses crisp outer+titlebar frame)
+    if (showGrowGuides && contentRect.width() > 32 && contentRect.height() > 32) {
         int gx = contentRect.right - 16;
         int gy = contentRect.bottom - 16;
         for (int y = contentRect.top + 1; y < contentRect.bottom - 1; ++y) {
@@ -957,6 +1080,9 @@ void PPCToolbox::drawGrowOutlineXOR(const MacRect& contentRect, int16_t procID) 
     qd_.setTargetSurface(savedSurf);
     qd_.state() = savedState;
     if (currentPort_) cqd_.syncQuickDrawFromPort(currentPort_);
+    // Always mark display/VRAM dirty so the live dotted gray XOR outline renders every drag frame!
+    mem_.markDisplayDirty();
+    if (mem_.indexedColorMode()) mem_.markVramDirty();
 }
 
 void PPCToolbox::drawGrowIconInternal(uint32_t winPtr) {
@@ -1311,7 +1437,7 @@ void PPCToolbox::handleDragWindow() {
     PPCWindow* w = findWindow(winPtr);
     if (!w) {
         if (dragTrack_.active && dragTrack_.outlineDrawn) {
-            drawGrowOutlineXOR(dragTrack_.outlineRect, dragTrack_.procID);
+            drawGrowOutlineXOR(dragTrack_.outlineRect, dragTrack_.procID, false);
         }
         dragTrack_ = GrowTrackState{};
         return;
@@ -1370,7 +1496,7 @@ void PPCToolbox::handleDragWindow() {
                 dragTrack_.outlineRect.left   != previewRect.left   ||
                 dragTrack_.outlineRect.bottom != previewRect.bottom ||
                 dragTrack_.outlineRect.right  != previewRect.right) {
-                drawGrowOutlineXOR(dragTrack_.outlineRect, dragTrack_.procID);
+                drawGrowOutlineXOR(dragTrack_.outlineRect, dragTrack_.procID, false);
                 dragTrack_.outlineDrawn = false;
             }
         }
@@ -1380,7 +1506,7 @@ void PPCToolbox::handleDragWindow() {
             dragTrack_.procID       = w->procID;
             dragTrack_.outlineRect  = previewRect;
             dragTrack_.outlineDrawn = true;
-            drawGrowOutlineXOR(dragTrack_.outlineRect, dragTrack_.procID);
+            drawGrowOutlineXOR(dragTrack_.outlineRect, dragTrack_.procID, false);
         }
         cpu_.pc -= 4u;
         cpu_.yieldRequested = true;
@@ -1388,7 +1514,7 @@ void PPCToolbox::handleDragWindow() {
     }
 
     if (dragTrack_.active && dragTrack_.outlineDrawn) {
-        drawGrowOutlineXOR(dragTrack_.outlineRect, dragTrack_.procID);
+        drawGrowOutlineXOR(dragTrack_.outlineRect, dragTrack_.procID, false);
     }
     dragTrack_ = GrowTrackState{};
 
@@ -3512,7 +3638,7 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("MakeRGBPat",   [](PPCToolbox& tb) { tb.cqd_.makeRGBPat(tb.argU32(0), readMacRGB(tb.mem_, tb.argU32(1))); });
     reg("SetDeviceAttribute", [](PPCToolbox& tb) { tb.cqd_.setDeviceAttribute(tb.argU32(0), tb.argI16(1), tb.argBool(2)); });
     reg("DisposeGDevice",     [](PPCToolbox& tb) { tb.cqd_.disposeGDevice(tb.argU32(0)); });
-    reg("InitCursor", [](PPCToolbox& tb) { tb.hasCustomCursor_ = false; tb.cursorHidden_ = false; tb.cursorHideLevel_ = 0; });
+    reg("InitCursor", [](PPCToolbox& tb) { tb.hasCustomCursor_ = false; tb.hasColorCursor_ = false; tb.cursorHidden_ = false; tb.cursorHideLevel_ = 0; });
     reg("HideCursor", [](PPCToolbox& tb) { ++tb.cursorHideLevel_; tb.cursorHidden_ = true; });
     reg("ShowCursor", [](PPCToolbox& tb) { if (tb.cursorHideLevel_ > 0) --tb.cursorHideLevel_; tb.cursorHidden_ = (tb.cursorHideLevel_ > 0); });
     reg("ObscureCursor", [](PPCToolbox&) {});
@@ -3525,7 +3651,79 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.customCursor_.hotV = static_cast<int16_t>(tb.mem_.read16(p + 64u));
         tb.customCursor_.hotH = static_cast<int16_t>(tb.mem_.read16(p + 66u));
         tb.hasCustomCursor_ = true;
+        tb.hasColorCursor_  = false;
     });
+    reg("GetCCursor", [](PPCToolbox& tb) {
+        tb.sysResErrClear_ = false;
+        int16_t id = tb.argI16(0);
+        uint32_t h = tb.vfs_.loadResourceHandle(tb.mem_, fourCC("crsr"), id, false, tb.resLoadEnabled_);
+        tb.retU32(h);
+    });
+    reg("SetCCursor", [](PPCToolbox& tb) {
+        uint32_t ccH = tb.argU32(0);
+        if (!ccH) { tb.hasColorCursor_ = false; return; }
+        uint32_t p = tb.mem_.derefHandle(ccH);
+        uint32_t sz = tb.mem_.getHandleSize(ccH);
+        if (!p || sz < 96u) return;
+        for (int r = 0; r < 16; ++r) {
+            tb.customCursor_.data[r] = tb.mem_.read16(p + 20u + static_cast<uint32_t>(r * 2));
+            tb.customCursor_.mask[r] = tb.mem_.read16(p + 52u + static_cast<uint32_t>(r * 2));
+        }
+        tb.customCursor_.hotV = static_cast<int16_t>(tb.mem_.read16(p + 84u));
+        tb.customCursor_.hotH = static_cast<int16_t>(tb.mem_.read16(p + 86u));
+        tb.hasCustomCursor_ = true;
+        tb.colorCursor_.hotV = tb.customCursor_.hotV;
+        tb.colorCursor_.hotH = tb.customCursor_.hotH;
+        tb.colorCursor_.rgba.fill(0u);
+
+        uint32_t pmOff  = tb.mem_.read32(p + 2u);
+        uint32_t datOff = tb.mem_.read32(p + 6u);
+        uint32_t pmAddr = (pmOff < sz && pmOff + 50u <= sz) ? (p + pmOff) : tb.mem_.derefHandle(pmOff);
+        uint32_t datAddr = (datOff < sz) ? (p + datOff) : tb.mem_.derefHandle(datOff);
+        if (pmAddr && datAddr) {
+            int rb = static_cast<int>(tb.mem_.read16(pmAddr + 4u) & 0x3FFFu);
+            int pSize = static_cast<int>(tb.mem_.read16(pmAddr + 32u));
+            uint32_t ctOff = tb.mem_.read32(pmAddr + 42u);
+            uint32_t ctAddr = (ctOff < sz && ctOff + 8u <= sz) ? (p + ctOff) : tb.mem_.derefHandle(ctOff);
+            std::array<uint32_t, 256> pal{};
+            for (int i = 0; i < 256; ++i) pal[i] = 0xFF000000u;
+            if (ctAddr) {
+                int ctSize = static_cast<int>(tb.mem_.read16(ctAddr + 6u));
+                for (int i = 0; i <= std::min(ctSize, 255); ++i) {
+                    uint32_t e = ctAddr + 8u + static_cast<uint32_t>(i * 8);
+                    uint16_t idx = tb.mem_.read16(e + 0u) & 0xFFu;
+                    uint8_t cr = static_cast<uint8_t>(tb.mem_.read16(e + 2u) >> 8);
+                    uint8_t cg = static_cast<uint8_t>(tb.mem_.read16(e + 4u) >> 8);
+                    uint8_t cb = static_cast<uint8_t>(tb.mem_.read16(e + 6u) >> 8);
+                    pal[idx] = 0xFF000000u | (static_cast<uint32_t>(cr) << 16) |
+                               (static_cast<uint32_t>(cg) << 8) | cb;
+                }
+            }
+            bool anyColor = false;
+            if (rb > 0 && (pSize == 1 || pSize == 2 || pSize == 4 || pSize == 8)) {
+                int ppb = 8 / pSize;
+                uint32_t pmask = (1u << pSize) - 1u;
+                for (int y = 0; y < 16; ++y) {
+                    uint16_t mRow = tb.customCursor_.mask[y];
+                    uint16_t dRow = tb.customCursor_.data[y];
+                    for (int x = 0; x < 16; ++x) {
+                        uint16_t bit = static_cast<uint16_t>(0x8000u >> x);
+                        if (((mRow | dRow) & bit) == 0u) continue;
+                        uint8_t b = tb.mem_.read8(datAddr + static_cast<uint32_t>(y * rb + x / ppb));
+                        int shift = (ppb - 1 - (x % ppb)) * pSize;
+                        uint8_t idx = static_cast<uint8_t>((b >> shift) & pmask);
+                        tb.colorCursor_.rgba[static_cast<size_t>(y * 16 + x)] = pal[idx];
+                        anyColor = true;
+                    }
+                }
+            }
+            tb.hasColorCursor_ = anyColor;
+        } else {
+            tb.hasColorCursor_ = false;
+        }
+    });
+    reg("DisposeCCursor", [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
+    reg("DisposCCursor", handlerTable_["DisposeCCursor"]);
     reg("GetCursor", [](PPCToolbox& tb) {
         tb.sysResErrClear_ = false;
         int16_t id = tb.argI16(0);
@@ -4170,8 +4368,250 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         if (type == fourCC("TEXT") && src && len > 0) {
             tb.scrapText_.resize(static_cast<size_t>(len));
             tb.mem_.readBytes(src, &tb.scrapText_[0], static_cast<uint32_t>(len));
+            ++tb.scrapCount_;
+            if (tb.onSetClipboard) tb.onSetClipboard(tb.scrapText_);
         }
         tb.retI32(0);
+    });
+    reg("GetScrap",    [](PPCToolbox& tb) {
+        uint32_t hDest = tb.argU32(0); uint32_t type = tb.argU32(1); uint32_t offsetPtr = tb.argU32(2);
+        if (type != fourCC("TEXT")) { tb.retI32(-102); return; }
+        std::string txt = tb.scrapText_;
+        if (tb.onGetClipboard) {
+            std::string host = tb.onGetClipboard();
+            if (!host.empty()) txt = host;
+        }
+        if (offsetPtr) tb.mem_.write32(offsetPtr, 0u);
+        if (hDest) {
+            tb.mem_.setHandleSize(hDest, static_cast<uint32_t>(txt.size()));
+            if (!txt.empty()) {
+                tb.mem_.writeBytes(tb.mem_.derefHandle(hDest), txt.data(), static_cast<uint32_t>(txt.size()));
+            }
+        }
+        tb.retI32(static_cast<int32_t>(txt.size()));
+    });
+    reg("InfoScrap",   [](PPCToolbox& tb) {
+        if (!tb.scrapInfoPtr_) tb.scrapInfoPtr_ = tb.mem_.newPtr(16u, true);
+        if (tb.scrapInfoPtr_) {
+            tb.mem_.write32(tb.scrapInfoPtr_ + 0u, static_cast<uint32_t>(tb.scrapText_.size()));
+            tb.mem_.write16(tb.scrapInfoPtr_ + 8u, static_cast<uint16_t>(tb.scrapCount_));
+            tb.mem_.write16(tb.scrapInfoPtr_ + 10u, 1u);
+        }
+        tb.retU32(tb.scrapInfoPtr_);
+    });
+
+    // =========================================================================
+    // Native PowerPC MacWeb Browser Engine CFM Imports (WebEngine bridge!)
+    // =========================================================================
+    reg("WebNav", [](PPCToolbox& tb) {
+        if (!tb.web_) return;
+        std::string url = tb.readCString(tb.argU32(0), 2048);
+        if (url == "@back")          tb.web_->goBack();
+        else if (url == "@forward")  tb.web_->goForward();
+        else if (url == "@home")     tb.web_->goHome();
+        else if (url == "@reload")   tb.web_->reload();
+        else if (!url.empty())       tb.web_->navigate(url);
+        tb.webNeedsRepaint_ = true;
+    });
+    reg("WebRender", [](PPCToolbox& tb) {
+        if (!tb.web_) return;
+        uint32_t winPtr = tb.argU32(0);
+        uint32_t vpPtr  = tb.argU32(1);
+        bool hasSb      = tb.argI32(2) != 0;
+        if (!vpPtr) return;
+        tb.web_->poll();
+        uint32_t targetPort = winPtr ? winPtr : tb.currentPort_;
+        if (targetPort) tb.cqd_.syncQuickDrawFromPort(targetPort);
+        MacRect vp = tb.mem_.readRect(vpPtr);
+        tb.webLastViewport_     = vp;
+        tb.webLastWindowPtr_    = targetPort;
+        tb.webLastHasScrollbar_ = hasSb;
+        tb.webHasRendered_      = true;
+        tb.webNeedsRepaint_     = false;
+        tb.web_->render(vp, hasSb);
+        tb.webLastUrl_          = tb.web_->currentUrl();
+        tb.webLastHtmlHash_     = std::hash<std::string>{}(tb.web_->pageHtml());
+        tb.webLastScrollY_      = tb.web_->scrollY();
+        tb.mem_.markDisplayDirty();
+        if (tb.mem_.indexedColorMode()) tb.mem_.markVramDirty();
+    });
+    reg("WebClick", [](PPCToolbox& tb) {
+        if (!tb.web_) { tb.retI32(0); return; }
+        int32_t lx     = tb.argI32(0);
+        int32_t ly     = tb.argI32(1);
+        uint32_t vpPtr = tb.argU32(2);
+        int32_t flags  = tb.argI32(3);
+        if (!vpPtr) { tb.retI32(0); return; }
+        MacRect vp = tb.mem_.readRect(vpPtr);
+        tb.webLastViewport_ = vp;
+        if (!vp.contains(static_cast<int16_t>(lx), static_cast<int16_t>(ly))) {
+            tb.retI32(0);
+            return;
+        }
+        int vx = lx - vp.left;
+        int vy = ly - vp.top;
+        bool hasSb = tb.webLastHasScrollbar_;
+        bool isDbl = ((flags & 1) != 0) || tb.lastClickWasDouble_;
+        bool handled = false;
+        if (isDbl && (!hasSb || vx < vp.width() - 16)) {
+            handled = tb.web_->beginTextSelection(vx, vy, vp, hasSb, /*doubleClick=*/true);
+        } else {
+            handled = tb.web_->handleClick(vx, vy, vp, hasSb);
+            if (!handled) {
+                tb.web_->beginTextSelection(vx, vy, vp, hasSb, /*doubleClick=*/false);
+            }
+        }
+        tb.webNeedsRepaint_ = true;
+        tb.retI32(handled ? 1 : 0);
+    });
+    reg("WebKey", [](PPCToolbox& tb) {
+        if (!tb.web_) { tb.retI32(0); return; }
+        uint8_t ch   = static_cast<uint8_t>(tb.argU32(0) & 0xFFu);
+        uint16_t mod = static_cast<uint16_t>(tb.argU32(1) & 0xFFFFu);
+        bool cmd     = (mod & 0x0100u) != 0u;
+        bool shift   = (mod & 0x0200u) != 0u;
+        if (cmd) {
+            if (ch == 'a' || ch == 'A') {
+                tb.web_->selectAllText();
+                tb.webNeedsRepaint_ = true;
+                tb.retI32(1);
+                return;
+            }
+            if (ch == 'c' || ch == 'C') {
+                std::string sel = tb.web_->hasTextSelection() ? tb.web_->selectedText()
+                                                              : tb.web_->copyFocusedInput();
+                if (!sel.empty()) {
+                    tb.scrapText_ = sel;
+                    ++tb.scrapCount_;
+                    if (tb.onSetClipboard) tb.onSetClipboard(sel);
+                }
+                tb.retI32(1);
+                return;
+            }
+            if (ch == 'x' || ch == 'X') {
+                std::string cut = tb.web_->hasFocusedInput() ? tb.web_->cutFocusedInput()
+                                                             : tb.web_->selectedText();
+                if (!cut.empty()) {
+                    tb.scrapText_ = cut;
+                    ++tb.scrapCount_;
+                    if (tb.onSetClipboard) tb.onSetClipboard(cut);
+                }
+                tb.webNeedsRepaint_ = true;
+                tb.retI32(1);
+                return;
+            }
+            if (ch == 'v' || ch == 'V') {
+                if (tb.web_->hasFocusedInput()) {
+                    std::string clip = tb.onGetClipboard ? tb.onGetClipboard() : tb.scrapText_;
+                    if (clip.empty()) clip = tb.scrapText_;
+                    if (!clip.empty()) {
+                        tb.web_->pasteIntoFocusedInput(clip);
+                        tb.webNeedsRepaint_ = true;
+                    }
+                    tb.retI32(1);
+                    return;
+                }
+            }
+        }
+        if (tb.web_->hasFocusedInput()) {
+            bool used = tb.web_->handleKeyDown(ch, shift, cmd);
+            if (used) tb.webNeedsRepaint_ = true;
+            tb.retI32(used ? 1 : 0);
+            return;
+        }
+        tb.retI32(0);
+    });
+    reg("WebPoll", [](PPCToolbox& tb) {
+        if (!tb.web_) { tb.retI32(0); return; }
+        bool dirty = tb.web_->poll() || tb.webNeedsRepaint_;
+        tb.webNeedsRepaint_ = false;
+        tb.retI32(dirty ? 1 : 0);
+    });
+    reg("WebScroll", [](PPCToolbox& tb) {
+        if (!tb.web_) return;
+        tb.web_->scrollBy(tb.argI32(0));
+        tb.webNeedsRepaint_ = true;
+    });
+    reg("WebBack",     [](PPCToolbox& tb) { if (tb.web_) { tb.web_->goBack();    tb.webNeedsRepaint_ = true; } });
+    reg("WebFwd",      [](PPCToolbox& tb) { if (tb.web_) { tb.web_->goForward(); tb.webNeedsRepaint_ = true; } });
+    reg("WebReload",   [](PPCToolbox& tb) { if (tb.web_) { tb.web_->reload();    tb.webNeedsRepaint_ = true; } });
+    reg("WebHome",     [](PPCToolbox& tb) { if (tb.web_) { tb.web_->goHome();    tb.webNeedsRepaint_ = true; } });
+    reg("WebToggleJS", [](PPCToolbox& tb) {
+        if (!tb.web_) return;
+        tb.web_->setJsEnabled(!tb.web_->jsEnabled());
+        tb.web_->reload();
+        tb.webNeedsRepaint_ = true;
+    });
+    reg("WebGetUrl", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0);
+        int32_t maxLen = tb.argI32(1);
+        std::string u = tb.web_ ? tb.web_->currentUrl() : "";
+        if (dst && maxLen > 0) tb.writeCString(dst, u, static_cast<size_t>(maxLen));
+        tb.retI32(static_cast<int32_t>(u.size()));
+    });
+    reg("WebGetUrlP", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0);
+        std::string u = tb.web_ ? tb.web_->currentUrl() : "";
+        if (dst) tb.mem_.writePString(dst, u, 200);
+        tb.retI32(static_cast<int32_t>(std::min<size_t>(u.size(), 200)));
+    });
+    reg("WebGetStatus", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0);
+        int32_t maxLen = tb.argI32(1);
+        std::string s;
+        if (tb.web_) {
+            if (!tb.web_->hoveredUrl().empty()) {
+                s = "Link: " + tb.web_->hoveredUrl();
+            } else if (tb.web_->hasTextSelection()) {
+                std::string sel = tb.web_->selectedText();
+                s = "Selected " + std::to_string(sel.size()) + " chars (Cmd+C to copy)";
+            } else {
+                s = tb.web_->statusText();
+            }
+        }
+        if (dst && maxLen > 0) tb.writeCString(dst, s, static_cast<size_t>(maxLen));
+        tb.retI32(static_cast<int32_t>(s.size()));
+    });
+    reg("WebGetStatusP", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0);
+        std::string s;
+        if (tb.web_) {
+            if (!tb.web_->hoveredUrl().empty()) {
+                s = "Link: " + tb.web_->hoveredUrl();
+            } else if (tb.web_->hasTextSelection()) {
+                std::string sel = tb.web_->selectedText();
+                s = "Selected " + std::to_string(sel.size()) + " chars (Cmd+C to copy)";
+            } else {
+                s = tb.web_->statusText();
+            }
+        }
+        if (dst) tb.mem_.writePString(dst, s, 200);
+        tb.retI32(static_cast<int32_t>(std::min<size_t>(s.size(), 200)));
+    });
+    reg("WebCopy", [](PPCToolbox& tb) {
+        if (!tb.web_) { tb.retI32(0); return; }
+        uint32_t dst   = tb.argU32(0);
+        int32_t maxLen = tb.argI32(1);
+        std::string txt = tb.web_->hasTextSelection() ? tb.web_->selectedText()
+                                                      : tb.web_->copyFocusedInput();
+        if (!txt.empty()) {
+            tb.scrapText_ = txt;
+            ++tb.scrapCount_;
+            if (tb.onSetClipboard) tb.onSetClipboard(txt);
+        }
+        if (dst && maxLen > 0) tb.writeCString(dst, txt, static_cast<size_t>(maxLen));
+        tb.retI32(static_cast<int32_t>(txt.size()));
+    });
+    reg("WebSelectAll", [](PPCToolbox& tb) {
+        if (!tb.web_) return;
+        tb.web_->selectAllText();
+        tb.webNeedsRepaint_ = true;
+    });
+    reg("WebSetUrlFocus", [](PPCToolbox& tb) {
+        tb.webUrlBarFocused_ = (tb.argI32(0) != 0);
+        if (tb.webUrlBarFocused_ && tb.web_) {
+            tb.web_->blurFocusedInput();
+        }
     });
     // Printing Manager (no-op stubs returning clean status)
     reg("PrOpen",       [](PPCToolbox&) {});
@@ -6688,6 +7128,784 @@ void PPCToolbox::registerMixedModeHandlers() {
         uint32_t a[2] = {tb.argU32(0), tb.argU32(1)};
         if (tvec) tb.cpu_.callTVector(tvec, a, 2u);
     });
+}
+
+// =========================================================================
+// Built-in Native 32-bit Big-Endian PowerPC PEF/CFM MacWeb (PPC) Browser!
+// =========================================================================
+namespace {
+
+inline void pushPEFBE16(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+inline void pushPEFBE32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+// Minimal 32-bit Big-Endian PowerPC Assembler with symbolic forward/backward branches
+struct PPCAsm {
+    std::vector<uint32_t> code;
+    std::unordered_map<std::string, size_t> labels;
+    struct Fixup { size_t idx; std::string target; bool isCond; uint32_t bo; uint32_t bi; };
+    std::vector<Fixup> fixups;
+
+    void emit(uint32_t w) { code.push_back(w); }
+    void label(const std::string& name) { labels[name] = code.size(); }
+
+    void addi(uint32_t d, uint32_t a, int16_t simm)  { emit((14u << 26) | (d << 21) | (a << 16) | (static_cast<uint16_t>(simm))); }
+    void li(uint32_t d, int16_t v)                   { addi(d, 0, v); }
+    void ori(uint32_t a, uint32_t s, uint16_t uimm)  { emit((24u << 26) | (s << 21) | (a << 16) | uimm); }
+    void andi_(uint32_t a, uint32_t s, uint16_t m)   { emit((28u << 26) | (s << 21) | (a << 16) | m); }
+    void mr(uint32_t a, uint32_t s)                  { emit((31u << 26) | (s << 21) | (a << 16) | (s << 11) | (444u << 1)); }
+    void subf(uint32_t d, uint32_t a, uint32_t b)    { emit((31u << 26) | (d << 21) | (a << 16) | (b << 11) | (40u << 1)); }
+    void srwi16(uint32_t a, uint32_t s)              { emit((21u << 26) | (s << 21) | (a << 16) | (16u << 11) | (16u << 6) | (31u << 1)); }
+    void lwz(uint32_t d, int16_t off, uint32_t a)    { emit((32u << 26) | (d << 21) | (a << 16) | static_cast<uint16_t>(off)); }
+    void lbz(uint32_t d, int16_t off, uint32_t a)    { emit((34u << 26) | (d << 21) | (a << 16) | static_cast<uint16_t>(off)); }
+    void lhz(uint32_t d, int16_t off, uint32_t a)    { emit((40u << 26) | (d << 21) | (a << 16) | static_cast<uint16_t>(off)); }
+    void lha(uint32_t d, int16_t off, uint32_t a)    { emit((42u << 26) | (d << 21) | (a << 16) | static_cast<uint16_t>(off)); }
+    void stw(uint32_t s, int16_t off, uint32_t a)    { emit((36u << 26) | (s << 21) | (a << 16) | static_cast<uint16_t>(off)); }
+    void stwu(uint32_t s, int16_t off, uint32_t a)   { emit((37u << 26) | (s << 21) | (a << 16) | static_cast<uint16_t>(off)); }
+    void stb(uint32_t s, int16_t off, uint32_t a)    { emit((38u << 26) | (s << 21) | (a << 16) | static_cast<uint16_t>(off)); }
+    void stbx(uint32_t s, uint32_t a, uint32_t b)    { emit((31u << 26) | (s << 21) | (a << 16) | (b << 11) | (215u << 1)); }
+    void cmpwi(uint32_t a, int16_t simm)             { emit((11u << 26) | (a << 16) | static_cast<uint16_t>(simm)); }
+    void cmpw(uint32_t a, uint32_t b)                { emit((31u << 26) | (a << 16) | (b << 11)); }
+    void mflr(uint32_t d)                            { emit((31u << 26) | (d << 21) | (8u << 16) | (339u << 1)); }
+    void mtctr(uint32_t s)                           { emit((31u << 26) | (s << 21) | (9u << 16) | (467u << 1)); }
+    void bctrl()                                     { emit(0x4E800421u); }
+    void blr()                                       { emit(0x4E800020u); }
+
+    void b(const std::string& t)   { fixups.push_back({code.size(), t, false, 0, 0}); emit(0x60000000u); }
+    void beq(const std::string& t) { fixups.push_back({code.size(), t, true, 12, 2}); emit(0x60000000u); }
+    void bne(const std::string& t) { fixups.push_back({code.size(), t, true,  4, 2}); emit(0x60000000u); }
+    void blt(const std::string& t) { fixups.push_back({code.size(), t, true, 12, 0}); emit(0x60000000u); }
+    void bge(const std::string& t) { fixups.push_back({code.size(), t, true,  4, 0}); emit(0x60000000u); }
+    void bgt(const std::string& t) { fixups.push_back({code.size(), t, true, 12, 1}); emit(0x60000000u); }
+    void ble(const std::string& t) { fixups.push_back({code.size(), t, true,  4, 1}); emit(0x60000000u); }
+
+    // Genuine Apple CFM TVector call through RTOC (r2) slot offset
+    void callTVector(int16_t tocOff) {
+        lwz(12, tocOff, 2);
+        lwz(0, 0, 12);
+        mtctr(0);
+        stw(2, 20, 1);
+        lwz(2, 4, 12);
+        bctrl();
+        lwz(2, 20, 1);
+    }
+
+    bool resolve() {
+        for (const auto& f : fixups) {
+            auto it = labels.find(f.target);
+            if (it == labels.end()) return false;
+            int32_t delta = (static_cast<int32_t>(it->second) - static_cast<int32_t>(f.idx)) * 4;
+            if (!f.isCond) {
+                code[f.idx] = (18u << 26) | (static_cast<uint32_t>(delta) & 0x03FFFFFCu);
+            } else {
+                code[f.idx] = (16u << 26) | (f.bo << 21) | (f.bi << 16) | (static_cast<uint32_t>(delta) & 0xFFFCu);
+            }
+        }
+        return true;
+    }
+};
+
+} // namespace
+
+bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc) {
+    // 1. Declare all InterfaceLib CFM imports (TOC slots start at RTOC + 8)
+    struct Imp { const char* name; uint8_t cls; };
+    const std::vector<Imp> imps = {
+        {"InitGraf",       kPEFTVectorSymbol}, // 0
+        {"InitFonts",      kPEFTVectorSymbol}, // 1
+        {"InitWindows",    kPEFTVectorSymbol}, // 2
+        {"InitMenus",      kPEFTVectorSymbol}, // 3
+        {"InitCursor",     kPEFTVectorSymbol}, // 4
+        {"NewMenu",        kPEFTVectorSymbol}, // 5
+        {"AppendMenu",     kPEFTVectorSymbol}, // 6
+        {"InsertMenu",     kPEFTVectorSymbol}, // 7
+        {"DrawMenuBar",    kPEFTVectorSymbol}, // 8
+        {"MenuSelect",     kPEFTVectorSymbol}, // 9
+        {"MenuKey",        kPEFTVectorSymbol}, // 10
+        {"HiliteMenu",     kPEFTVectorSymbol}, // 11
+        {"NewCWindow",     kPEFTVectorSymbol}, // 12
+        {"SetPort",        kPEFTVectorSymbol}, // 13
+        {"SetRect",        kPEFTVectorSymbol}, // 14
+        {"EraseRect",      kPEFTVectorSymbol}, // 15
+        {"FrameRect",      kPEFTVectorSymbol}, // 16
+        {"FrameRoundRect", kPEFTVectorSymbol}, // 17
+        {"MoveTo",         kPEFTVectorSymbol}, // 18
+        {"LineTo",         kPEFTVectorSymbol}, // 19
+        {"TextFont",       kPEFTVectorSymbol}, // 20
+        {"TextSize",       kPEFTVectorSymbol}, // 21
+        {"DrawString",     kPEFTVectorSymbol}, // 22
+        {"DrawGrowIcon",   kPEFTVectorSymbol}, // 23
+        {"WaitNextEvent",  kPEFTVectorSymbol}, // 24
+        {"BeginUpdate",    kPEFTVectorSymbol}, // 25
+        {"EndUpdate",      kPEFTVectorSymbol}, // 26
+        {"FindWindow",     kPEFTVectorSymbol}, // 27
+        {"GlobalToLocal",  kPEFTVectorSymbol}, // 28
+        {"DragWindow",     kPEFTVectorSymbol}, // 29
+        {"GrowWindow",     kPEFTVectorSymbol}, // 30
+        {"SizeWindow",     kPEFTVectorSymbol}, // 31
+        {"TrackGoAway",    kPEFTVectorSymbol}, // 32
+        {"TrackBox",       kPEFTVectorSymbol}, // 33
+        {"ZoomWindow",     kPEFTVectorSymbol}, // 34
+        {"ExitToShell",    kPEFTVectorSymbol}, // 35
+        {"WebNav",         kPEFTVectorSymbol}, // 36
+        {"WebRender",      kPEFTVectorSymbol}, // 37
+        {"WebClick",       kPEFTVectorSymbol}, // 38
+        {"WebKey",         kPEFTVectorSymbol}, // 39
+        {"WebPoll",        kPEFTVectorSymbol}, // 40
+        {"WebScroll",      kPEFTVectorSymbol}, // 41
+        {"WebBack",        kPEFTVectorSymbol}, // 42
+        {"WebFwd",         kPEFTVectorSymbol}, // 43
+        {"WebReload",      kPEFTVectorSymbol}, // 44
+        {"WebHome",        kPEFTVectorSymbol}, // 45
+        {"WebToggleJS",    kPEFTVectorSymbol}, // 46
+        {"WebGetUrlP",     kPEFTVectorSymbol}, // 47
+        {"WebGetStatusP",  kPEFTVectorSymbol}, // 48
+        {"WebCopy",        kPEFTVectorSymbol}, // 49
+        {"WebSelectAll",   kPEFTVectorSymbol}, // 50
+        {"WebSetUrlFocus", kPEFTVectorSymbol}, // 51
+        {"qd",             kPEFDataSymbol},    // 52
+    };
+    auto impOff = [](int idx) -> int16_t { return static_cast<int16_t>(8 + idx * 4); };
+
+    // 2. Build Data Section (RTOC = section 1 base)
+    //   [0..7]:     Main TVector {code=0, toc=0}
+    //   [8..219]:   53 import slots (53 * 4 = 212 B)
+    //   [256..271]: EventRecord (16 B)
+    //   [272..279]: scratch Rect (8 B)
+    //   [280..283]: scratch Point (4 B)
+    //   [284..287]: hitWin ptr (4 B)
+    //   [288..295]: bBox Rect (8 B)
+    //   [300..555]: urlBuf (256 B Pascal string)
+    //   [560..815]: statusBuf (256 B Pascal string)
+    //   [820..]:    Constant Pascal & C strings
+    constexpr int16_t kEvtOff    = 256;
+    constexpr int16_t kRectOff   = 272;
+    constexpr int16_t kPtOff     = 280;
+    constexpr int16_t kHitWinOff = 284;
+    constexpr int16_t kBBoxOff   = 288;
+    constexpr int16_t kUrlBufOff = 300;
+    constexpr int16_t kStBufOff  = 560;
+
+    std::vector<uint8_t> data(820, 0);
+    auto addPStr = [&](const std::string& s) -> int16_t {
+        int16_t off = static_cast<int16_t>(data.size());
+        size_t n = std::min<size_t>(s.size(), 255);
+        data.push_back(static_cast<uint8_t>(n));
+        data.insert(data.end(), s.begin(), s.begin() + static_cast<ptrdiff_t>(n));
+        data.push_back(0); // also NUL-terminated for safety
+        while (data.size() & 3u) data.push_back(0);
+        return off;
+    };
+    auto addCStr = [&](const std::string& s) -> int16_t {
+        int16_t off = static_cast<int16_t>(data.size());
+        data.insert(data.end(), s.begin(), s.end());
+        data.push_back(0);
+        while (data.size() & 3u) data.push_back(0);
+        return off;
+    };
+
+    int16_t sWinTitle   = addPStr("MacWeb (PowerPC Native - CFM/PEF)");
+    int16_t sMApple     = addPStr("\x14");
+    int16_t sMAppleIt   = addPStr("About MacWeb (PPC)...");
+    int16_t sMFile      = addPStr("File");
+    int16_t sMFileIt    = addPStr("Home/H;Reload/R;MacRepo/M;-;Quit/Q");
+    int16_t sMEdit      = addPStr("Edit");
+    int16_t sMEditIt    = addPStr("Copy/C;Select All/A");
+    int16_t sMGo        = addPStr("Go");
+    int16_t sMGoIt      = addPStr("Back/[;Forward/];JS Test/T;Console/D;Toggle JS/J");
+
+    int16_t sBBack      = addPStr("<Back");
+    int16_t sBFwd       = addPStr("Fwd>");
+    int16_t sBHome      = addPStr("Home");
+    int16_t sBRepo      = addPStr("MacRepo");
+    int16_t sBJs        = addPStr("JSTest");
+    int16_t sBTog       = addPStr("JS+/-");
+    int16_t sBCopy      = addPStr("Copy");
+    int16_t sBUp        = addPStr("Up");
+    int16_t sBDn        = addPStr("Dn");
+
+    int16_t cHomeUrl    = addCStr("about:home");
+    int16_t cRepoUrl    = addCStr("https://www.macintoshrepository.org/");
+    int16_t cJsUrl      = addCStr("about:jstest");
+    int16_t cConUrl     = addCStr("about:console");
+
+    // 3. Emit genuine 32-bit Big-Endian PowerPC machine instructions
+    //    Register map (non-volatile):
+    //      r20 = winPtr, r21 = winW, r22 = winH, r23 = qdBase,
+    //      r24 = urlFocused (0/1), r25 = urlLen, r26 = screenW, r27 = screenH
+    PPCAsm a;
+    a.mflr(0);
+    a.stw(0, 8, 1);
+    a.stwu(1, -128, 1);
+
+    // Load qdBase -> InitGraf(&qd.thePort), InitFonts, InitWindows, InitMenus, InitCursor
+    a.lwz(23, impOff(52), 2);
+    a.addi(3, 23, 202);
+    a.callTVector(impOff(0)); // InitGraf
+    a.callTVector(impOff(1)); // InitFonts
+    a.callTVector(impOff(2)); // InitWindows
+    a.callTVector(impOff(3)); // InitMenus
+    a.callTVector(impOff(4)); // InitCursor
+
+    // Build Menu Bar: Apple (128), File (129), Edit (130), Go (131)
+    auto addMenu = [&](int16_t id, int16_t titleOff, int16_t itemsOff) {
+        a.li(3, id); a.addi(4, 2, titleOff); a.callTVector(impOff(5)); // NewMenu -> r3
+        a.mr(28, 3);
+        a.addi(4, 2, itemsOff); a.callTVector(impOff(6));             // AppendMenu
+        a.mr(3, 28); a.li(4, 0); a.callTVector(impOff(7));            // InsertMenu
+    };
+    addMenu(128, sMApple, sMAppleIt);
+    addMenu(129, sMFile,  sMFileIt);
+    addMenu(130, sMEdit,  sMEditIt);
+    addMenu(131, sMGo,    sMGoIt);
+    a.callTVector(impOff(8)); // DrawMenuBar
+
+    // Read screen dimensions from qd.screenBits.bounds (+86 top, +88 left, +90 bottom, +92 right)
+    a.lha(27, 90, 23); // screenH
+    a.lha(26, 92, 23); // screenW
+
+    // Create zoomable + growable document window (procID = 8 = zoomDocProc):
+    //   bounds = {left=16, top=42, right=screenW-16, bottom=screenH-12}
+    a.addi(3, 2, kRectOff);
+    a.li(4, 16);
+    a.li(5, 42);
+    a.addi(6, 26, -16);
+    a.addi(7, 27, -12);
+    a.callTVector(impOff(14)); // SetRect
+
+    a.li(3, 0);
+    a.addi(4, 2, kRectOff);
+    a.addi(5, 2, sWinTitle);
+    a.li(6, 1);
+    a.li(7, 8);  // zoomDocProc (supports Drag + Grow + Zoom + GoAway!)
+    a.li(8, -1); // frontmost
+    a.li(9, 1);  // goAway
+    a.li(10, 0);
+    a.callTVector(impOff(12)); // NewCWindow -> r3 = winPtr
+    a.mr(20, 3);
+    a.callTVector(impOff(13)); // SetPort(winPtr)
+
+    a.addi(21, 26, -32); // winW = screenW - 32
+    a.addi(22, 27, -54); // winH = screenH - 54
+    a.li(24, 0);         // urlFocused = 0
+    a.li(25, 0);         // urlLen = 0
+
+    // Navigate to about:home initially
+    a.addi(3, 2, cHomeUrl);
+    a.callTVector(impOff(36)); // WebNav("about:home")
+
+    // =========================================================================
+    // REDRAW ROUTINE
+    // =========================================================================
+    a.label("redraw");
+    a.mr(3, 20);
+    a.callTVector(impOff(13)); // SetPort(winPtr)
+
+    // Render LiteHTML + QuickJS + Selection + Scrollbar into viewport (2, 43, winW - 1, winH - 16)
+    a.addi(3, 2, kRectOff); a.li(4, 2); a.li(5, 43); a.addi(6, 21, -1); a.addi(7, 22, -16);
+    a.callTVector(impOff(14));
+    a.mr(3, 20); a.addi(4, 2, kRectOff); a.li(5, 1);
+    a.callTVector(impOff(37)); // WebRender(winPtr, &vpRect, 1)
+
+    // Status bar (0, winH - 16, winW - 16, winH) — aligned pixel-for-pixel with DrawGrowIcon!
+    a.li(3, 3); a.callTVector(impOff(20)); // TextFont(Geneva)
+    a.li(3, 12); a.callTVector(impOff(21));
+    a.addi(3, 2, kRectOff); a.li(4, 0); a.addi(5, 22, -16); a.addi(6, 21, -16); a.mr(7, 22);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kRectOff); a.callTVector(impOff(15)); // EraseRect
+    a.addi(3, 2, kStBufOff); a.callTVector(impOff(48)); // WebGetStatusP
+    a.li(3, 6); a.addi(4, 22, -4); a.callTVector(impOff(18));
+    a.addi(3, 2, kStBufOff); a.callTVector(impOff(22)); // DrawString
+
+    // Classic bottom-right 16x16 Grow Box + aligned status/scrollbar dividers!
+    a.mr(3, 20);
+    a.callTVector(impOff(23)); // DrawGrowIcon(winPtr)
+
+    // Erase & paint edge-to-edge top toolbar area (0, 0, winW, 42) cleanly over top of divider
+    a.addi(3, 2, kRectOff); a.li(4, 0); a.li(5, 0); a.mr(6, 21); a.li(7, 42);
+    a.callTVector(impOff(14)); // SetRect
+    a.addi(3, 2, kRectOff);
+    a.callTVector(impOff(15)); // EraseRect
+
+    // Toolbar buttons (y=3..20) in Geneva
+    struct TBtn { int16_t l, r, lblOff; };
+    const TBtn tbtns[9] = {
+        {  4,  44, sBBack},
+        { 48,  84, sBFwd},
+        { 88, 130, sBHome},
+        {134, 198, sBRepo},
+        {202, 254, sBJs},
+        {258, 304, sBTog},
+        {308, 348, sBCopy},
+        {352, 382, sBUp},
+        {386, 416, sBDn},
+    };
+    for (const auto& b : tbtns) {
+        a.addi(3, 2, kRectOff); a.li(4, b.l); a.li(5, 3); a.li(6, b.r); a.li(7, 20);
+        a.callTVector(impOff(14)); // SetRect
+        a.addi(3, 2, kRectOff); a.li(4, 6); a.li(5, 6);
+        a.callTVector(impOff(17)); // FrameRoundRect
+        a.li(3, static_cast<int16_t>(b.l + 5)); a.li(4, 15);
+        a.callTVector(impOff(18)); // MoveTo
+        a.addi(3, 2, b.lblOff);
+        a.callTVector(impOff(22)); // DrawString
+    }
+
+    // URL Box (4, 23, winW - 4, 39)
+    a.addi(3, 2, kRectOff); a.li(4, 4); a.li(5, 23); a.addi(6, 21, -4); a.li(7, 39);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kRectOff);
+    a.callTVector(impOff(16)); // FrameRect
+    // If urlFocused == 0, fetch live URL into urlBuf via WebGetUrlP(&urlBuf)
+    a.cmpwi(24, 0);
+    a.bne("draw_url_str");
+    a.addi(3, 2, kUrlBufOff);
+    a.callTVector(impOff(47)); // WebGetUrlP
+    a.label("draw_url_str");
+    a.li(3, 8); a.li(4, 34); a.callTVector(impOff(18)); // MoveTo
+    a.addi(3, 2, kUrlBufOff);
+    a.callTVector(impOff(22)); // DrawString
+
+    // Toolbar bottom divider line (0, 42) -> (winW, 42)
+    a.li(3, 0); a.li(4, 42); a.callTVector(impOff(18));
+    a.mr(3, 21); a.li(4, 42); a.callTVector(impOff(19));
+
+    // =========================================================================
+    // MAIN EVENT LOOP
+    // =========================================================================
+    a.label("ev_loop");
+    a.li(3, -1);                  // everyEvent (0xFFFF)
+    a.addi(4, 2, kEvtOff);        // &evt
+    a.li(5, 1);                   // sleep = 1 tick
+    a.li(6, 0);                   // mouseRgn = nil
+    a.callTVector(impOff(24));    // WaitNextEvent
+    a.cmpwi(3, 0);
+    a.beq("check_poll");
+
+    a.lhz(28, kEvtOff + 0, 2);    // evt.what
+    a.cmpwi(28, 1); a.beq("ev_mousedown");
+    a.cmpwi(28, 3); a.beq("ev_keydown");
+    a.cmpwi(28, 5); a.beq("ev_keydown"); // autoKey
+    a.cmpwi(28, 6); a.beq("ev_update");
+    a.b("check_poll");
+
+    // Live auto-refresh poll on idle!
+    a.label("check_poll");
+    a.callTVector(impOff(40)); // WebPoll()
+    a.cmpwi(3, 0);
+    a.bne("redraw");
+    a.b("ev_loop");
+
+    // updateEvt
+    a.label("ev_update");
+    a.mr(3, 20); a.callTVector(impOff(25)); // BeginUpdate
+    a.mr(3, 20); a.callTVector(impOff(26)); // EndUpdate
+    a.b("redraw");
+
+    // =========================================================================
+    // KEYBOARD HANDLING (MenuKey Cmd shortcuts, URL Bar editing, WebKey, Scroll)
+    // =========================================================================
+    a.label("ev_keydown");
+    a.lwz(28, kEvtOff + 2, 2);    // evt.message
+    a.andi_(28, 28, 0x00FFu);     // r28 = ascii
+    a.lhz(29, kEvtOff + 14, 2);   // r29 = modifiers
+
+    // Command key held? (0x0100)
+    a.andi_(3, 29, 0x0100u);
+    a.cmpwi(3, 0);
+    a.beq("key_no_cmd");
+    // Try MenuKey first (handles Cmd+C/A/Q/R/H/M/T/D/J/[/])!
+    a.mr(3, 28);
+    a.callTVector(impOff(10)); // MenuKey(ascii)
+    a.cmpwi(3, 0);
+    a.bne("dispatch_menu");
+    // Fallback to WebKey (Cmd+X/V/etc.)
+    a.mr(3, 28); a.mr(4, 29);
+    a.callTVector(impOff(39)); // WebKey(ascii, mods)
+    a.cmpwi(3, 0);
+    a.bne("redraw");
+    a.b("ev_loop");
+
+    a.label("key_no_cmd");
+    // URL Bar focused?
+    a.cmpwi(24, 0);
+    a.beq("key_not_url");
+    a.cmpwi(28, 13); a.beq("url_commit"); // Return
+    a.cmpwi(28, 3);  a.beq("url_commit"); // Enter
+    a.cmpwi(28, 27); a.beq("url_cancel"); // Escape
+    a.cmpwi(28, 8);  a.beq("url_bs");     // Backspace
+    a.cmpwi(28, 32); a.blt("ev_loop");
+    a.cmpwi(28, 126); a.bgt("ev_loop");
+    a.cmpwi(25, 195); a.bge("ev_loop");
+    // Append char to urlBuf[1 + urlLen], increment urlLen, store urlBuf[0]
+    a.addi(4, 2, static_cast<int16_t>(kUrlBufOff + 1));
+    a.stbx(28, 4, 25);
+    a.addi(25, 25, 1);
+    a.stb(25, kUrlBufOff, 2);
+    a.b("redraw");
+
+    a.label("url_bs");
+    a.cmpwi(25, 0); a.ble("ev_loop");
+    a.addi(25, 25, -1);
+    a.stb(25, kUrlBufOff, 2);
+    a.b("redraw");
+
+    a.label("url_cancel");
+    a.li(24, 0);
+    a.li(3, 0); a.callTVector(impOff(51)); // WebSetUrlFocus(0)
+    a.b("redraw");
+
+    a.label("url_commit");
+    a.li(24, 0);
+    a.li(3, 0); a.callTVector(impOff(51)); // WebSetUrlFocus(0)
+    // Null-terminate urlBuf[1 + urlLen] and call WebNav(&urlBuf[1])
+    a.addi(4, 2, static_cast<int16_t>(kUrlBufOff + 1));
+    a.li(5, 0);
+    a.stbx(5, 4, 25);
+    a.addi(3, 2, static_cast<int16_t>(kUrlBufOff + 1));
+    a.callTVector(impOff(36)); // WebNav
+    a.b("redraw");
+
+    a.label("key_not_url");
+    // Forward key to focused HTML <input>/<textarea> via WebKey first!
+    a.mr(3, 28); a.mr(4, 29);
+    a.callTVector(impOff(39)); // WebKey
+    a.cmpwi(3, 0);
+    a.bne("redraw");
+
+    // Browser navigation & scroll hotkeys
+    a.cmpwi(28, 'q'); a.beq("do_exit");
+    a.cmpwi(28, 'Q'); a.beq("do_exit");
+    a.cmpwi(28, 27);  a.beq("do_exit");
+    a.cmpwi(28, 31);  a.beq("key_down");
+    a.cmpwi(28, 30);  a.beq("key_up");
+    a.cmpwi(28, 12);  a.beq("key_pgdn");
+    a.cmpwi(28, ' '); a.beq("key_pgdn");
+    a.cmpwi(28, 11);  a.beq("key_pgup");
+    a.cmpwi(28, 1);   a.beq("key_top");
+    a.cmpwi(28, 4);   a.beq("key_end");
+    a.cmpwi(28, 'b'); a.beq("act_back");
+    a.cmpwi(28, 'h'); a.beq("act_home");
+    a.cmpwi(28, 'm'); a.beq("act_repo");
+    a.cmpwi(28, 'j'); a.beq("act_togjs");
+    a.b("ev_loop");
+
+    // =========================================================================
+    // MOUSE DOWN HANDLING
+    // =========================================================================
+    a.label("ev_mousedown");
+    a.lwz(3, kEvtOff + 10, 2); // evt.where
+    a.addi(4, 2, kHitWinOff);
+    a.callTVector(impOff(27)); // FindWindow -> r3 = partCode
+    a.mr(28, 3);
+    a.cmpwi(28, 1); a.beq("do_menu");   // inMenuBar
+    a.cmpwi(28, 6); a.beq("do_goaway"); // inGoAway
+    a.cmpwi(28, 4); a.beq("do_drag");   // inDrag
+    a.cmpwi(28, 5); a.beq("do_grow");   // inGrow
+    a.cmpwi(28, 7); a.beq("do_zoom");   // inZoomIn
+    a.cmpwi(28, 8); a.beq("do_zoom");   // inZoomOut
+    a.cmpwi(28, 3); a.bne("ev_loop");   // inContent
+
+    // Convert global click to local coords in scratch Point
+    a.mr(3, 20); a.callTVector(impOff(13)); // SetPort(winPtr)
+    a.lwz(3, kEvtOff + 10, 2);
+    a.stw(3, kPtOff, 2);
+    a.addi(3, 2, kPtOff);
+    a.callTVector(impOff(28)); // GlobalToLocal
+    a.lha(30, kPtOff + 0, 2);  // r30 = localY
+    a.lha(29, kPtOff + 2, 2);  // r29 = localX
+
+    // Toolbar row (localY < 22)?
+    a.cmpwi(30, 22);
+    a.bge("click_not_tb");
+    a.cmpwi(29, 46);  a.blt("act_back");
+    a.cmpwi(29, 86);  a.blt("act_fwd");
+    a.cmpwi(29, 132); a.blt("act_home");
+    a.cmpwi(29, 200); a.blt("act_repo");
+    a.cmpwi(29, 256); a.blt("act_jstest");
+    a.cmpwi(29, 306); a.blt("act_togjs");
+    a.cmpwi(29, 350); a.blt("act_copy");
+    a.cmpwi(29, 384); a.blt("key_up");
+    a.cmpwi(29, 418); a.blt("key_down");
+    a.b("ev_loop");
+
+    // URL Bar row (22 <= localY < 42)?
+    a.label("click_not_tb");
+    a.cmpwi(30, 42);
+    a.bge("click_viewport");
+    a.li(24, 1);
+    a.li(3, 1); a.callTVector(impOff(51)); // WebSetUrlFocus(1)
+    a.addi(3, 2, kUrlBufOff);
+    a.callTVector(impOff(47));             // WebGetUrlP(&urlBuf)
+    a.lbz(25, kUrlBufOff, 2);              // urlLen = urlBuf[0]
+    a.b("redraw");
+
+    // Web Viewport click / text selection / scrollbar drag!
+    a.label("click_viewport");
+    a.cmpwi(24, 0);
+    a.beq("click_vp_do");
+    a.li(24, 0);
+    a.li(3, 0); a.callTVector(impOff(51)); // WebSetUrlFocus(0)
+    a.label("click_vp_do");
+    a.addi(3, 2, kRectOff); a.li(4, 2); a.li(5, 43); a.addi(6, 21, -1); a.addi(7, 22, -16);
+    a.callTVector(impOff(14)); // SetRect(&vpRect)
+    a.mr(3, 29); a.mr(4, 30); a.addi(5, 2, kRectOff); a.li(6, 0);
+    a.callTVector(impOff(38)); // WebClick(localX, localY, &vpRect, 0)
+    a.b("redraw");
+
+    // Menu Bar Selection -> dispatch_menu
+    a.label("do_menu");
+    a.lwz(3, kEvtOff + 10, 2);
+    a.callTVector(impOff(9)); // MenuSelect(evt.where) -> r3 = (menuID<<16)|item
+
+    a.label("dispatch_menu");
+    a.mr(28, 3);
+    a.li(3, 0); a.callTVector(impOff(11)); // HiliteMenu(0)
+    a.cmpwi(28, 0); a.beq("ev_loop");
+    a.srwi16(29, 28);                      // r29 = menuID
+    a.andi_(30, 28, 0xFFFFu);              // r30 = item
+
+    a.cmpwi(29, 128); a.beq("act_home");   // Apple -> About/Home
+    a.cmpwi(29, 129); a.beq("m_file");
+    a.cmpwi(29, 130); a.beq("m_edit");
+    a.cmpwi(29, 131); a.beq("m_go");
+    a.b("ev_loop");
+
+    a.label("m_file");
+    a.cmpwi(30, 1); a.beq("act_home");
+    a.cmpwi(30, 2); a.beq("act_reload");
+    a.cmpwi(30, 3); a.beq("act_repo");
+    a.cmpwi(30, 5); a.beq("do_exit");
+    a.b("ev_loop");
+
+    a.label("m_edit");
+    a.cmpwi(30, 1); a.beq("act_copy");
+    a.cmpwi(30, 2); a.beq("act_selall");
+    a.b("ev_loop");
+
+    a.label("m_go");
+    a.cmpwi(30, 1); a.beq("act_back");
+    a.cmpwi(30, 2); a.beq("act_fwd");
+    a.cmpwi(30, 3); a.beq("act_jstest");
+    a.cmpwi(30, 4); a.beq("act_console");
+    a.cmpwi(30, 5); a.beq("act_togjs");
+    a.b("ev_loop");
+
+    // Window Management (GoAway, DragWindow w/ live XOR frame, GrowWindow, ZoomWindow)
+    a.label("do_goaway");
+    a.lwz(3, kHitWinOff, 2);
+    a.lwz(4, kEvtOff + 10, 2);
+    a.callTVector(impOff(32)); // TrackGoAway
+    a.cmpwi(3, 0);
+    a.bne("do_exit");
+    a.b("ev_loop");
+
+    a.label("do_drag");
+    a.lwz(3, kHitWinOff, 2);
+    a.lwz(4, kEvtOff + 10, 2);
+    a.addi(5, 23, 86);         // &qd.screenBits.bounds
+    a.callTVector(impOff(29)); // DragWindow (live dotted gray XOR outline frame!)
+    a.b("redraw");
+
+    a.label("do_grow");
+    a.addi(3, 2, kBBoxOff); a.li(4, 280); a.li(5, 140); a.mr(6, 26); a.mr(7, 27);
+    a.callTVector(impOff(14)); // SetRect(&bBox, minW=280, minH=140, screenW, screenH)
+    a.lwz(3, kHitWinOff, 2);
+    a.lwz(4, kEvtOff + 10, 2);
+    a.addi(5, 2, kBBoxOff);
+    a.callTVector(impOff(30)); // GrowWindow -> (newH<<16)|newW
+    a.cmpwi(3, 0);
+    a.beq("ev_loop");
+    a.andi_(21, 3, 0xFFFFu);   // winW = newW
+    a.srwi16(22, 3);           // winH = newH
+    a.mr(3, 20); a.mr(4, 21); a.mr(5, 22); a.li(6, 1);
+    a.callTVector(impOff(31)); // SizeWindow(winPtr, newW, newH, true)
+    a.b("redraw");
+
+    a.label("do_zoom");
+    a.lwz(3, kHitWinOff, 2);
+    a.lwz(4, kEvtOff + 10, 2);
+    a.mr(5, 28);
+    a.callTVector(impOff(33)); // TrackBox
+    a.cmpwi(3, 0);
+    a.beq("ev_loop");
+    a.lwz(3, kHitWinOff, 2);
+    a.mr(4, 28);
+    a.li(5, 1);
+    a.callTVector(impOff(34)); // ZoomWindow
+    // Sync winW/winH from updated winPtr->portRect (+16 top, +18 left, +20 bottom, +22 right)
+    a.lha(3, 18, 20); a.lha(4, 22, 20); a.subf(21, 3, 4);
+    a.lha(3, 16, 20); a.lha(4, 20, 20); a.subf(22, 3, 4);
+    a.b("redraw");
+
+    // Browser Action Dispatch
+    a.label("act_back");    a.callTVector(impOff(42)); a.b("redraw");
+    a.label("act_fwd");     a.callTVector(impOff(43)); a.b("redraw");
+    a.label("act_reload");  a.callTVector(impOff(44)); a.b("redraw");
+    a.label("act_home");    a.callTVector(impOff(45)); a.b("redraw");
+    a.label("act_togjs");   a.callTVector(impOff(46)); a.b("redraw");
+    a.label("act_copy");    a.li(3, 0); a.li(4, 0); a.callTVector(impOff(49)); a.b("redraw");
+    a.label("act_selall");  a.callTVector(impOff(50)); a.b("redraw");
+    a.label("act_repo");    a.addi(3, 2, cRepoUrl); a.callTVector(impOff(36)); a.b("redraw");
+    a.label("act_jstest");  a.addi(3, 2, cJsUrl);   a.callTVector(impOff(36)); a.b("redraw");
+    a.label("act_console"); a.addi(3, 2, cConUrl);  a.callTVector(impOff(36)); a.b("redraw");
+
+    a.label("key_up");   a.li(3, -36);    a.callTVector(impOff(41)); a.b("redraw");
+    a.label("key_down"); a.li(3,  36);    a.callTVector(impOff(41)); a.b("redraw");
+    a.label("key_pgup"); a.li(3, -180);   a.callTVector(impOff(41)); a.b("redraw");
+    a.label("key_pgdn"); a.li(3,  180);   a.callTVector(impOff(41)); a.b("redraw");
+    a.label("key_top");  a.li(3, -30000); a.callTVector(impOff(41)); a.b("redraw");
+    a.label("key_end");  a.li(3,  30000); a.callTVector(impOff(41)); a.b("redraw");
+
+    a.label("do_exit");
+    a.callTVector(impOff(35)); // ExitToShell
+    a.blr();
+
+    if (!a.resolve()) return false;
+
+    // 4. Assemble genuine Apple PEF ('Joy!peff', 'pwpc') binary container
+    std::vector<uint8_t> codeRaw;
+    codeRaw.reserve(a.code.size() * 4u);
+    for (uint32_t w : a.code) pushPEFBE32(codeRaw, w);
+
+    std::string strTbl;
+    auto addLdrStr = [&](const std::string& s) -> uint32_t {
+        uint32_t off = static_cast<uint32_t>(strTbl.size());
+        strTbl.append(s);
+        strTbl.push_back('\0');
+        return off;
+    };
+    uint32_t libNameOff = addLdrStr("InterfaceLib");
+    std::vector<uint32_t> symNameOffs;
+    symNameOffs.reserve(imps.size());
+    for (const auto& imp : imps) symNameOffs.push_back(addLdrStr(imp.name));
+
+    // Relocations on section 1:
+    //   0x4600: DSC2 (RelocTVector8, run=1) at +0 (main TVector)
+    //   0x4A00 | (imps.size() - 1): SYMR (RelocImportRun) at +8..
+    std::vector<uint16_t> relocs = {
+        0x4600u,
+        static_cast<uint16_t>(0x4A00u | ((imps.size() - 1u) & 0x01FFu))
+    };
+
+    uint32_t relocInstrOff = 56u + 24u + static_cast<uint32_t>(imps.size()) * 4u + 12u;
+    uint32_t loaderStrOff  = relocInstrOff + static_cast<uint32_t>(relocs.size()) * 2u;
+
+    std::vector<uint8_t> ldr;
+    pushPEFBE32(ldr, 1u);                         // mainSection = 1
+    pushPEFBE32(ldr, 0u);                         // mainOffset = 0
+    pushPEFBE32(ldr, 0xFFFFFFFFu);                // initSection = -1
+    pushPEFBE32(ldr, 0u);
+    pushPEFBE32(ldr, 0xFFFFFFFFu);                // termSection = -1
+    pushPEFBE32(ldr, 0u);
+    pushPEFBE32(ldr, 1u);                         // importedLibraryCount = 1
+    pushPEFBE32(ldr, static_cast<uint32_t>(imps.size()));
+    pushPEFBE32(ldr, 1u);                         // relocSectionCount = 1
+    pushPEFBE32(ldr, relocInstrOff);
+    pushPEFBE32(ldr, loaderStrOff);
+    pushPEFBE32(ldr, 0u); pushPEFBE32(ldr, 0u); pushPEFBE32(ldr, 0u);
+
+    // 1 Imported Library Entry (24 bytes)
+    pushPEFBE32(ldr, libNameOff);
+    pushPEFBE32(ldr, 0u); pushPEFBE32(ldr, 0u);
+    pushPEFBE32(ldr, static_cast<uint32_t>(imps.size()));
+    pushPEFBE32(ldr, 0u);
+    ldr.push_back(0); ldr.push_back(0); pushPEFBE16(ldr, 0);
+
+    // Import Symbol Table (4 bytes each)
+    for (size_t i = 0; i < imps.size(); ++i) {
+        pushPEFBE32(ldr, (static_cast<uint32_t>(imps[i].cls) << 24) | (symNameOffs[i] & 0x00FFFFFFu));
+    }
+
+    // Relocation Header for Section 1 (12 bytes)
+    pushPEFBE16(ldr, 1u);
+    pushPEFBE16(ldr, 0u);
+    pushPEFBE32(ldr, static_cast<uint32_t>(relocs.size()));
+    pushPEFBE32(ldr, 0u);
+
+    for (uint16_t r : relocs) pushPEFBE16(ldr, r);
+    ldr.insert(ldr.end(), strTbl.begin(), strTbl.end());
+
+    uint32_t codeOff = 128u;
+    uint32_t dataOff = codeOff + ((static_cast<uint32_t>(codeRaw.size()) + 15u) & ~15u);
+    uint32_t ldrOff  = dataOff + ((static_cast<uint32_t>(data.size()) + 15u) & ~15u);
+
+    outDataFork.clear();
+    pushPEFBE32(outDataFork, PEFLoader::PEF_TAG1);
+    pushPEFBE32(outDataFork, PEFLoader::PEF_TAG2);
+    pushPEFBE32(outDataFork, PEFLoader::ARCH_PWPC);
+    pushPEFBE32(outDataFork, 1u);
+    pushPEFBE32(outDataFork, 0u); pushPEFBE32(outDataFork, 0u);
+    pushPEFBE32(outDataFork, 0u); pushPEFBE32(outDataFork, 0u);
+    pushPEFBE16(outDataFork, 3u); // sectionCount
+    pushPEFBE16(outDataFork, 2u); // instSectionCount
+    pushPEFBE32(outDataFork, 0u);
+
+    auto pushSecHdr = [&](uint32_t sz, uint32_t off, uint8_t kind) {
+        pushPEFBE32(outDataFork, 0xFFFFFFFFu);
+        pushPEFBE32(outDataFork, 0u);
+        pushPEFBE32(outDataFork, sz);
+        pushPEFBE32(outDataFork, sz);
+        pushPEFBE32(outDataFork, sz);
+        pushPEFBE32(outDataFork, off);
+        outDataFork.push_back(kind);
+        outDataFork.push_back(1);
+        outDataFork.push_back(4);
+        outDataFork.push_back(0);
+    };
+    pushSecHdr(static_cast<uint32_t>(codeRaw.size()), codeOff, kPEFCodeSection);
+    pushSecHdr(static_cast<uint32_t>(data.size()),    dataOff, kPEFUnpackedDataSection);
+    pushSecHdr(static_cast<uint32_t>(ldr.size()),     ldrOff,  kPEFLoaderSection);
+
+    outDataFork.resize(codeOff, 0);
+    outDataFork.insert(outDataFork.end(), codeRaw.begin(), codeRaw.end());
+    outDataFork.resize(dataOff, 0);
+    outDataFork.insert(outDataFork.end(), data.begin(), data.end());
+    outDataFork.resize(ldrOff, 0);
+    outDataFork.insert(outDataFork.end(), ldr.begin(), ldr.end());
+
+    // 5. Build Resource Fork: 'cfrg' ID 0 + 'HRES' ID 0 + 'SIZE' ID -1
+    outRsrc = ResourceFork{};
+    std::vector<uint8_t> cfrg;
+    pushPEFBE32(cfrg, 0); pushPEFBE32(cfrg, 0); pushPEFBE32(cfrg, 1);
+    pushPEFBE32(cfrg, 0); pushPEFBE32(cfrg, 0); pushPEFBE32(cfrg, 0); pushPEFBE32(cfrg, 0);
+    pushPEFBE32(cfrg, 1); // memberCount = 1
+    const std::string fragName = "MacWeb (PPC)";
+    uint16_t memberSize = static_cast<uint16_t>((43u + fragName.size() + 3u) & ~3u);
+    pushPEFBE32(cfrg, PEFLoader::ARCH_PWPC);
+    pushPEFBE32(cfrg, 0);
+    pushPEFBE32(cfrg, 0); pushPEFBE32(cfrg, 0);
+    pushPEFBE32(cfrg, 65536u);
+    pushPEFBE16(cfrg, 0);
+    cfrg.push_back(1); // usage = kApplicationCFrag
+    cfrg.push_back(1); // where = kDataForkCFragLocator
+    pushPEFBE32(cfrg, 0u);
+    pushPEFBE32(cfrg, static_cast<uint32_t>(outDataFork.size()));
+    pushPEFBE32(cfrg, 0u);
+    pushPEFBE16(cfrg, 0u); pushPEFBE16(cfrg, 0u);
+    pushPEFBE16(cfrg, memberSize);
+    cfrg.push_back(static_cast<uint8_t>(fragName.size()));
+    cfrg.insert(cfrg.end(), fragName.begin(), fragName.end());
+    while (cfrg.size() < 32u + memberSize) cfrg.push_back(0);
+
+    outRsrc.addResource(fourCC("cfrg"), 0, cfrg, "MacWeb (PPC)");
+    outRsrc.addResource(fourCC("HRES"), 0, {0x00, 0x01}, "HiRes");
+    // SIZE -1: flags (acceptSuspendResume | is32BitCompatible | doesActivateOnFGSwitch = 0x5880), pref=4MB, min=2MB
+    std::vector<uint8_t> sizeRes;
+    pushPEFBE16(sizeRes, 0x5880u);
+    pushPEFBE32(sizeRes, 4u * 1024u * 1024u);
+    pushPEFBE32(sizeRes, 2u * 1024u * 1024u);
+    outRsrc.addResource(fourCC("SIZE"), -1, sizeRes, "SIZE");
+
+    return true;
 }
 
 } // namespace mac

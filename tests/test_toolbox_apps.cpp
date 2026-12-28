@@ -6,10 +6,18 @@
 #include "mac_desktop.h"
 #include "mac_audio.h"
 #include "m68k_asm.h"
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <thread>
 #include <vector>
+#if !defined(_WIN32)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 namespace mac {
 namespace {
@@ -1482,6 +1490,403 @@ TEST(ToolboxAppsTest, AlertsRenderSystemIconsAndInteractiveStdFileDialog) {
     EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
     EXPECT_FALSE(tb.isAppRunning());
     EXPECT_EQ(mem.read8(a5 - 580 + 0), 0u);                        // cancelled => good == false!
+}
+
+TEST(ToolboxAppsTest, DragWindowLiveDottedXorOutlineAndBoundsClamp) {
+    // Verifies _DragWindow (0xA925) renders an authentic Mac OS 7.5.5 dotted gray XOR drop outline
+    // live on every drag frame, erases it bit-for-bit cleanly on release, moves the window
+    // (updating contRgn/strucRgn/portBits), and clamps above the menu bar!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA912);               // _InitWindows
+    // Window at (60, 60)-(260, 200) (200x140, title bar at y=41..60)
+    a.pea_a5(-256);
+    a.moveW_imm_to_sp(60); a.moveW_imm_to_sp(60);
+    a.moveW_imm_to_sp(260); a.moveW_imm_to_sp(200);
+    a.trap(0xA8A7);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(-256); a.pea_pc("str_w");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.moveW_imm_to_sp(0x0100); a.clrL_to_sp();
+    a.trap(0xA913); // _NewWindow
+    a.moveL_from_sp(7); // D7 = winPtr
+    a.moveL_d_a5(7, -220);
+
+    // Drag bounds rect at -300(A5): full screen below menu bar (left=0, top=20, right=512, bottom=342)
+    a.pea_a5(-300);
+    a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(20);
+    a.moveW_imm_to_sp(512); a.moveW_imm_to_sp(342);
+    a.trap(0xA8A7);
+
+    auto emitDrag = [&](const char* lbl) {
+        a.label(lbl);
+        a.clrW_to_sp();
+        a.moveW_imm_to_sp(static_cast<int16_t>(1 << mouseDown));
+        a.pea_a5(-240);
+        a.trap(0xA970);
+        a.tstW_from_sp();
+        a.beq(lbl);
+        a.moveL_a5_to_sp(-220); // win
+        a.moveL_a5_to_sp(-230); // event.where (startPt)
+        a.pea_a5(-300);         // &boundsRect
+        a.trap(0xA925);         // _DragWindow
+    };
+
+    emitDrag("drag1"); // Drag out then back to start -> XOR outline drawn & cleanly erased!
+    emitDrag("drag2"); // Drag (+90, +60) -> moves window to (150, 120)-(350, 260)!
+    emitDrag("drag3"); // Drag up into menu bar -> clamped to minTop = 20 + 19 = 39!
+    a.trap(0xA9F4);    // _ExitToShell
+    a.label("str_w"); a.emitPString("DragTest");
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("DragWindowTest", rf, err)) << err;
+    for (int f = 0; f < 3; ++f) tb.tickFrame(20000);
+    uint32_t winPtr = cpu.d[7] & 0x00FFFFFFu;
+    ASSERT_NE(winPtr, 0u);
+
+    // Drag 1: verify live XOR dotted outline appears during drag and restores bit-for-bit on no-op drop!
+    std::vector<uint8_t> fbBefore(mem.framebuffer(), mem.framebuffer() + mem.screenRowBytes() * mem.screenHeight());
+    tb.postMouseDown(120, 50, 0);
+    tb.tickFrame(20000);
+    tb.postMouseMove(200, 100, true);
+    tb.tickFrame(20000);
+    std::vector<uint8_t> fbAt200(mem.framebuffer(), mem.framebuffer() + mem.screenRowBytes() * mem.screenHeight());
+    EXPECT_NE(std::memcmp(fbBefore.data(), fbAt200.data(), fbBefore.size()), 0); // XOR outline drawn!
+    tb.postMouseMove(240, 130, true);
+    tb.tickFrame(20000);
+    EXPECT_NE(std::memcmp(fbAt200.data(), mem.framebuffer(), fbBefore.size()), 0); // XOR outline moved!
+    tb.postMouseMove(120, 50, true);
+    tb.tickFrame(20000);
+    tb.postMouseUp(120, 50, 0);
+    tb.tickFrame(20000);
+    EXPECT_EQ(std::memcmp(fbBefore.data(), mem.framebuffer(), fbBefore.size()), 0); // XOR outline cleanly erased!
+
+    // Drag 2: move by (+90, +60) from (120, 50) -> (210, 110)
+    tb.postMouseDown(120, 50, 0);
+    tb.tickFrame(20000);
+    tb.postMouseMove(210, 110, true);
+    tb.tickFrame(20000);
+    tb.postMouseUp(210, 110, 0);
+    tb.tickFrame(20000);
+    MacRect cont2 = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118)) + 2);
+    EXPECT_EQ(cont2.left, 150);
+    EXPECT_EQ(cont2.top, 120);
+    EXPECT_EQ(cont2.right, 350);
+    EXPECT_EQ(cont2.bottom, 260);
+
+    // Drag 3: attempt to drag above menu bar (y=5) -> content top clamped at 20 + 19 = 39!
+    tb.postMouseDown(210, 110, 0);
+    tb.tickFrame(20000);
+    tb.postMouseMove(210, 5, true);
+    tb.tickFrame(20000);
+    tb.postMouseUp(210, 5, 0);
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(20000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+    MacRect cont3 = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118)) + 2);
+    EXPECT_EQ(cont3.top, 39);
+}
+
+TEST(ToolboxAppsTest, MacWeb68kAutoRefreshAndTextSelectionCopy) {
+    // Verifies:
+    // 1. MacWeb (68k) auto-refreshes automatically when WebEngine finishes an async HTTP fetch
+    //    (via WebEngine::poll() -> Toolbox::tickFrame() -> updateEvt / _WebPoll) or updates page state,
+    //    WITHOUT requiring any user click or keystroke!
+    // 2. Click-and-drag text selection, Cmd+A Select All, and Cmd+C Copy to host clipboard & 68k scrap!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    MacDesktop desktop(mem, cpu, qd, tb);
+    std::string hostClip;
+    tb.onSetClipboard = [&](const std::string& s) { hostClip = s; };
+    tb.onGetClipboard = [&]() { return hostClip; };
+    tb.setStdFileMode(Toolbox::StdFileMode::Headless);
+    desktop.reset(true);
+
+    ASSERT_TRUE(desktop.launchBuiltin68kApp("browser"));
+    ASSERT_TRUE(tb.isAppRunning());
+    for (int f = 0; f < 4; ++f) desktop.tick();
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+
+    auto captureScreen = [&]() -> std::vector<uint8_t> {
+        if (qd.colorMode()) {
+            const uint8_t* cfb = qd.colorFramebuffer();
+            size_t sz = static_cast<size_t>(mem.screenWidth()) * static_cast<size_t>(mem.screenHeight()) * 3u;
+            return std::vector<uint8_t>(cfb, cfb + sz);
+        }
+        size_t sz = static_cast<size_t>(mem.screenRowBytes()) * static_cast<size_t>(mem.screenHeight());
+        return std::vector<uint8_t>(mem.framebuffer(), mem.framebuffer() + sz);
+    };
+
+    // 1A. Direct page load auto-refresh (no user click/keystroke!)
+    std::vector<uint8_t> fbBeforeLoad = captureScreen();
+    tb.webEngine().loadHtml(
+        "about:autorefresh",
+        "<html><body style='margin:0;background:#000;color:#fff;font-size:18px'>"
+        "<div style='padding:24px;background:#000;color:#fff'>AUTO_REFRESH_DIRECT_LOAD_OK</div>"
+        "</body></html>",
+        false);
+    bool repaintedDirect = false;
+    for (int f = 0; f < 4; ++f) {
+        desktop.tick();
+        if (captureScreen() != fbBeforeLoad) {
+            repaintedDirect = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(repaintedDirect);
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:autorefresh");
+
+#if !defined(_WIN32)
+    // 1B. Real async background HTTP fetch -> WebEngine::poll() == true -> automatic 68k MacWeb repaint!
+    int srvFd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (srvFd >= 0) {
+        int reuse = 1;
+        ::setsockopt(srvFd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        socklen_t addrLen = sizeof(addr);
+        if (::bind(srvFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+            ::listen(srvFd, 2) == 0 &&
+            ::getsockname(srvFd, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0) {
+            uint16_t port = ntohs(addr.sin_port);
+            std::thread srvThread([srvFd]() {
+                timeval tv{};
+                tv.tv_sec = 2;
+                ::setsockopt(srvFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                int cli = ::accept(srvFd, nullptr, nullptr);
+                if (cli >= 0) {
+                    char reqBuf[512];
+                    (void)::recv(cli, reqBuf, sizeof(reqBuf), 0);
+                    // Brief delay so MacWeb (68k) renders the "Connecting..." loading state first!
+                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                    static const char kResp[] =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/html; charset=utf-8\r\n"
+                        "Connection: close\r\n\r\n"
+                        "<html><body style='margin:0;background:#fff;color:#000'>"
+                        "<div style='height:120px;background:#000;color:#fff;font-size:20px'>"
+                        "ASYNC_HTTP_AUTO_REFRESH_LIVE_OK</div></body></html>";
+                    (void)::send(cli, kResp, std::strlen(kResp), 0);
+                    ::close(cli);
+                }
+                ::close(srvFd);
+            });
+
+            std::string localUrl = "http://127.0.0.1:" + std::to_string(port) + "/live";
+            tb.webEngine().navigate(localUrl);
+            desktop.tick(); // Renders loading state
+            std::vector<uint8_t> fbWhileLoading = captureScreen();
+
+            bool repaintedAsync = false;
+            for (int f = 0; f < 40; ++f) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                desktop.tick(); // NO user clicks or keystrokes!
+                if (!tb.webEngine().isLoading() &&
+                    tb.webEngine().pageHtml().find("ASYNC_HTTP_AUTO_REFRESH_LIVE_OK") != std::string::npos) {
+                    // Give one extra frame if needed for updateEvt -> redraw
+                    desktop.tick();
+                    if (captureScreen() != fbWhileLoading) {
+                        repaintedAsync = true;
+                        break;
+                    }
+                }
+            }
+            srvThread.join();
+            EXPECT_NE(tb.webEngine().pageHtml().find("ASYNC_HTTP_AUTO_REFRESH_LIVE_OK"), std::string::npos);
+            EXPECT_TRUE(repaintedAsync);
+        } else {
+            ::close(srvFd);
+        }
+    }
+#endif
+
+    // 2. Test click-and-drag text selection + Cmd+A + Cmd+C copy to host clipboard!
+    tb.webEngine().loadHtml(
+        "about:seltest",
+        "<html><body style='margin:10px;font-size:16px;color:#000;background:#fff'>"
+        "<p>Hello Classic Macintosh World</p>"
+        "</body></html>",
+        false);
+    // Auto-refresh renders the new page with zero fake clicks/moves
+    for (int f = 0; f < 3; ++f) desktop.tick();
+
+    uint32_t winPtr = mem.read32(lm::WindowList) & 0x00FFFFFFu;
+    ASSERT_NE(winPtr, 0u);
+    MacRect cont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118)) + 2);
+
+    // Drag across the first paragraph line inside viewport (viewport starts at cont.left+2, cont.top+43)
+    int sx = cont.left + 12;
+    int sy = cont.top + 43 + 18;
+    int ex = cont.left + 220;
+    desktop.onMouseDown(sx, sy, false, false, false);
+    desktop.tick();
+    desktop.onMouseMove(ex, sy, true);
+    desktop.tick();
+    desktop.onMouseUp(ex, sy);
+    desktop.tick();
+    EXPECT_TRUE(tb.webEngine().hasTextSelection());
+    EXPECT_FALSE(tb.webEngine().selectedText().empty());
+
+    // Cmd+A selects all page text, Cmd+C copies it to host clipboard + 68k scrap!
+    desktop.onKeyDown('a', 0, false, true);
+    desktop.tick();
+    EXPECT_NE(tb.webEngine().selectedText().find("Hello Classic Macintosh World"), std::string::npos);
+    desktop.onKeyDown('c', 8, false, true);
+    desktop.tick();
+    EXPECT_NE(hostClip.find("Hello Classic Macintosh World"), std::string::npos);
+
+    // Exit cleanly
+    desktop.onKeyDown('q', 12, false, false);
+    for (int f = 0; f < 6 && tb.isAppRunning(); ++f) desktop.tick();
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, TextEditClickDragSelectionDoubleClickAndClipboard) {
+    // Verifies live 68k TextEdit (_TENew, _TESetText, _TEActivate, _TEClick live drag & double-click
+    // word select, _TESetSelect, _TECopy, _TECut, _TEPaste, _TEKey, _TEUpdate) with soft-blue color highlight!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    qd.setColorMode(true);
+    std::string hostClip;
+    tb.onSetClipboard = [&](const std::string& s) { hostClip = s; };
+    tb.onGetClipboard = [&]() { return hostClip; };
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA912);               // _InitWindows
+    a.trap(0xA9CC);               // _TEInit
+
+    // Window at (40, 40)-(360, 200)
+    a.pea_a5(-256);
+    a.moveW_imm_to_sp(40); a.moveW_imm_to_sp(40);
+    a.moveW_imm_to_sp(360); a.moveW_imm_to_sp(200);
+    a.trap(0xA8A7);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(-256); a.pea_pc("str_win");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.moveW_imm_to_sp(0x0100); a.clrL_to_sp();
+    a.trap(0xA913);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -220);
+    a.moveL_d_to_sp(0); a.trap(0xA873); // _SetPort
+
+    // TENew(destRect=(10,10,300,140), viewRect=(10,10,300,140))
+    a.pea_a5(-256);
+    a.moveW_imm_to_sp(10); a.moveW_imm_to_sp(10);
+    a.moveW_imm_to_sp(300); a.moveW_imm_to_sp(140);
+    a.trap(0xA8A7);
+    a.clrL_to_sp();
+    a.pea_a5(-256);
+    a.pea_a5(-256);
+    a.trap(0xA9D2); // _TENew
+    a.moveL_from_sp(7); // D7 = hTE
+    a.moveL_d_a5(7, -280);
+
+    // TESetText("Hello Classic Mac", 17, hTE)
+    a.pea_pc("txt_initial");
+    a.moveL_imm_to_sp(17);
+    a.moveL_a5_to_sp(-280);
+    a.trap(0xA9CF); // _TESetText
+    a.moveL_a5_to_sp(-280);
+    a.trap(0xA9D8); // _TEActivate
+
+    // Wait for click 1 -> _TEClick (drag-select "Hello") -> _TECopy!
+    auto emitTEClick = [&](const char* lbl) {
+        a.label(lbl);
+        a.clrW_to_sp();
+        a.moveW_imm_to_sp(static_cast<int16_t>(1 << mouseDown));
+        a.pea_a5(-240);
+        a.trap(0xA970);
+        a.tstW_from_sp();
+        a.beq(lbl);
+        a.pea_a5(-230);
+        a.trap(0xA871); // _GlobalToLocal
+        a.moveL_a5_to_sp(-230); // pt (local)
+        a.moveW_imm_to_sp(0x0000); // fExtend = false
+        a.moveL_a5_to_sp(-280); // hTE
+        a.trap(0xA9D4); // _TEClick
+    };
+
+    emitTEClick("click1"); // drag across "Hello"
+    a.moveL_a5_to_sp(-280); a.trap(0xA9D5); // _TECopy
+
+    // Wait for double-click (click2 + click3) on "Classic" -> _TECut!
+    emitTEClick("click2");
+    emitTEClick("click3");
+    a.moveL_a5_to_sp(-280); a.trap(0xA9D6); // _TECut
+
+    // SetSelect(0, 0) + TEPaste + TEKey(' ') + TEKey('!') -> puts "Classic !" at start!
+    a.moveL_imm_to_sp(0); a.moveL_imm_to_sp(0); a.moveL_a5_to_sp(-280); a.trap(0xA9D1); // _TESetSelect
+    a.moveL_a5_to_sp(-280); a.trap(0xA9DB); // _TEPaste
+    a.moveW_imm_to_sp(' '); a.moveL_a5_to_sp(-280); a.trap(0xA9DC); // _TEKey(' ')
+    a.trap(0xA9F4); // _ExitToShell
+
+    a.label("str_win"); a.emitPString("TextEdit");
+    a.label("txt_initial"); a.emitBytes("Hello Classic Mac", 17); a.align2();
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("TETest", rf, err)) << err;
+    for (int f = 0; f < 3; ++f) tb.tickFrame(20000);
+    uint32_t hTE = cpu.d[7] & 0x00FFFFFFu;
+    ASSERT_NE(hTE, 0u);
+
+    // 1. Drag-select "Hello" (window origin (40,40), destRect.left=10 -> global x=50..50+w("Hello"), y=56)
+    int wHello = BitmapFonts::stringWidth(FONT_CHICAGO, "Hello");
+    tb.postMouseDown(50, 56, 0);
+    tb.tickFrame(20000);
+    tb.postMouseMove(50 + wHello, 56, true);
+    tb.tickFrame(20000);
+    tb.postMouseUp(50 + wHello, 56, 0);
+    tb.tickFrame(20000);
+    uint32_t te = mem.derefHandle(hTE);
+    EXPECT_EQ(mem.read16(te + 32), 0u);
+    EXPECT_EQ(mem.read16(te + 34), 5u);
+    EXPECT_EQ(hostClip, "Hello");
+
+    // Verify soft blue Mac OS 7.5.5 selection highlight color {176, 210, 255} was rendered in colorFB!
+    const uint8_t* cfb = qd.colorFramebuffer();
+    int blueHighlightPx = 0;
+    int sw = qd.screenWidth();
+    for (int y = 50; y < 64; ++y) {
+        for (int x = 50; x < 50 + wHello; ++x) {
+            size_t idx = static_cast<size_t>((y * sw + x) * 3);
+            if (cfb[idx] == 176 && cfb[idx + 1] == 210 && cfb[idx + 2] == 255) ++blueHighlightPx;
+        }
+    }
+    EXPECT_GT(blueHighlightPx, 40);
+
+    // 2. Double-click on "Classic" (starts after "Hello ") -> selects "Classic", _TECut puts it in hostClip!
+    int xClassic = 50 + BitmapFonts::stringWidth(FONT_CHICAGO, "Hello Cla");
+    tb.postMouseDown(xClassic, 56, 0);
+    tb.tickFrame(20000);
+    tb.postMouseUp(xClassic, 56, 0);
+    tb.tickFrame(20000);
+    tb.postMouseDown(xClassic, 56, 0);
+    tb.tickFrame(20000);
+    tb.postMouseUp(xClassic, 56, 0);
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(20000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_EQ(hostClip, "Classic");
+
+    // Verify final text in hText (+62) == "Classic Hello  Mac"!
+    te = mem.derefHandle(hTE);
+    uint16_t finalLen = mem.read16(te + 60);
+    uint32_t txtH = mem.read32(te + 62);
+    ASSERT_NE(txtH, 0u);
+    std::string finalStr(finalLen, '\0');
+    mem.readBytes(mem.derefHandle(txtH), finalStr.data(), finalLen);
+    EXPECT_EQ(finalStr, "Classic Hello  Mac");
 }
 
 } // namespace

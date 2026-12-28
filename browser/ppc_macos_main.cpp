@@ -24,6 +24,7 @@
 #include <Dialogs.h>
 #include <Fonts.h>
 #include <Memory.h>
+#include <Scrap.h>
 #include <ToolUtils.h>
 
 #include "memory.h"
@@ -225,6 +226,8 @@ int main() {
 
     bool running = true;
     bool needRedraw = true;
+    unsigned long lastClickTicks = 0;
+    Point lastClickPt = {0, 0};
 
     auto handleMenuCommand = [&](long menuChoice) {
         short menuId = HiWord(menuChoice);
@@ -246,6 +249,24 @@ int main() {
                 else if (item == 2) TECopy(teUrl);
                 else if (item == 3) TEPaste(teUrl);
                 else if (item == 4) TESetSelect(0, (*teUrl)->teLength, teUrl);
+            } else {
+                if (item == 1 && web.hasFocusedInput()) {
+                    std::string cut = web.cutFocusedInput();
+                    if (!cut.empty()) {
+                        ZeroScrap();
+                        PutScrap(static_cast<long>(cut.size()), 0x54455854UL, cut.data());
+                    }
+                } else if (item == 2) {
+                    std::string copied = web.hasFocusedInput()
+                        ? web.copyFocusedInput()
+                        : (web.hasTextSelection() ? web.selectedText() : std::string());
+                    if (!copied.empty()) {
+                        ZeroScrap();
+                        PutScrap(static_cast<long>(copied.size()), 0x54455854UL, copied.data());
+                    }
+                } else if (item == 4) {
+                    web.selectAllText();
+                }
             }
         } else if (menuId == kMenuGo) {
             if (item == 1) { web.goBack(); syncUrlBar(); }
@@ -378,8 +399,27 @@ int main() {
                             TEDeactivate(teUrl);
                             urlActive = false;
                             mac::MacRect vp = {0, 0, pageH, winW};
-                            if (web.handleClick(localPt.h - pageDst.left, localPt.v - pageDst.top, vp, true)) {
+                            int vx = localPt.h - pageDst.left;
+                            int vy = localPt.v - pageDst.top;
+                            bool isDbl = (ev.when - lastClickTicks <= GetDblTime()) &&
+                                         (std::abs(localPt.h - lastClickPt.h) <= 4) &&
+                                         (std::abs(localPt.v - lastClickPt.v) <= 4);
+                            lastClickTicks = ev.when;
+                            lastClickPt = localPt;
+                            if (isDbl && web.beginTextSelection(vx, vy, vp, true, true)) {
+                                // Double-click word highlight
+                            } else if (web.handleClick(vx, vy, vp, true)) {
                                 syncUrlBar();
+                            } else if (web.beginTextSelection(vx, vy, vp, true, false)) {
+                                // Track click-and-drag text highlight cleanly on real Classic Mac OS!
+                                while (StillDown()) {
+                                    Point curPt;
+                                    GetMouse(&curPt);
+                                    if (web.updateTextSelection(curPt.h - pageDst.left, curPt.v - pageDst.top)) {
+                                        paintAll();
+                                    }
+                                }
+                                web.endTextSelection();
                             }
                             needRedraw = true;
                         }

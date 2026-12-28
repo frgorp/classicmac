@@ -1287,7 +1287,10 @@ void ColorQD::syncQuickDrawFromPort(uint32_t portPtr) {
             surfW = std::max(1, bounds.width());
             surfH = std::max(1, bounds.height());
             bool isScr = (baseAddr == COLOR_VRAM_BASE || baseAddr == mem_.screenBase());
-            if (baseAddr != 0 && rb > 0) {
+            if (isScr && !mem_.indexedColorMode()) {
+                // Direct 24-bit RGB24 screen (Hi-Res desktop / 'HRES' apps): target main QuickDraw colorFB_
+                qd_.clearTargetSurface();
+            } else if (baseAddr != 0 && rb > 0) {
                 qd_.setTargetSurface({true, baseAddr, rb, pSize, bounds, isScr});
             } else {
                 qd_.clearTargetSurface();

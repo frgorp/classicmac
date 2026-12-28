@@ -263,6 +263,8 @@ private:
     PhosphorMode lastUploadedPhosphor_ = PhosphorMode::ClassicCRT;
     const MacCursor* lastUploadedCursor_ = nullptr;
     MacCursor lastUploadedCursorData_{};
+    const PPCColorCursor* lastUploadedColorCursor_ = nullptr;
+    PPCColorCursor lastUploadedColorCursorData_{};
     MacPoint lastUploadedCursorPos_ = {-1, -1};
     uint64_t lastUploadedCpuInsns_ = 0;
 

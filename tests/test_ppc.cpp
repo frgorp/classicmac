@@ -1,6 +1,7 @@
 #include "ppc.h"
 #include "pef_loader.h"
 #include "ppc_toolbox.h"
+#include "web_engine.h"
 #include "memory.h"
 #include "quickdraw.h"
 #include "resource_mgr.h"
@@ -2307,6 +2308,214 @@ TEST(PPCPerfBenchmark, MeasureMIPSWorkloads) {
         bench("C Function Calls (bl/blr)", mem, cpu, base, 5000000u);
         EXPECT_EQ(cpu.gpr[3], 262144u);
     }
+}
+
+TEST(PPCToolboxTest, MacWebPPCNativeBrowserAutoRefreshDragGrowTextCopyAndColorCursor) {
+    // 1. Build genuine 32-bit Big-Endian PowerPC PEF ('Joy!peff' pwpc) + 'cfrg' + 'HRES' + 'SIZE'
+    std::vector<uint8_t> dataFork;
+    ResourceFork rsrc;
+    ASSERT_TRUE(buildMacWebPPCApp(dataFork, rsrc));
+    EXPECT_TRUE(PEFLoader::isPEF(dataFork.data(), dataFork.size()));
+    CfrgMember cfrg{};
+    EXPECT_TRUE(PEFLoader::findPowerPCApp(rsrc, cfrg));
+    EXPECT_NE(rsrc.find(fourCC("HRES"), 0), nullptr);
+    EXPECT_NE(rsrc.find(fourCC("SIZE"), -1), nullptr);
+
+    // 2. Launch MacWeb (PPC) on a 1024x684 Hi-Res 24-bit Color QuickDraw display
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setHiResMode(true);
+    WebEngine web(qd);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.setWebEngine(&web);
+
+    std::string hostClipboard;
+    tb.onSetClipboard = [&](const std::string& s) { hostClipboard = s; };
+    tb.onGetClipboard = [&]() -> std::string { return hostClipboard; };
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("MacWeb (PPC)", dataFork, rsrc, err)) << err;
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+    // HRES preserves crisp 1024x684 RGB24 mode instead of downgrading to 640x480 8-bit!
+    EXPECT_EQ(mem.screenWidth(), 1024u);
+    EXPECT_EQ(mem.screenHeight(), 684u);
+    EXPECT_FALSE(mem.indexedColorMode());
+
+    // Initial startup frames: MacWeb (PPC) creates window, menus, navigates to about:home, renders!
+    for (int i = 0; i < 4; ++i) tb.tickFrame(300000);
+    EXPECT_EQ(web.currentUrl(), "about:home");
+    EXPECT_GT(cpu.totalInstructions, 1000u);
+
+    // 3. Auto-refresh WITHOUT clicking: load a fresh page with a distinctive banner & selectable text
+    //    and schedule a setTimeout DOM mutation — verify tickFrame() repaints automatically!
+    const char* html =
+        "<html><body style='margin:0;padding:12px;background:#ffffff;color:#111111;'>"
+        "<div id='banner' style='width:300px;height:36px;background:#cc2222;'>Banner</div>"
+        "<h1 id='hdr'>PowerPC Macintosh</h1>"
+        "<p>Hello from native PEF CFM MacWeb browser!</p>"
+        "<script>setTimeout(function(){"
+        "  document.getElementById('banner').style.background='#22aa44';"
+        "}, 1);</script>"
+        "</body></html>";
+    web.loadHtml("http://ppc.test/demo", html, true);
+    // Pump frames with zero mouse clicks -> tickFrame auto-refreshes via WebPoll/updateEvt!
+    int greenBannerPixels = 0;
+    for (int i = 0; i < 6; ++i) {
+        tb.tickFrame(300000);
+        const uint8_t* cfb = qd.colorFramebuffer();
+        ASSERT_NE(cfb, nullptr);
+        greenBannerPixels = 0;
+        // Scan solid banner interior well to the right of "Banner" text (global x=120..260, y=98..130)
+        for (int y = 98; y < 130; ++y) {
+            for (int x = 120; x < 260; ++x) {
+                size_t idx = (static_cast<size_t>(y) * 1024u + static_cast<size_t>(x)) * 3u;
+                if (cfb[idx + 1] > 140 && cfb[idx + 0] < 80) ++greenBannerPixels;
+            }
+        }
+        if (greenBannerPixels > 500) break;
+    }
+    EXPECT_GT(greenBannerPixels, 500);
+
+    // 4. Live Window Drag Outline Frame (DragWindow): press title bar, move while held -> verify live XOR
+    //    dotted outline at drop position BEFORE release, then release -> verify window actually moved!
+    uint32_t winPtr = mem.read32(lm::WindowList);
+    ASSERT_NE(winPtr, 0u);
+    uint32_t contRgn = mem.read32(winPtr + 118u);
+    MacRect origCont = mem.readRect(mem.derefHandle(contRgn) + 2u);
+    EXPECT_EQ(origCont.left, 16);
+    EXPECT_EQ(origCont.top, 42);
+
+    // Press title bar at (120, 32) — 10px above content top=42
+    tb.postMouseDown(120, 32);
+    tb.tickFrame(300000);
+    // Snapshot framebuffer right after moving to (180, 72) (dh=+60, dv=+40 -> drop top-left = (76, 82))
+    mem.clearDisplayDirty();
+    tb.postMouseMove(180, 72, true);
+    tb.tickFrame(300000);
+    EXPECT_TRUE(mem.displayDirty()); // Live XOR frame marks display dirty every drag motion frame!
+    // Window itself hasn't jumped yet until release:
+    MacRect midCont = mem.readRect(mem.derefHandle(contRgn) + 2u);
+    EXPECT_EQ(midCont.left, 16);
+    EXPECT_EQ(midCont.top, 42);
+
+    // Release at (180, 72) -> window drops cleanly to (76, 82)!
+    tb.postMouseUp(180, 72);
+    tb.tickFrame(300000);
+    MacRect droppedCont = mem.readRect(mem.derefHandle(contRgn) + 2u);
+    EXPECT_EQ(droppedCont.left, 76);
+    EXPECT_EQ(droppedCont.top, 82);
+
+    // 5. Live Grow-Box Resize (GrowWindow + SizeWindow): drag bottom-right grow box by (-120, -80)
+    int16_t origW = droppedCont.width();
+    int16_t origH = droppedCont.height();
+    int growX = droppedCont.right - 8;
+    int growY = droppedCont.bottom - 8;
+    tb.postMouseDown(growX, growY);
+    tb.tickFrame(300000);
+    tb.postMouseMove(growX - 120, growY - 80, true);
+    tb.tickFrame(300000);
+    tb.postMouseUp(growX - 120, growY - 80);
+    tb.tickFrame(300000);
+    MacRect grownCont = mem.readRect(mem.derefHandle(contRgn) + 2u);
+    EXPECT_EQ(grownCont.width(),  origW - 120);
+    EXPECT_EQ(grownCont.height(), origH - 80);
+
+    // 6. Text Highlighting & Copy (Cmd+A -> soft blue highlight pixels -> Cmd+C -> host clipboard!)
+    tb.postKeyDown('a', 0x00, 0x0100u); // Cmd+A (Select All via MenuKey -> Edit -> Select All!)
+    tb.tickFrame(300000);
+    tb.tickFrame(300000);
+    EXPECT_TRUE(web.hasTextSelection());
+    std::string sel = web.selectedText();
+    EXPECT_NE(sel.find("PowerPC Macintosh"), std::string::npos);
+    EXPECT_NE(sel.find("native PEF CFM MacWeb"), std::string::npos);
+
+    // Verify soft Mac OS 7.5.5 blue selection highlight ({176, 210, 255}) was painted in viewport!
+    const uint8_t* cfb = qd.colorFramebuffer();
+    ASSERT_NE(cfb, nullptr);
+    int blueHighlightPixels = 0;
+    for (int y = grownCont.top + 45; y < grownCont.bottom - 20; ++y) {
+        for (int x = grownCont.left + 4; x < grownCont.right - 20; ++x) {
+            size_t idx = (static_cast<size_t>(y) * 1024u + static_cast<size_t>(x)) * 3u;
+            if (cfb[idx + 0] == 176 && cfb[idx + 1] == 210 && cfb[idx + 2] == 255) {
+                ++blueHighlightPixels;
+            }
+        }
+    }
+    EXPECT_GT(blueHighlightPixels, 50);
+
+    // Press Cmd+C -> copies selected text to both host clipboard callback and PPC Scrap!
+    tb.postKeyDown('c', 0x08, 0x0100u);
+    tb.tickFrame(300000);
+    EXPECT_NE(hostClipboard.find("PowerPC Macintosh"), std::string::npos);
+
+    // 7. URL Bar Click + Typing + Return navigates cleanly!
+    int urlX = grownCont.left + 60;
+    int urlY = grownCont.top + 31;
+    tb.postMouseMove(urlX, urlY, false);
+    EXPECT_TRUE(tb.isOverSelectableText()); // I-Beam cursor over URL bar!
+    tb.postMouseDown(urlX, urlY);
+    tb.tickFrame(300000);
+    tb.postMouseUp(urlX, urlY);
+    tb.tickFrame(300000);
+    // Erase existing URL ("http://ppc.test/demo", 20 chars) with Backspace and type "about:jstest\r"
+    for (int i = 0; i < 24; ++i) {
+        tb.postKeyDown(8, 0x33, 0);
+        tb.tickFrame(100000);
+    }
+    const char* newUrl = "about:jstest";
+    for (const char* p = newUrl; *p; ++p) {
+        tb.postKeyDown(static_cast<uint8_t>(*p), 0, 0);
+        tb.tickFrame(100000);
+    }
+    tb.postKeyDown(13, 0x24, 0); // Return
+    tb.tickFrame(300000);
+    EXPECT_EQ(web.currentUrl(), "about:jstest");
+
+    // 8. Color Cursor ('crsr') decoding via SetCCursor
+    uint32_t setCCurT = 0;
+    tb.registerImportStub("InterfaceLib", "SetCCursor", nullptr, &setCCurT);
+    // Build a minimal 4-bit 'crsr' handle: header(96) + PixMap(50) + data(128) + ColorTable(24)
+    uint32_t ccH = mem.newHandle(320u, true);
+    uint32_t ccP = mem.derefHandle(ccH);
+    mem.write16(ccP + 0u, 0x8001u);  // crsrType = color cursor
+    mem.write32(ccP + 2u, 96u);      // crsrMap offset
+    mem.write32(ccP + 6u, 146u);     // crsrData offset
+    mem.write16(ccP + 20u, 0x8000u); // crsr1Data row 0 bit 0
+    mem.write16(ccP + 52u, 0x8000u); // crsrMask row 0 bit 0
+    mem.write16(ccP + 84u, 2u);      // hotV
+    mem.write16(ccP + 86u, 3u);      // hotH
+    // PixMap at +96: rowBytes=8, pixelSize=4, pmTable offset = 274
+    mem.write16(ccP + 96u + 4u, 0x8008u);
+    mem.write16(ccP + 96u + 32u, 4u);
+    mem.write32(ccP + 96u + 42u, 274u);
+    // Pixel (0,0) = color index 1 (high nibble of byte 0 at +146)
+    mem.write8(ccP + 146u, 0x10u);
+    // ColorTable at +274: 2 entries (ctSize=1): index 0=black, index 1=bright red (0xFFFF, 0x1111, 0x2222)
+    mem.write16(ccP + 274u + 6u, 1u);
+    mem.write16(ccP + 274u + 8u + 8u + 0u, 1u);
+    mem.write16(ccP + 274u + 8u + 8u + 2u, 0xFFFFu);
+    mem.write16(ccP + 274u + 8u + 8u + 4u, 0x1111u);
+    mem.write16(ccP + 274u + 8u + 8u + 6u, 0x2222u);
+    uint32_t sccArgs[1] = {ccH};
+    cpu.callTVector(setCCurT, sccArgs, 1);
+    ASSERT_NE(tb.activeColorCursor(), nullptr);
+    EXPECT_EQ(tb.activeColorCursor()->hotH, 3);
+    EXPECT_EQ(tb.activeColorCursor()->hotV, 2);
+    EXPECT_EQ(tb.activeColorCursor()->rgba[0], 0xFFFF1122u);
+
+    // 9. Close box (GoAway) exits MacWeb (PPC) cleanly via ExitToShell!
+    int closeX = grownCont.left + 12;
+    int closeY = grownCont.top - 10;
+    tb.postMouseDown(closeX, closeY);
+    tb.tickFrame(300000);
+    tb.postMouseUp(closeX, closeY);
+    tb.tickFrame(300000);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
 }
 
 } // namespace

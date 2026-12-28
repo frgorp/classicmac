@@ -21,6 +21,14 @@
 
 namespace mac {
 
+class WebEngine;
+
+struct PPCColorCursor {
+    std::array<uint32_t, 256> rgba{}; // 0xAARRGGBB packed (alpha==0 -> transparent)
+    int16_t hotH = 0;
+    int16_t hotV = 0;
+};
+
 struct PPCEvent {
     uint16_t what      = 0;
     uint32_t message   = 0;
@@ -125,6 +133,8 @@ public:
 
     void reset();
     void setAudio(MacAudio* audio) { audio_ = audio; }
+    void setWebEngine(WebEngine* web) { web_ = web; }
+    WebEngine* webEngine() const { return web_; }
 
     // Launch a PowerPC or Fat 68k+PPC Mac OS application from dataFork + ResourceFork
     bool launchApplication(const std::string& appName,
@@ -159,6 +169,7 @@ public:
     void postMouseDown(int x, int y, uint16_t modifiers = 0);
     void postMouseUp(int x, int y, uint16_t modifiers = 0);
     void postMouseMove(int x, int y, bool buttonDown);
+    void postMouseWheel(int deltaY);
     void postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers = 0);
     void postKeyUp(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers = 0);
     // Directly update a Mac ADB virtual keycode bit (0x00..0x7F) in lm::KeyMap without queuing keyDown/keyUp
@@ -183,9 +194,15 @@ public:
     std::vector<PPCMissingImport> missingImports() const;
     std::string formatDiagnostics() const;
 
-    // Active custom cursor & visibility
+    // Active custom 1-bit / color cursor, I-beam text hover & visibility
     const MacCursor* activeCustomCursor() const { return hasCustomCursor_ ? &customCursor_ : nullptr; }
+    const PPCColorCursor* activeColorCursor() const { return hasColorCursor_ ? &colorCursor_ : nullptr; }
+    bool isOverSelectableText() const;
     bool isCursorHidden() const { return cursorHidden_; }
+
+    // Cross-host <-> PowerPC clipboard callbacks
+    std::function<std::string()> onGetClipboard;
+    std::function<void(const std::string&)> onSetClipboard;
 
     // Callback when PPC app calls ExitToShell / exit()
     std::function<void()> onExitToShell;
@@ -264,6 +281,7 @@ private:
     ColorQD    cqd_;
     MacVFS     vfs_;
     MacAudio*  audio_ = nullptr;
+    WebEngine* web_   = nullptr;
 
     LoadedFragment fragment_;
     std::string    appName_;
@@ -305,8 +323,23 @@ private:
     std::array<uint8_t, 16> keyMap_{};
     MacCursor               customCursor_{};
     bool                    hasCustomCursor_ = false;
+    PPCColorCursor          colorCursor_{};
+    bool                    hasColorCursor_  = false;
     bool                    cursorHidden_    = false;
     int                     cursorHideLevel_ = 0;
+    uint32_t                lastClickTick_   = 0;
+    MacPoint                lastClickPos_{0, 0};
+    bool                    lastClickWasDouble_ = false;
+    MacRect                 webLastViewport_{};
+    uint32_t                webLastWindowPtr_   = 0;
+    bool                    webLastHasScrollbar_ = true;
+    bool                    webHasRendered_     = false;
+    bool                    webNeedsRepaint_    = false;
+    bool                    webUrlBarHovered_   = false;
+    bool                    webUrlBarFocused_   = false;
+    std::string             webLastUrl_;
+    size_t                  webLastHtmlHash_    = 0;
+    int                     webLastScrollY_     = 0;
     std::string             scrapText_;
     int16_t                 scrapCount_      = 1;
     uint32_t                scrapInfoPtr_    = 0;
@@ -438,7 +471,7 @@ private:
     static MacRect windowZoomRect(const PPCWindow& w);
     static bool isScrollbarControl(const PPCControl& c);
     void     drawWindowChrome(const PPCWindow& w, bool active, bool eraseContent);
-    void     drawGrowOutlineXOR(const MacRect& contentRect, int16_t procID);
+    void     drawGrowOutlineXOR(const MacRect& contentRect, int16_t procID, bool showGrowGuides = true);
     void     drawGrowIconInternal(uint32_t winPtr);
     void     moveWindowInternal(uint32_t winPtr, int16_t hGlobal, int16_t vGlobal, bool bringFront);
     void     sizeWindowInternal(uint32_t winPtr, int16_t newW, int16_t newH, bool fUpdate);
@@ -480,5 +513,9 @@ private:
     uint32_t allocStdioFile(StdioFile&& f);
     StdioFile* findStdioFile(uint32_t ptr);
 };
+
+// Build the built-in genuine 32-bit Big-Endian PowerPC PEF/CFM MacWeb (PPC) browser application
+// (data fork = Joy!peff pwpc binary; resource fork = 'cfrg' ID 0 + 'HRES' ID 0 + 'SIZE' ID -1).
+bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
 } // namespace mac

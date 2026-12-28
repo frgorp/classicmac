@@ -58,7 +58,18 @@ public:
     bool handleClick(int vx, int vy, const MacRect& viewport, bool hasScrollbar = false);
     bool handleMouseMove(int vx, int vy, const MacRect& viewport, bool hasScrollbar = false);
     const std::string& hoveredUrl() const { return hoveredUrl_; }
+    bool isOverSelectableText() const { return overSelectableText_; }
     bool handleKeyDown(uint8_t ascii, bool shift = false, bool cmd = false);
+
+    // Interactive text selection & copy (click-drag, double-click word select, Cmd+A / Cmd+C)
+    bool beginTextSelection(int vx, int vy, const MacRect& viewport, bool hasScrollbar, bool doubleClick = false);
+    bool updateTextSelection(int vx, int vy);
+    void endTextSelection();
+    bool isSelectingText() const;
+    bool hasTextSelection() const;
+    void clearTextSelection();
+    void selectAllText();
+    std::string selectedText() const;
     bool hasFocusedInput() const;
     void blurFocusedInput();
     std::string copyFocusedInput() const;
@@ -141,9 +152,21 @@ private:
     std::string pageTitle_  = "MacWeb 7.5";
     std::string statusText_ = "Ready";
     std::string hoveredUrl_;
+    bool overSelectableText_ = false;
     std::string currentHtml_;
     std::vector<std::string> history_;
     int historyIdx_ = -1;
+
+    // Interactive page text selection state (character-exact across rendered text runs)
+    bool selectingText_ = false;
+    bool hasSelection_ = false;
+    size_t selAnchorRun_ = 0;
+    size_t selAnchorChar_ = 0;
+    size_t selFocusRun_ = 0;
+    size_t selFocusChar_ = 0;
+    int selLastContentW_ = 400;
+    int selLastViewportH_ = 400;
+    std::function<void(const std::string&)> onClipboardWrite_;
 
     struct PageJsState;
     std::unique_ptr<PageJsState> pageJs_;

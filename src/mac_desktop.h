@@ -31,7 +31,9 @@ enum class DeskWinKind {
     AboutMac,
     GetInfo,           // Finder Get Info (Cmd+I)
     FindFile,          // Mac OS 7.5.5 Find File (Cmd+F)
-    EmptyTrashConfirm  // Authentic Empty Trash confirmation dialog
+    EmptyTrashConfirm, // Authentic Empty Trash confirmation dialog
+    KeyCaps,           // Classic Mac OS 7.5.5 Key Caps Desk Accessory
+    AlarmClock         // Classic Mac OS 7.5.5 Alarm Clock Desk Accessory
 };
 
 enum class FinderSortCol {
@@ -187,8 +189,12 @@ public:
     int desktopPattern() const { return deskPatternIdx_; }
     void setDesktopPattern(int idx) { deskPatternIdx_ = ((idx % 16) + 16) % 16; render(); }
 
-    // Launch one of the built-in 68000 native apps by name ("bounce", "qd", "moire", "hello")
+    // Launch one of the built-in 68000 native apps by name ("bounce", "qd", "moire", "hello", "browser")
+    // (Also delegates "browser-ppc" / "macweb-ppc" to launchBuiltinPPCApp!)
     bool launchBuiltin68kApp(const std::string& id);
+
+    // Launch one of the built-in native PowerPC PEF/CFM apps by name ("browser-ppc" / "macweb-ppc")
+    bool launchBuiltinPPCApp(const std::string& id);
 
     // Force-quit a running 68k app back to Finder
     void forceQuitApp();
@@ -217,6 +223,8 @@ public:
         return nullptr;
     }
     bool isResizingWindow() const { return resizeWinId_ >= 0; }
+    bool isDraggingWindow() const { return dragWinId_ >= 0 && dragOutlineActive_; }
+    MacRect dragOutlineRect() const { return dragOutlineRect_; }
     bool windowHasGrowBox(const DeskWindow& w) const;
     MacRect windowGrowRect(const DeskWindow& w) const;
     bool windowHasVScrollBar(const DeskWindow& w) const;
@@ -262,7 +270,16 @@ public:
     }
     void setTurboSpeed(bool enabled) { tb_.setTurboSpeed(enabled); }
     bool turboSpeed() const { return tb_.turboSpeed(); }
-    void setForce640x480(bool enabled) { tb_.setForce640x480(enabled); }
+    void setForce640x480(bool enabled) { force640x480_ = enabled; tb_.setForce640x480(enabled); }
+    bool force640x480() const { return force640x480_; }
+
+    // Text selection & Desk Accessories / Control Panel inspection (for UI & tests)
+    std::string selectedTeachText() const;
+    std::string selectedStickiesText() const;
+    const std::string& keyCapsText() const { return keyCapsText_; }
+    bool alarmClockExpanded() const { return alarmExpanded_; }
+    bool alarmClockEnabled() const { return alarmEnabled_; }
+    int controlPanelTab() const { return controlPanelTab_; }
 
     // Host notification callbacks
     std::function<void()> onBeep;
@@ -300,6 +317,8 @@ private:
     int dragWinId_ = -1;
     int dragOffX_ = 0;
     int dragOffY_ = 0;
+    bool dragOutlineActive_ = false;
+    MacRect dragOutlineRect_{};
     int resizeWinId_ = -1;
     int resizeOffX_ = 0;
     int resizeOffY_ = 0;
@@ -394,6 +413,8 @@ private:
     std::string textDocHostPath_;
     int textDocVolumeIdx_ = -1;
     size_t textCursor_ = 0;
+    size_t textSelAnchor_ = 0;
+    bool textSelecting_ = false;
     int16_t textFont_ = FONT_GENEVA;
 
     // Calculator
@@ -410,20 +431,44 @@ private:
     // Note Pad (8 pages)
     std::array<std::string, 8> notePages_;
     std::array<size_t, 8> noteCursors_{};
+    std::array<size_t, 8> noteSelAnchors_{};
+    bool noteSelecting_ = false;
     int notePage_ = 0;
 
     // Mac OS 7.5.5 Stickies
     std::string stickyText_;
     size_t stickyCursor_ = 0;
+    size_t stickySelAnchor_ = 0;
+    bool stickySelecting_ = false;
     int stickyColor_ = 0; // 0=Yellow, 1=Blue, 2=Green, 3=Pink
+
+    // Mac OS 7.5.5 Key Caps Desk Accessory
+    std::string keyCapsText_;
+    int16_t keyCapsFont_ = FONT_CHICAGO;
+    bool keyCapsShift_ = false;
+    char keyCapsHighlightChar_ = 0;
+    int keyCapsHighlightTimer_ = 0;
+
+    // Mac OS 7.5.5 Alarm Clock Desk Accessory
+    bool alarmExpanded_ = false;
+    bool alarmEnabled_ = false;
+    int alarmHour_ = 12;
+    int alarmMinute_ = 0;
+    bool alarmRinging_ = false;
+
+    // Mac OS 7.5.5 Multi-Tab Control Panels (0=General Controls, 1=Monitors & Sound, 2=Memory)
+    int controlPanelTab_ = 0;
+    bool force640x480_ = false;
 
     // Mac OS 7.5.5 Control Strip (bottom-left collapsible bar)
     bool controlStripExpanded_ = true;
 
-    // Embedded MacWeb 7.5 URL bar state (backed by tb_.webEngine())
+    // Embedded MacWeb 7.5 URL bar & text selection state (backed by tb_.webEngine())
     std::string webUrlInput_ = "about:home";
     size_t webUrlCursor_ = 10;
     bool webUrlFocused_ = false;
+    bool webSelecting_ = false;
+    MacRect webLastVp_{};
 
     // Status message toast
     std::string toastMsg_;
@@ -480,6 +525,9 @@ private:
     void renderGetInfo(const DeskWindow& w);
     void renderFindFile(const DeskWindow& w, bool active);
     void renderEmptyTrashConfirm(const DeskWindow& w);
+    void renderKeyCaps(const DeskWindow& w, bool active);
+    void renderAlarmClock(const DeskWindow& w);
+    void renderWindowDragOutline();
     void renderDragPreview();
     void renderBalloonHelp();
     void renderCursor();
@@ -504,16 +552,18 @@ private:
     void handleCalculatorClick(const DeskWindow& w, int lx, int ly);
     void handleCalculatorKey(char ch);
     void handlePuzzleClick(const DeskWindow& w, int lx, int ly);
-    void handleNotePadClick(const DeskWindow& w, int lx, int ly);
-    void handleStickiesClick(const DeskWindow& w, int lx, int ly);
-    void handleWebBrowserClick(const DeskWindow& w, int lx, int ly);
+    void handleNotePadClick(const DeskWindow& w, int lx, int ly, bool shift, bool dbl);
+    void handleStickiesClick(const DeskWindow& w, int lx, int ly, bool shift, bool dbl);
+    void handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool dbl);
     bool handleControlStripClick(int x, int y);
     void handleControlPanelClick(const DeskWindow& w, int lx, int ly);
     void handleAboutClick(const DeskWindow& w, int lx, int ly);
     void handleGetInfoClick(const DeskWindow& w, int lx, int ly);
     void handleFindFileClick(const DeskWindow& w, int lx, int ly, bool dbl);
     void handleEmptyTrashConfirmClick(const DeskWindow& w, int lx, int ly);
-    void handleTeachTextClick(const DeskWindow& w, int lx, int ly);
+    void handleKeyCapsClick(const DeskWindow& w, int lx, int ly);
+    void handleAlarmClockClick(const DeskWindow& w, int lx, int ly);
+    void handleTeachTextClick(const DeskWindow& w, int lx, int ly, bool shift, bool dbl);
 
     // Mac OS 7.5.5 Finder metadata, labels, sorting, trash & folders
     std::string metaKeyForHDItem(int idx) const;

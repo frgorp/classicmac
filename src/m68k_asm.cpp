@@ -800,6 +800,17 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.label("ev_keydown");
     a.moveL_a5_d(-238, 0);
     a.andW_imm_d(0x00FF, 0);
+    // Cmd+A (Select All), Cmd+C (Copy), Cmd+Q (Quit) via EventRecord.modifiers (-226(A5)) bit 8 (0x0100)
+    a.moveW_a5_d(-226, 3);
+    a.andW_imm_d(0x0100, 3);
+    a.beq("key_no_cmd");
+    a.cmpW_imm_d('a', 0); a.beq("do_sel_all");
+    a.cmpW_imm_d('A', 0); a.beq("do_sel_all");
+    a.cmpW_imm_d('c', 0); a.beq("do_copy");
+    a.cmpW_imm_d('C', 0); a.beq("do_copy");
+    a.cmpW_imm_d('q', 0); a.beq("do_exit");
+    a.cmpW_imm_d('Q', 0); a.beq("do_exit");
+    a.label("key_no_cmd");
     // If an HTML <input>/<textarea> on the page is focused, forward keystroke directly via _WebKey!
     a.moveW_d_d(0, 2); // save ascii in D2
     a.moveW_d_to_sp(0);
@@ -903,6 +914,8 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.moveW_d_d(1, 2); a.addW_imm_d(-6,  2); a.moveW_d_a5(2, -372); // stTextY
     a.bra("redraw");
 
+    a.label("do_sel_all"); a.trap(0xAE09); a.bra("redraw");
+    a.label("do_copy");    a.trap(0xAE0A); a.bra("ev_loop");
     a.label("go_back");   a.pea_pc("str_cmd_back"); a.trap(0xAE00); a.bra("redraw");
     a.label("go_home");   a.pea_pc("str_home_url"); a.trap(0xAE00); a.bra("redraw");
     a.label("go_repo");   a.pea_pc("str_repo_url"); a.trap(0xAE00); a.bra("redraw");
@@ -915,16 +928,12 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.label("key_home");  a.moveW_imm_to_sp(-30000); a.trap(0xAE03); a.bra("redraw");
     a.label("key_end");   a.moveW_imm_to_sp(30000);  a.trap(0xAE03); a.bra("redraw");
 
-    // Periodically refresh (every 4 ticks) so async HTTPS loads & scrollbar drags update smoothly!
+    // Auto-refresh immediately on nullEvent whenever async page/CSS/images/video/selection updated!
     a.label("check_refresh");
-    a.clrL_to_sp(); a.trap(0xA975); a.moveL_from_sp(0);
-    a.moveL_a5_d(-298, 1);
-    a.subW_d_d(1, 0);
-    a.cmpW_imm_d(4, 0);
-    a.blt("ev_loop");
-    a.clrL_to_sp(); a.trap(0xA975); a.moveL_from_sp(0);
-    a.moveL_d_a5(0, -298);
-    a.bra("redraw");
+    a.trap(0xAE08); // _WebPoll -> D0 = 1 if async update arrived
+    a.tstW_d(0);
+    a.bne("redraw");
+    a.bra("ev_loop");
 
     a.label("do_exit");
     a.trap(0xA9F4); // _ExitToShell

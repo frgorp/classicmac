@@ -759,5 +759,244 @@ TEST_F(DesktopOS755Fixture, FinderShortcutsNewFolderSelectAllTypeToSelectAndEmpt
     EXPECT_NE(desktop.activeWindow()->kind, DeskWinKind::EmptyTrashConfirm);
 }
 
+TEST_F(DesktopOS755Fixture, WindowDragShowsLiveDropOutlineAndCommitsOnMouseUp) {
+    desktop.setHiResMode(true);
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+    MacRect orig = hd->rect;
+
+    // Grab FinderHD title bar -> live drag starts with dotted outline tracking mouse
+    int grabX = orig.left + 80;
+    int grabY = orig.top - 10;
+    desktop.onMouseDown(grabX, grabY, false, false, false);
+    EXPECT_TRUE(desktop.isDraggingWindow());
+
+    // Drag +120px right, +70px down -> outline moves live while window rect waits for drop!
+    desktop.onMouseMove(grabX + 120, grabY + 70, true);
+    EXPECT_TRUE(desktop.isDraggingWindow());
+    MacRect outline = desktop.dragOutlineRect();
+    EXPECT_EQ(outline.left, orig.left + 120);
+    EXPECT_EQ(outline.top, orig.top + 70);
+    EXPECT_EQ(outline.width(), orig.width());
+    EXPECT_EQ(outline.height(), orig.height());
+    // Original window rect hasn't jumped prematurely before drop
+    hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    EXPECT_EQ(hd->rect.left, orig.left);
+    EXPECT_EQ(hd->rect.top, orig.top);
+
+    // Release mouse -> window commits cleanly to outline position!
+    desktop.onMouseUp(grabX + 120, grabY + 70);
+    EXPECT_FALSE(desktop.isDraggingWindow());
+    hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    EXPECT_EQ(hd->rect.left, orig.left + 120);
+    EXPECT_EQ(hd->rect.top, orig.top + 70);
+}
+
+TEST_F(DesktopOS755Fixture, SimpleTextAndStickiesSelectionHighlightCopyCutAndWordSelect) {
+    std::string clip;
+    tb.onSetClipboard = [&](const std::string& s) { clip = s; };
+    tb.onGetClipboard = [&]() { return clip; };
+
+    // Open a clean New SimpleText Doc via File -> item 0
+    desktop.onMouseDown(42, 10, false, false, false);
+    desktop.onMouseDown(45, 28, false, false, false);
+    desktop.onMouseUp(45, 28);
+    const DeskWindow* tt = desktop.activeWindow();
+    ASSERT_NE(tt, nullptr);
+    ASSERT_EQ(tt->kind, DeskWinKind::TeachText);
+
+    const std::string sample = "Classic Mac OS 7.5.5";
+    for (char ch : sample) desktop.onKeyDown(static_cast<uint8_t>(ch), 0, false, false);
+
+    // Double-click the first word "Classic" (at lx=20, ly=30) -> word selection!
+    desktop.onMouseDown(tt->rect.left + 20, tt->rect.top + 30, false, false, true);
+    desktop.onMouseUp(tt->rect.left + 20, tt->rect.top + 30);
+    EXPECT_EQ(desktop.selectedTeachText(), "Classic");
+
+    // Cmd+C copies ONLY the selected word
+    desktop.onKeyDown('c', 0, false, true);
+    EXPECT_EQ(clip, "Classic");
+
+    // Click & drag selection across the first line -> selects a substring & Cmd+X cuts ONLY that substring!
+    desktop.onMouseDown(tt->rect.left + 8, tt->rect.top + 30, false, false, false);
+    desktop.onMouseMove(tt->rect.left + 64, tt->rect.top + 30, true);
+    desktop.onMouseUp(tt->rect.left + 64, tt->rect.top + 30);
+    std::string dragged = desktop.selectedTeachText();
+    EXPECT_FALSE(dragged.empty());
+    EXPECT_LT(dragged.size(), sample.size());
+    desktop.onKeyDown('x', 0, false, true);
+    EXPECT_EQ(clip, dragged);
+    EXPECT_TRUE(desktop.selectedTeachText().empty());
+
+    // Cmd+A selects all remaining text in SimpleText
+    desktop.onKeyDown('a', 0, false, true);
+    EXPECT_EQ(desktop.selectedTeachText().size(), sample.size() - dragged.size());
+
+    // Shift+Left shrinks selection from the right
+    size_t fullLen = desktop.selectedTeachText().size();
+    desktop.onKeyDown(28, 0, true, false);
+    EXPECT_EQ(desktop.selectedTeachText().size(), fullLen - 1);
+
+    // Open Stickies via Control Strip slot 2 -> double-click word select + Cmd+A + Cmd+C
+    int sh = qd.screenHeight();
+    desktop.onMouseDown(115, sh - 12, false, false, false);
+    desktop.onMouseUp(115, sh - 12);
+    const DeskWindow* st = desktop.activeWindow();
+    ASSERT_NE(st, nullptr);
+    ASSERT_EQ(st->kind, DeskWinKind::Stickies);
+
+    desktop.onMouseDown(st->rect.left + 16, st->rect.top + 14, false, false, true);
+    desktop.onMouseUp(st->rect.left + 16, st->rect.top + 14);
+    EXPECT_EQ(desktop.selectedStickiesText(), "Mac");
+    desktop.onKeyDown('c', 0, false, true);
+    EXPECT_EQ(clip, "Mac");
+
+    desktop.onKeyDown('a', 0, false, true);
+    EXPECT_GT(desktop.selectedStickiesText().size(), 30u);
+}
+
+TEST_F(DesktopOS755Fixture, EmbeddedMacWebTextSelectionAndCopyWorks) {
+    std::string clip;
+    tb.onSetClipboard = [&](const std::string& s) { clip = s; };
+    tb.onGetClipboard = [&]() { return clip; };
+
+    tb.webEngine().loadHtml("about:seltest",
+                            "<html><body><h1>ClassicMac</h1><p>Authentic System 7.5.5 Browser</p></body></html>",
+                            false);
+    int sh = qd.screenHeight();
+    desktop.onMouseDown(4 + 3 * 48 + 16, sh - 15, false, false, false);
+    desktop.onMouseUp(4 + 3 * 48 + 16, sh - 15);
+    desktop.render();
+
+    const DeskWindow* wb = desktop.activeWindow();
+    ASSERT_NE(wb, nullptr);
+    ASSERT_EQ(wb->kind, DeskWinKind::WebBrowser);
+
+    // Cmd+A selects all web text, Cmd+C copies to host clipboard
+    desktop.onKeyDown('a', 0, false, true);
+    EXPECT_TRUE(tb.webEngine().hasTextSelection());
+    desktop.onKeyDown('c', 0, false, true);
+    EXPECT_NE(clip.find("ClassicMac"), std::string::npos);
+    EXPECT_NE(clip.find("Authentic System 7.5.5 Browser"), std::string::npos);
+}
+
+TEST_F(DesktopOS755Fixture, KeyCapsAlarmClockAndMultiTabControlPanels) {
+    int beepCount = 0;
+    desktop.onBeep = [&]() { beepCount++; };
+
+    // 1. Key Caps via Apple Menu item 11 (2 separators: item 1 & item 8)
+    desktop.onMouseDown(16, 10, false, false, false);
+    int keyCapsY = 21 + 9 * 16 + 2 * 9 + 8;
+    desktop.onMouseDown(24, keyCapsY, false, false, false);
+    desktop.onMouseUp(24, keyCapsY);
+    const DeskWindow* kc = desktop.activeWindow();
+    ASSERT_NE(kc, nullptr);
+    EXPECT_EQ(kc->kind, DeskWinKind::KeyCaps);
+
+    // Click Shift key (lx=30, ly=148) then 'Q' key (row 1, col 0 -> lx=34, ly=68)
+    desktop.onMouseDown(kc->rect.left + 30, kc->rect.top + 148, false, false, false);
+    desktop.onMouseUp(kc->rect.left + 30, kc->rect.top + 148);
+    desktop.onMouseDown(kc->rect.left + 34, kc->rect.top + 68, false, false, false);
+    desktop.onMouseUp(kc->rect.left + 34, kc->rect.top + 68);
+    desktop.onKeyDown('!', 0, false, false);
+    EXPECT_EQ(desktop.keyCapsText(), "Q!");
+
+    // 2. Alarm Clock via Apple Menu item 12
+    desktop.onMouseDown(16, 10, false, false, false);
+    int alarmY = 21 + 10 * 16 + 2 * 9 + 8;
+    desktop.onMouseDown(24, alarmY, false, false, false);
+    desktop.onMouseUp(24, alarmY);
+    const DeskWindow* ac = desktop.activeWindow();
+    ASSERT_NE(ac, nullptr);
+    EXPECT_EQ(ac->kind, DeskWinKind::AlarmClock);
+    EXPECT_FALSE(desktop.alarmClockExpanded());
+    EXPECT_EQ(ac->rect.height(), 32);
+
+    // Click expand lever (right side) -> expands to 88px tall
+    desktop.onMouseDown(ac->rect.right - 12, ac->rect.top + 14, false, false, false);
+    desktop.onMouseUp(ac->rect.right - 12, ac->rect.top + 14);
+    ac = desktop.activeWindow();
+    ASSERT_NE(ac, nullptr);
+    EXPECT_TRUE(desktop.alarmClockExpanded());
+    EXPECT_EQ(ac->rect.height(), 88);
+
+    // Enable alarm (lx=90, ly=74) and test bell (lx=130, ly=74)
+    desktop.onMouseDown(ac->rect.left + 90, ac->rect.top + 74, false, false, false);
+    desktop.onMouseUp(ac->rect.left + 90, ac->rect.top + 74);
+    EXPECT_TRUE(desktop.alarmClockEnabled());
+    desktop.onMouseDown(ac->rect.left + 130, ac->rect.top + 74, false, false, false);
+    desktop.onMouseUp(ac->rect.left + 130, ac->rect.top + 74);
+    EXPECT_GE(beepCount, 1);
+
+    // 3. Multi-Tab Control Panels via Apple Menu item 9
+    desktop.onMouseDown(16, 10, false, false, false);
+    int cpY = 21 + 7 * 16 + 2 * 9 + 8;
+    desktop.onMouseDown(24, cpY, false, false, false);
+    desktop.onMouseUp(24, cpY);
+    const DeskWindow* cp = desktop.activeWindow();
+    ASSERT_NE(cp, nullptr);
+    EXPECT_EQ(cp->kind, DeskWinKind::ControlPanel);
+    EXPECT_EQ(desktop.controlPanelTab(), 0);
+
+    // Switch to Tab 1 (Monitors & Sound) -> toggle Force 640x480 & click Test Sosumi
+    desktop.onMouseDown(cp->rect.left + 150, cp->rect.top + 12, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 150, cp->rect.top + 12);
+    EXPECT_EQ(desktop.controlPanelTab(), 1);
+    desktop.onMouseDown(cp->rect.left + 30, cp->rect.top + 132, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 30, cp->rect.top + 132);
+    EXPECT_TRUE(desktop.force640x480());
+    int beepsBefore = beepCount;
+    desktop.onMouseDown(cp->rect.left + 160, cp->rect.top + 162, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 160, cp->rect.top + 162);
+    EXPECT_GT(beepCount, beepsBefore);
+
+    // Switch to Tab 2 (Memory) -> toggle Classic 16 MHz & ArchPref PPC/68k/Auto
+    desktop.onMouseDown(cp->rect.left + 260, cp->rect.top + 12, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 260, cp->rect.top + 12);
+    EXPECT_EQ(desktop.controlPanelTab(), 2);
+    desktop.onMouseDown(cp->rect.left + 30, cp->rect.top + 106, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 30, cp->rect.top + 106);
+    EXPECT_FALSE(desktop.turboSpeed());
+    desktop.onMouseDown(cp->rect.left + 30, cp->rect.top + 90, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 30, cp->rect.top + 90);
+    EXPECT_TRUE(desktop.turboSpeed());
+    desktop.onMouseDown(cp->rect.left + 30, cp->rect.top + 164, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 30, cp->rect.top + 164);
+    EXPECT_EQ(desktop.archPref(), ArchPref::PPC);
+    desktop.onMouseDown(cp->rect.left + 30, cp->rect.top + 180, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 30, cp->rect.top + 180);
+    EXPECT_EQ(desktop.archPref(), ArchPref::M68k);
+}
+
+TEST_F(DesktopOS755Fixture, MacWebPPCIconOnMacintoshHDAndBuiltinLaunch) {
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+    bool foundMacWebPPC = false;
+    for (int i = 0; i < 16; ++i) {
+        if (desktop.finderItemNameAt(*hd, i) == "MacWeb (PPC)") {
+            foundMacWebPPC = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(foundMacWebPPC);
+
+    // Launch native PowerPC MacWeb via both launchBuiltinPPCApp and launchBuiltin68kApp("browser-ppc")!
+    ASSERT_TRUE(desktop.launchBuiltinPPCApp("browser-ppc"));
+    EXPECT_TRUE(desktop.isRunningPPCApp());
+    for (int f = 0; f < 4; ++f) desktop.tick();
+    EXPECT_GT(desktop.ppcCpu().totalInstructions, 20u);
+    desktop.forceQuitApp();
+    EXPECT_FALSE(desktop.isRunningPPCApp());
+
+    ASSERT_TRUE(desktop.launchBuiltin68kApp("browser-ppc"));
+    EXPECT_TRUE(desktop.isRunningPPCApp());
+    desktop.forceQuitApp();
+    EXPECT_FALSE(desktop.isRunningPPCApp());
+}
+
 } // namespace
 } // namespace mac

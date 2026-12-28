@@ -45,6 +45,12 @@ bool hasRGBNear(const mac::QuickDraw& qd, int x0, int y0, int x1, int y1,
     return false;
 }
 
+mac::RGBColor readRGB(const mac::QuickDraw& qd, int x, int y) {
+    const uint8_t* fb = qd.colorFramebuffer();
+    const size_t o = static_cast<size_t>((y * qd.screenWidth() + x) * 3);
+    return {fb[o], fb[o + 1], fb[o + 2]};
+}
+
 class BrowserRenderingFixture : public ::testing::Test {
 protected:
     mac::Memory mem;
@@ -749,4 +755,321 @@ TEST(BrowserHttpClientTest, CharsetWindows1252DecodingAndEtagConditional304) {
     EXPECT_TRUE(merged.fromCache);
     EXPECT_EQ(merged.statusCode, 304);
     EXPECT_EQ(merged.bodyAsString(), cssBody);
+}
+
+TEST_F(BrowserRenderingFixture, TextSelectionHighlightCopyAndMonochrome) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:seltest",
+        "<!DOCTYPE html><html><body style='margin:0;padding:12px;background:#ffffff;color:#000000;"
+        "font-family:Arial,sans-serif;font-size:16px;line-height:24px;'>"
+        "<p style='margin:0 0 8px 0;'>Hello Classic Macintosh</p>"
+        "<p style='margin:0 0 8px 0;'>Second Line Copyable</p>"
+        "<p style='margin:0;'><a href='about:home'>LinkText</a></p>"
+        "</body></html>", false);
+    web.render(vp, false);
+
+    // 1. Hover over selectable text sets isOverSelectableText() == true; empty corner sets false
+    bool sawOverText = false;
+    for (int x = 16; x < 160 && !sawOverText; x += 10) {
+        web.handleMouseMove(x, 20, vp, false);
+        if (web.isOverSelectableText()) sawOverText = true;
+    }
+    EXPECT_TRUE(sawOverText);
+    web.handleMouseMove(580, 420, vp, false);
+    EXPECT_FALSE(web.isOverSelectableText());
+
+    // 2. Double-click word selection on "Classic" (middle of line 1)
+    bool selectedWord = false;
+    for (int x = 56; x <= 110 && !selectedWord; x += 6) {
+        if (web.beginTextSelection(x, 20, vp, false, true) && web.selectedText() == "Classic") {
+            selectedWord = true;
+        }
+    }
+    EXPECT_TRUE(selectedWord);
+    EXPECT_TRUE(web.hasTextSelection());
+    EXPECT_EQ(web.selectedText(), "Classic");
+
+    // Soft blue Mac OS 7.5.5 highlight ({176, 210, 255}) must paint over white background!
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 40, 8, 160, 40, 176, 210, 255, 8));
+
+    // 3. 1-bit monochrome mode XOR-inverts the selected region!
+    qd.setColorMode(false);
+    web.clearTextSelection();
+    web.render(vp, false);
+    int blackBefore = 0;
+    for (int y = 12; y < 32; ++y)
+        for (int x = 50; x < 120; ++x)
+            if (qd.getPixelGlobal(x, y)) ++blackBefore;
+    web.selectAllText();
+    web.render(vp, false);
+    int blackAfter = 0;
+    for (int y = 12; y < 32; ++y)
+        for (int x = 50; x < 120; ++x)
+            if (qd.getPixelGlobal(x, y)) ++blackAfter;
+    EXPECT_GT(blackAfter, blackBefore + 100);
+
+    // 4. Multi-line click-and-drag selection across line 1 -> line 2
+    qd.setColorMode(true);
+    web.clearTextSelection();
+    web.render(vp, false);
+    EXPECT_FALSE(hasRGBNear(qd, 10, 8, 220, 72, 176, 210, 255, 8));
+    EXPECT_TRUE(web.beginTextSelection(14, 20, vp, false, false));
+    EXPECT_TRUE(web.isSelectingText());
+    EXPECT_TRUE(web.updateTextSelection(180, 52));
+    web.endTextSelection();
+    EXPECT_FALSE(web.isSelectingText());
+    EXPECT_TRUE(web.hasTextSelection());
+    std::string dragged = web.selectedText();
+    EXPECT_NE(dragged.find("Hello"), std::string::npos);
+    EXPECT_NE(dragged.find('\n'), std::string::npos);
+    EXPECT_NE(dragged.find("Second"), std::string::npos);
+
+    // 5. Select All copies entire visible body
+    web.selectAllText();
+    std::string all = web.selectedText();
+    EXPECT_NE(all.find("Hello Classic Macintosh"), std::string::npos);
+    EXPECT_NE(all.find("Second Line Copyable"), std::string::npos);
+    EXPECT_NE(all.find("LinkText"), std::string::npos);
+
+    web.clearTextSelection();
+    EXPECT_FALSE(web.hasTextSelection());
+    EXPECT_TRUE(web.selectedText().empty());
+}
+
+TEST_F(BrowserRenderingFixture, CssPositionFixedAndStickyScrollBehavior) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:posfixedsticky",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin: 0; padding: 0; background: #ffffff; height: 1400px; }"
+        ".fixed-bar { position: fixed; top: 8px; left: 12px; width: 160px; height: 28px; background: #1565c0; color: #ffffff; }"
+        ".top-block { width: 160px; height: 60px; margin-left: 220px; background: #e53935; }"
+        ".sticky-wrap { margin-top: 80px; margin-left: 220px; width: 180px; height: 320px; background: #f5f5f5; }"
+        ".sticky-hdr { position: sticky; top: 44px; width: 180px; height: 32px; background: #2e7d32; color: #ffffff; }"
+        "</style></head><body>"
+        "<div class='fixed-bar'>Fixed Header</div>"
+        "<div class='top-block'>Top Block</div>"
+        "<div class='sticky-wrap'><div class='sticky-hdr'>Sticky Header</div></div>"
+        "</body></html>", false);
+
+    // At scrollY = 0: fixed blue at y=8..36, red at y=0..60, sticky green at natural y=140..172
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 12, 8, 170, 36, 21, 101, 192, 12));
+    EXPECT_TRUE(hasRGBNear(qd, 220, 4, 380, 56, 229, 57, 53, 12));
+    EXPECT_FALSE(hasRGBNear(qd, 220, 44, 400, 76, 46, 125, 50, 12));
+    EXPECT_TRUE(hasRGBNear(qd, 220, 130, 400, 190, 46, 125, 50, 12));
+
+    // Scroll to 220px: fixed blue STILL at y=8..36, red scrolled offscreen, sticky green STUCK at y=44..76!
+    web.scrollTo(220);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 12, 8, 170, 36, 21, 101, 192, 12));
+    EXPECT_FALSE(hasRGBNear(qd, 220, 0, 380, 56, 229, 57, 53, 12));
+    EXPECT_TRUE(hasRGBNear(qd, 220, 44, 400, 76, 46, 125, 50, 12));
+
+    // Scroll past sticky parent bottom (scrollY = 560): fixed blue STILL at y=8..36, sticky green scrolled offscreen!
+    web.scrollTo(560);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 12, 8, 170, 36, 21, 101, 192, 12));
+    EXPECT_FALSE(hasRGBNear(qd, 220, 40, 400, 90, 46, 125, 50, 12));
+}
+
+TEST_F(BrowserRenderingFixture, Html5DialogAndRangeColorDateInputs) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:dialogforms",
+        "<!DOCTYPE html><html><body style='margin:0;padding:10px;background:#ffffff;'>"
+        "<form action='about:submitted' method='get'>"
+        "<div><input id='rng' type='range' name='vol' min='0' max='100' step='10' value='20' oninput=\"window.lastVol=this.value;\"></div>"
+        "<div style='margin-top:6px;'><input id='clr' type='color' name='tint' value='#ff0000'></div>"
+        "<div style='margin-top:6px;'><input id='dt' type='date' name='when' value='2026-12-28'></div>"
+        "<div style='margin-top:6px;'><input id='sub' type='submit' value='Send'></div>"
+        "</form>"
+        "<dialog id='dlg' style='top:160px;left:180px;width:240px;height:80px;background:#6a1b9a;color:#ffffff;'>"
+        "<p>Modal Dialog Content</p></dialog>"
+        "</body></html>", true);
+    web.render(vp, false);
+
+    // 1. <dialog> starts closed -> purple (#6a1b9a) must NOT appear!
+    EXPECT_FALSE(hasRGBNear(qd, 160, 140, 440, 280, 106, 27, 154, 15));
+    // 2. <input type="range"> renders blue fill (#1a73e8) and <input type="color"> renders red swatch (#ff0000)!
+    EXPECT_TRUE(hasRGBNear(qd, 10, 10, 160, 34, 26, 115, 232, 20));
+    EXPECT_TRUE(hasRGBNear(qd, 10, 32, 70, 68, 255, 0, 0, 15));
+
+    // 3. Click right side of range slider (x ~ 130, y ~ 20) -> value updates toward 80..100 & fires oninput!
+    EXPECT_TRUE(web.handleClick(130, 20, vp, false));
+    std::string volStr = web.evalConsole("window.lastVol");
+    EXPECT_TRUE(volStr == "80" || volStr == "90" || volStr == "100") << "lastVol=" << volStr;
+
+    // 4. Click color swatch (x ~ 30, y ~ 48) -> cycles color!
+    EXPECT_TRUE(web.handleClick(30, 48, vp, false));
+
+    // 5. Open <dialog> via showModal() -> purple modal dialog appears!
+    web.evalConsole("document.getElementById('dlg').showModal()");
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 160, 140, 440, 280, 106, 27, 154, 20));
+
+    // 6. Close <dialog> with returnValue -> hidden again!
+    web.evalConsole("document.getElementById('dlg').close('accepted')");
+    EXPECT_EQ(web.evalConsole("document.getElementById('dlg').returnValue"), "accepted");
+    web.render(vp, false);
+    EXPECT_FALSE(hasRGBNear(qd, 160, 140, 440, 280, 106, 27, 154, 20));
+
+    // 7. Submit form via Enter inside <input type="date"> -> query includes vol, tint, when!
+    bool focusedDate = false;
+    for (int y = 68; y <= 116 && !focusedDate; y += 4) {
+        if (web.handleClick(40, y, vp, false) && web.hasFocusedInput()) focusedDate = true;
+    }
+    EXPECT_TRUE(focusedDate);
+    EXPECT_TRUE(web.hasFocusedInput());
+    EXPECT_TRUE(web.handleKeyDown('\r', false, false));
+    EXPECT_NE(web.currentUrl().find("vol=" + volStr), std::string::npos);
+    EXPECT_NE(web.currentUrl().find("when=2026-12-28"), std::string::npos);
+    EXPECT_NE(web.currentUrl().find("tint=%23"), std::string::npos);
+    EXPECT_EQ(web.currentUrl().find("tint=%23ff0000"), std::string::npos);
+}
+
+TEST_F(BrowserRenderingFixture, CssFilterEffectsAndObjectFitCoverContain) {
+    mac::WebEngine web(qd);
+    // 200x100 3-band SVG: left 50px red (#ff0000), middle 100px green (#00cc00), right 50px blue (#0000ff)
+    const std::string svgUri =
+        "data:image/svg+xml,"
+        "%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%27200%27%20height%3D%27100%27%3E"
+        "%3Crect%20x%3D%270%27%20y%3D%270%27%20width%3D%2750%27%20height%3D%27100%27%20fill%3D%27%23ff0000%27%2F%3E"
+        "%3Crect%20x%3D%2750%27%20y%3D%270%27%20width%3D%27100%27%20height%3D%27100%27%20fill%3D%27%2300cc00%27%2F%3E"
+        "%3Crect%20x%3D%27150%27%20y%3D%270%27%20width%3D%2750%27%20height%3D%27100%27%20fill%3D%27%230000ff%27%2F%3E"
+        "%3C%2Fsvg%3E";
+
+    const std::string html =
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin: 0; padding: 10px; background: #ffffff; }"
+        ".row { display: flex; gap: 12px; margin-bottom: 12px; }"
+        ".box { width: 60px; height: 60px; }"
+        ".dim { background: #ff0000; filter: brightness(0.5); }"
+        "</style></head><body>"
+        "<div class='row'>"
+        "<div class='box' style='background:#ff0000; filter:grayscale(1);'></div>"
+        "<div class='box' style='background:#0000ff; filter:invert(1);'></div>"
+        "<div class='box dim'></div>"
+        "</div>"
+        "<div class='row'>"
+        "<img style='width:100px;height:100px;object-fit:cover;background:#fff59d;' src=\"" + svgUri + "\">"
+        "<img style='width:100px;height:100px;object-fit:contain;background:#fff59d;' src=\"" + svgUri + "\">"
+        "</div>"
+        "</body></html>";
+
+    web.loadHtml("about:filterfit", html, false);
+    web.render(vp, false);
+
+    // 1. Grayscale(1) on #ff0000 -> neutral gray (~54,54,54), zero red saturation!
+    auto gPix = readRGB(qd, 40, 40);
+    EXPECT_LE(std::abs(int(gPix.r) - int(gPix.g)), 3);
+    EXPECT_LE(std::abs(int(gPix.g) - int(gPix.b)), 3);
+    EXPECT_NEAR(gPix.r, 54, 8);
+
+    // 2. Invert(1) on #0000ff -> pure yellow (#ffff00)!
+    auto invPix = readRGB(qd, 112, 40);
+    EXPECT_GE(invPix.r, 245);
+    EXPECT_GE(invPix.g, 245);
+    EXPECT_LE(invPix.b, 10);
+
+    // 3. Stylesheet rule `.dim { filter: brightness(0.5); }` on #ff0000 -> dark red (~128, 0, 0)!
+    auto dimPix = readRGB(qd, 184, 40);
+    EXPECT_NEAR(dimPix.r, 128, 8);
+    EXPECT_LE(dimPix.g, 8);
+    EXPECT_LE(dimPix.b, 8);
+
+    // 4. object-fit: cover on 200x100 3-band image in 100x100 box (x=10..110, y=82..182):
+    //    center 100px green fills entire 100x100 box; red left & blue right bands cropped off!
+    auto covL = readRGB(qd, 20, 132);
+    auto covR = readRGB(qd, 100, 132);
+    EXPECT_GE(covL.g, 180); EXPECT_LE(covL.r, 20);
+    EXPECT_GE(covR.g, 180); EXPECT_LE(covR.b, 20);
+
+    // 5. object-fit: contain on 200x100 image in 100x100 box (x=122..222, y=82..182):
+    //    top/bottom 25px letterbox bands show #fff59d yellow, middle shows left-red, center-green, right-blue!
+    auto conTop = readRGB(qd, 172, 92);
+    auto conL   = readRGB(qd, 134, 132);
+    auto conMid = readRGB(qd, 172, 132);
+    auto conR   = readRGB(qd, 210, 132);
+    EXPECT_NEAR(conTop.r, 255, 10); EXPECT_NEAR(conTop.g, 245, 10); EXPECT_NEAR(conTop.b, 157, 12);
+    EXPECT_GE(conL.r, 220); EXPECT_LE(conL.g, 20);
+    EXPECT_GE(conMid.g, 180); EXPECT_LE(conMid.r, 20);
+    EXPECT_GE(conR.b, 220); EXPECT_LE(conR.r, 20);
+}
+
+TEST_F(BrowserRenderingFixture, QuickJsSprint3WebApis) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/start",
+        "<!DOCTYPE html><html><body style='margin:0;height:1400px;'>"
+        "<div id='target' style='width:220px;height:48px;'>Initial</div>"
+        "<script>\n"
+        "window.res = {};\n"
+        "// 1. TextEncoder / TextDecoder UTF-8 round-trip\n"
+        "var enc = new TextEncoder().encode('Mac\\u00e9 \\u20ac');\n"
+        "window.res.encLen = enc.length;\n"
+        "window.res.decStr = new TextDecoder('utf-8').decode(enc);\n"
+        "// 2. AbortController + fetch abort\n"
+        "var ac = new AbortController();\n"
+        "window.res.abortFired = false;\n"
+        "ac.signal.addEventListener('abort', function() { window.res.abortFired = true; });\n"
+        "ac.abort('user-cancel');\n"
+        "window.res.aborted = ac.signal.aborted;\n"
+        "window.res.reason = String(ac.signal.reason);\n"
+        "fetch('data:text/plain,ok', { signal: ac.signal }).catch(function(e) { window.res.fetchAborted = String(e); });\n"
+        "// 3. crypto.getRandomValues + randomUUID\n"
+        "var buf = new Uint8Array(16);\n"
+        "crypto.getRandomValues(buf);\n"
+        "var sum = 0; for (var i = 0; i < buf.length; i++) sum += buf[i];\n"
+        "window.res.randSum = sum;\n"
+        "window.res.uuid = crypto.randomUUID();\n"
+        "// 4. navigator.clipboard.writeText / readText\n"
+        "navigator.clipboard.writeText('MacWeb Clipboard 7.5').then(function() {\n"
+        "  return navigator.clipboard.readText();\n"
+        "}).then(function(t) { window.res.clip = t; });\n"
+        "// 5. MutationObserver + ResizeObserver\n"
+        "window.res.muts = [];\n"
+        "var tgt = document.getElementById('target');\n"
+        "var mo = new MutationObserver(function(recs) {\n"
+        "  recs.forEach(function(r) { window.res.muts.push(r.type + ':' + (r.attributeName || '')); });\n"
+        "});\n"
+        "mo.observe(tgt, { attributes: true, childList: true });\n"
+        "tgt.setAttribute('data-state', 'ready');\n"
+        "tgt.appendChild(document.createElement('span'));\n"
+        "var ro = new ResizeObserver(function(entries) {\n"
+        "  if (entries.length) window.res.roSize = entries[0].contentRect.width + 'x' + entries[0].contentRect.height;\n"
+        "});\n"
+        "ro.observe(tgt);\n"
+        "// 6. history.pushState / replaceState\n"
+        "history.pushState({ step: 1 }, '', '/app/v2?tab=3');\n"
+        "window.res.hist1 = location.pathname + location.search + ':' + history.state.step;\n"
+        "history.replaceState({ step: 2 }, '', '/app/v3');\n"
+        "window.res.hist2 = location.pathname + ':' + history.state.step;\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+
+    EXPECT_EQ(web.currentUrl(), "https://classic.example/app/v3");
+    EXPECT_EQ(web.evalConsole("window.res.decStr"), "Mac\xC3\xA9 \xE2\x82\xAC");
+    EXPECT_EQ(web.evalConsole("window.res.encLen"), "9");
+    EXPECT_EQ(web.evalConsole("window.res.abortFired"), "true");
+    EXPECT_EQ(web.evalConsole("window.res.aborted"), "true");
+    EXPECT_EQ(web.evalConsole("window.res.reason"), "user-cancel");
+    EXPECT_EQ(web.evalConsole("window.res.fetchAborted"), "user-cancel");
+    EXPECT_GT(std::atoi(web.evalConsole("window.res.randSum").c_str()), 0);
+    std::string uuid = web.evalConsole("window.res.uuid");
+    EXPECT_EQ(uuid.size(), 36u);
+    EXPECT_EQ(uuid[14], '4');
+    EXPECT_EQ(web.evalConsole("window.res.clip"), "MacWeb Clipboard 7.5");
+    std::string muts = web.evalConsole("window.res.muts.join(',')");
+    EXPECT_NE(muts.find("attributes:data-state"), std::string::npos);
+    EXPECT_NE(muts.find("childList:"), std::string::npos);
+    EXPECT_EQ(web.evalConsole("window.res.roSize"), "220x48");
+    EXPECT_EQ(web.evalConsole("window.res.hist1"), "/app/v2?tab=3:1");
+    EXPECT_EQ(web.evalConsole("window.res.hist2"), "/app/v3:2");
+
+    // 7. window.scrollTo / window.scrollBy update WebEngine::scrollY() & window.scrollY!
+    web.evalConsole("window.scrollTo(0, 180)");
+    EXPECT_EQ(web.scrollY(), 180);
+    EXPECT_EQ(web.evalConsole("window.scrollY"), "180");
+    web.evalConsole("window.scrollBy({ top: 40 })");
+    EXPECT_EQ(web.scrollY(), 220);
+    EXPECT_EQ(web.evalConsole("window.pageYOffset"), "220");
 }
