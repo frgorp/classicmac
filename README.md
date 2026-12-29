@@ -8,13 +8,13 @@ Just build and run `./classicmac` (Linux) or `classicmac.exe` (Windows x64) to b
 
 ## Screenshots
 
-| ClassicMac WebAssembly — Mac OS 7.5.5 Desktop in the Browser (Platinum Shell + IDBFS) | ClassicMac WebAssembly — Live PowerPC App (`72 MB` 32-Bit `EXT_RAM` + Web Audio) |
+| ClassicMac WebAssembly — Crisp 1:1 Mac OS 7.5.5 Desktop (WebGL Sharp-Bilinear + IDBFS) | ClassicMac WebAssembly — Zero-VM Direct Standalone App (`?app=iron-crusade`) |
 | :---: | :---: |
-| ![ClassicMac WebAssembly Desktop](docs/screenshots/wasm_browser_desktop.png) | ![ClassicMac WebAssembly PowerPC](docs/screenshots/wasm_browser_iron_crusade.png) |
+| ![ClassicMac WebAssembly Desktop](docs/screenshots/wasm_browser_desktop.png) | ![ClassicMac WebAssembly Standalone App](docs/screenshots/wasm_browser_iron_crusade.png) |
 
-| `Iron Crusade: Sector 40K` — Combined Arms (Crusade + Solar Guard) Live in ClassicMac PPC | `Iron Crusade: Sector 40K` — Solar Guard Regiment (Tanks, Artillery, Officer Aura & SFX) |
+| ClassicMac WebAssembly — Direct Standalone App Launcher (`?mode=app`, No VM Boot) | `Iron Crusade: Sector 40K` — Solar Guard Regiment (Tanks, Artillery, Officer Aura & SFX) |
 | :---: | :---: |
-| ![Iron Crusade 40K Combined Arms PPC](docs/screenshots/iron_crusade_40k_ppc.png) | ![Iron Crusade 40K Solar Guard](docs/screenshots/iron_crusade_40k_guard.png) |
+| ![ClassicMac Direct App Launcher](docs/screenshots/wasm_browser_standalone_launcher.png) | ![Iron Crusade 40K Solar Guard](docs/screenshots/iron_crusade_40k_guard.png) |
 
 | Intel Mac UEFI Bare-Metal OS (`BOOTX64.EFI` on OVMF GOP) | Raspberry Pi 3B AArch64 Bare-Metal OS (`kernel8.img` VideoCore FB) |
 | :---: | :---: |

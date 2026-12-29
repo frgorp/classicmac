@@ -1,6 +1,8 @@
 :root {
   --desk-bg: #c6c2b7;
   --desk-bg-edge: #ada89b;
+  --studio-bg: #1c1f26;
+  --studio-bg-edge: #111318;
   --platinum-hi: #f4f2ec;
   --platinum-mid: #e1ded4;
   --platinum-low: #cfcbc0;
@@ -54,16 +56,16 @@ html, body {
 }
 
 /* =========================================================================
-   Top Platinum Hardware Control Strip
+   Top Platinum Hardware Control Strip (Desktop Mode)
    ========================================================================= */
 .control-strip {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   min-height: 44px;
-  padding: 6px 14px;
+  padding: 6px 12px;
   background: linear-gradient(180deg, var(--platinum-hi) 0%, var(--platinum-mid) 52%, var(--platinum-low) 100%);
   border-bottom: 1px solid var(--platinum-shadow);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 1px 3px rgba(0, 0, 0, 0.14);
@@ -73,7 +75,7 @@ html, body {
 .brand-group {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -81,8 +83,8 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   flex-shrink: 0;
 }
 
@@ -101,7 +103,7 @@ html, body {
   height: 22px;
   padding: 0 7px;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--ink-secondary);
   background: rgba(255, 255, 255, 0.52);
   border: 1px solid var(--platinum-shadow);
@@ -110,13 +112,13 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 245px;
+  max-width: 210px;
 }
 
 .controls-group {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-wrap: nowrap;
   justify-content: flex-end;
   min-width: 0;
@@ -125,9 +127,9 @@ html, body {
 .plat-btn,
 .plat-select {
   height: 26px;
-  padding: 0 8px;
+  padding: 0 7px;
   font-family: var(--font-ui);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--ink-primary);
   background: linear-gradient(180deg, #f8f7f3 0%, #e4e1d8 100%);
@@ -153,6 +155,9 @@ html, body {
 
 .plat-btn:focus-visible,
 .plat-select:focus-visible,
+.sa-btn:focus-visible,
+.app-tile:focus-visible,
+.launcher-dropzone:focus-visible,
 #mac-screen:focus-visible {
   outline: 2px solid var(--accent-mac);
   outline-offset: 1px;
@@ -162,7 +167,6 @@ html, body {
   background: linear-gradient(180deg, #d0cdc2 0%, #dedbd0 100%);
   border-color: #55524b;
   box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.22);
-  color: var(--ink-primary);
 }
 
 .plat-btn-primary {
@@ -176,10 +180,6 @@ html, body {
 .plat-btn-primary:hover {
   background: linear-gradient(180deg, #4779b5 0%, #325f96 100%);
   border-color: #173252;
-}
-
-.plat-btn-primary:active {
-  background: linear-gradient(180deg, #254a76 0%, #2e598e 100%);
 }
 
 .plat-btn-stop {
@@ -196,14 +196,114 @@ html, body {
 }
 
 .plat-select {
-  padding-right: 18px;
-  max-width: 142px;
+  padding-right: 14px;
+  max-width: 132px;
+}
+
+/* =========================================================================
+   Slim 34px Standalone Direct-App Bar
+   ========================================================================= */
+.standalone-bar {
+  display: none;
+  flex: 0 0 34px;
+  height: 34px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 12px;
+  background: rgba(24, 27, 34, 0.94);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  color: #eceef2;
+  z-index: 20;
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+
+.standalone-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.standalone-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.standalone-app-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.standalone-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: #b7c2d4;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 3px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.standalone-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.sa-btn {
+  height: 22px;
+  padding: 0 8px;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 500;
+  color: #e4e7ee;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 110ms ease, border-color 110ms ease;
+}
+
+.sa-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.sa-btn[aria-pressed="true"] {
+  background: rgba(74, 130, 198, 0.34);
+  border-color: rgba(120, 174, 236, 0.55);
+  color: #ffffff;
+}
+
+.sa-btn-close {
+  background: rgba(182, 64, 52, 0.72);
+  border-color: rgba(235, 118, 106, 0.5);
+  color: #ffffff;
+}
+
+.sa-btn-close:hover {
+  background: rgba(202, 74, 60, 0.9);
 }
 
 /* =========================================================================
    Center Stage & Molded Macintosh Display Housing
    ========================================================================= */
 .stage {
+  position: relative;
   flex: 1 1 auto;
   display: flex;
   align-items: center;
@@ -265,12 +365,16 @@ html, body {
   width: auto;
   height: auto;
   background: #000000;
-  image-rendering: pixelated;
-  image-rendering: crisp-edges;
+  image-rendering: auto;
   user-select: none;
   -webkit-user-select: none;
   touch-action: none;
   outline: none;
+}
+
+#mac-screen.pixelated-exact {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
 }
 
 #mac-screen.hide-host-cursor {
@@ -297,6 +401,322 @@ html, body {
 
 .app-shell.crt-enabled .crt-overlay {
   opacity: 1;
+}
+
+/* =========================================================================
+   Standalone Mode Overrides (Bezel-Free Edge-to-Edge Direct App Shell)
+   ========================================================================= */
+.app-shell.mode-standalone {
+  background: radial-gradient(circle at 50% 30%, var(--studio-bg) 0%, var(--studio-bg-edge) 100%);
+}
+
+.app-shell.mode-standalone .control-strip {
+  display: none;
+}
+
+.app-shell.mode-standalone .standalone-bar {
+  display: flex;
+}
+
+.app-shell.mode-standalone .stage {
+  padding: 0;
+  background: transparent;
+}
+
+.app-shell.mode-standalone .monitor-housing {
+  max-width: none;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.app-shell.mode-standalone .crt-bezel {
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: #0d0f13;
+  box-shadow: none;
+}
+
+.app-shell.mode-standalone .canvas-viewport {
+  inset: 0;
+}
+
+.app-shell.mode-standalone #mac-screen {
+  box-shadow: 0 18px 54px rgba(0, 0, 0, 0.65);
+}
+
+.app-shell.mode-standalone .monitor-chin {
+  display: none;
+}
+
+.app-shell.mode-standalone.launcher-open .monitor-housing {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* Auto-hide floating standalone bar while in fullscreen */
+.app-shell.mode-standalone:fullscreen .standalone-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  opacity: 0;
+  transform: translateY(-100%);
+}
+
+.app-shell.mode-standalone:fullscreen.fs-bar-visible .standalone-bar {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* =========================================================================
+   Direct Standalone App Launcher Card (Authentic Classic Platinum, Zero VM)
+   ========================================================================= */
+.standalone-launcher {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  overflow-y: auto;
+  z-index: 15;
+}
+
+.standalone-launcher[hidden] {
+  display: none;
+}
+
+.launcher-card {
+  width: min(760px, 100%);
+  padding: 22px 24px 18px;
+  background: linear-gradient(180deg, var(--platinum-hi) 0%, var(--platinum-mid) 68%, #d6d2c7 100%);
+  border: 1px solid #7d796f;
+  border-radius: 6px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 24px 60px rgba(0, 0, 0, 0.52),
+    0 4px 14px rgba(0, 0, 0, 0.28);
+}
+
+.launcher-header {
+  margin-bottom: 14px;
+}
+
+.launcher-title-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.launcher-mac-badge {
+  width: 34px;
+  height: 40px;
+  flex-shrink: 0;
+  border: 2px solid #2b2c30;
+  border-radius: 4px;
+  background:
+    linear-gradient(180deg, #272b33 0%, #272b33 56%, transparent 56%) center 5px / 22px 20px no-repeat,
+    linear-gradient(180deg, #f3f1eb 0%, #dad6cb 100%);
+  box-shadow: inset 0 1px 0 #ffffff;
+}
+
+.launcher-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--ink-primary);
+}
+
+.launcher-sub {
+  margin: 3px 0 0;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.launcher-notice {
+  margin: 0 0 12px;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #1f442a;
+  background: #e1f0e5;
+  border: 1px solid #8eb699;
+  border-radius: 3px;
+}
+
+.launcher-notice[hidden] {
+  display: none;
+}
+
+.launcher-dropzone {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 16px 18px;
+  margin-bottom: 14px;
+  font-family: var(--font-ui);
+  color: var(--ink-primary);
+  background: linear-gradient(180deg, #f9f8f4 0%, #eae7de 100%);
+  border: 2px dashed #5d7899;
+  border-radius: 5px;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.06);
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.launcher-dropzone:hover {
+  background: linear-gradient(180deg, #ffffff 0%, #f1efe7 100%);
+  border-color: var(--accent-mac);
+}
+
+.dropzone-icon {
+  color: var(--accent-mac);
+  display: flex;
+}
+
+.dropzone-primary {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--accent-mac);
+}
+
+.dropzone-sub {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  text-align: center;
+}
+
+.launcher-section-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-secondary);
+  margin: 0 0 8px;
+}
+
+.launcher-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.app-tile {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  text-align: left;
+  font-family: var(--font-ui);
+  color: var(--ink-primary);
+  background: linear-gradient(180deg, #faf9f6 0%, #e5e2d8 100%);
+  border: 1px solid #969286;
+  border-radius: 4px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 1px 2px rgba(0, 0, 0, 0.08);
+  cursor: pointer;
+  min-width: 0;
+  transition: background 110ms ease, border-color 110ms ease, transform 90ms ease;
+}
+
+.app-tile:hover {
+  background: linear-gradient(180deg, #ffffff 0%, #eeeae1 100%);
+  border-color: var(--accent-mac);
+  transform: translateY(-1px);
+}
+
+.app-tile:active {
+  transform: translateY(0);
+  background: linear-gradient(180deg, #d8d4c8 0%, #e6e3d9 100%);
+}
+
+.app-tile-featured {
+  grid-column: span 2;
+  background: linear-gradient(180deg, #edf2f8 0%, #d4deea 100%);
+  border-color: #5b799c;
+}
+
+.app-tile-featured:hover {
+  background: linear-gradient(180deg, #f5f9fd 0%, #dde6f2 100%);
+  border-color: #2b5486;
+}
+
+.tile-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: #ffffff;
+  border-radius: 4px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 1px 2px rgba(0, 0, 0, 0.18);
+}
+
+.tile-glyph-rts    { background: linear-gradient(180deg, #3c5472 0%, #243347 100%); }
+.tile-glyph-blue   { background: linear-gradient(180deg, #3c78b4 0%, #27517f 100%); }
+.tile-glyph-indigo { background: linear-gradient(180deg, #525da8 0%, #363e75 100%); }
+.tile-glyph-teal   { background: linear-gradient(180deg, #2d8784 0%, #1c5c5a 100%); }
+.tile-glyph-slate  { background: linear-gradient(180deg, #566370 0%, #37404a 100%); }
+.tile-glyph-amber  { background: linear-gradient(180deg, #bd7b2d 0%, #8c5618 100%); }
+.tile-glyph-rose   { background: linear-gradient(180deg, #b34f57 0%, #803138 100%); }
+.tile-glyph-green  { background: linear-gradient(180deg, #3b8a53 0%, #256138 100%); }
+.tile-glyph-purple { background: linear-gradient(180deg, #7c52a3 0%, #553573 100%); }
+.tile-glyph-mono   { background: linear-gradient(180deg, #3d3e42 0%, #1f2024 100%); }
+
+.tile-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.tile-name {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tile-arch {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.launcher-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #b5b0a4;
+}
+
+.launcher-desktop-btn {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.launcher-note {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-secondary);
 }
 
 /* =========================================================================
@@ -465,7 +885,7 @@ html, body {
 }
 
 .drop-card {
-  max-width: 460px;
+  max-width: 480px;
   padding: 26px 32px;
   background: linear-gradient(180deg, var(--platinum-hi) 0%, var(--platinum-mid) 100%);
   border: 2px dashed var(--accent-mac);
@@ -482,13 +902,26 @@ html, body {
 }
 
 .drop-sub {
-  margin: 0;
+  margin: 0 0 10px;
   font-size: 12px;
   line-height: 1.45;
   color: var(--ink-secondary);
 }
 
-/* Fullscreen adjustments */
+.drop-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #ffffff;
+  background: var(--accent-mac);
+  border-radius: 3px;
+}
+
+/* Fullscreen adjustments (Desktop Mode) */
 .stage:fullscreen,
 .monitor-housing:fullscreen {
   padding: 0;
@@ -508,7 +941,7 @@ html, body {
   display: none;
 }
 
-@media (max-width: 1020px) {
+@media (max-width: 1080px) {
   .control-strip {
     padding: 6px 8px;
     flex-wrap: wrap;
@@ -527,6 +960,22 @@ html, body {
     border-radius: 6px;
   }
   .model-badge {
+    display: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .launcher-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .app-tile-featured {
+    grid-column: span 2;
+  }
+  .launcher-footer {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .standalone-badge {
     display: none;
   }
 }

@@ -171,6 +171,8 @@ struct WasmClassicMac {
     std::string clipboardText;
     std::string lastStatus;
     std::string lastActiveApp;
+    std::string lastExitedAppName;
+    bool singleAppExited = false;
     int lastAlertVolume = 5;
     double mipsWindowStartSec = 0.0;
     uint64_t mipsWindowInsns = 0;
@@ -195,9 +197,19 @@ struct WasmClassicMac {
             int ch = std::clamp(h, 342, static_cast<int>(MAX_DISPLAY_HEIGHT));
             desktop.applyDisplayResolution(cw, ch);
         };
+        desktop.onSingleAppExit = [this]() {
+            std::string name = desktop.activeAppName();
+            if (name.empty()) name = lastActiveApp;
+            if (name.empty()) name = "App";
+            lastExitedAppName = name;
+            singleAppExited = true;
+        };
     }
 
     void init(int width, int height, bool colorMode, bool fastBoot) {
+        singleAppExited = false;
+        lastExitedAppName.clear();
+        desktop.setSingleAppMode(false);
         qd.setColorMode(colorMode);
         qd.setHiResMode(width > static_cast<int>(SCREEN_WIDTH) || height > static_cast<int>(SCREEN_HEIGHT));
         desktop.reset(fastBoot);
@@ -210,6 +222,25 @@ struct WasmClassicMac {
         if (!fastBoot && desktop.playBootChimeEnabled()) {
             audio.playStartupChime();
         }
+        lastActiveApp = desktop.activeAppName();
+        renderNow();
+    }
+
+    void initStandalone(int width, int height, bool colorMode) {
+        singleAppExited = false;
+        lastExitedAppName.clear();
+        lastActiveApp.clear();
+        const int targetW = (width >= 512) ? width : 640;
+        const int targetH = (height >= 342) ? height : 500;
+        qd.setColorMode(colorMode);
+        qd.setHiResMode(targetW > static_cast<int>(SCREEN_WIDTH) || targetH > static_cast<int>(SCREEN_HEIGHT));
+        desktop.setSingleAppMode(true);
+        desktop.reset(true);
+        const int cw = std::clamp(targetW & ~1, 512, static_cast<int>(MAX_DISPLAY_WIDTH));
+        const int ch = std::clamp(targetH, 342, static_cast<int>(MAX_DISPLAY_HEIGHT));
+        desktop.applyDisplayResolution(cw, ch);
+        lastAlertVolume = desktop.alertVolume();
+        lastStatus = "Ready to launch app directly (no VM boot required).";
         renderNow();
     }
 
@@ -268,6 +299,61 @@ EMSCRIPTEN_KEEPALIVE
 int cm_init(int width, int height, int colorMode, int fastBoot) {
     mac::app()->init(width, height, colorMode != 0, fastBoot != 0);
     return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_init_standalone(int width, int height, int colorMode) {
+    mac::app()->initStandalone(width, height, colorMode != 0);
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_set_single_app_mode(int enabled) {
+    auto* a = mac::app();
+    a->desktop.setSingleAppMode(enabled != 0);
+    if (enabled == 0) {
+        a->singleAppExited = false;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_is_single_app_mode() {
+    return mac::app()->desktop.singleAppMode() ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_did_single_app_exit() {
+    return mac::app()->singleAppExited ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_clear_single_app_exit() {
+    auto* a = mac::app();
+    a->singleAppExited = false;
+    a->lastExitedAppName.clear();
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* cm_get_last_exited_app() {
+    return mac::app()->lastExitedAppName.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_is_fullscreen_app() {
+    auto* a = mac::app();
+    if (a->mem.indexedColorMode()) return 1;
+    if (a->desktop.isRunningPPCApp() || a->tb.isAppRunning()) return 1;
+    return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_get_app_crop_rect(int* out4) {
+    if (!out4) return;
+    auto* a = mac::app();
+    out4[0] = 0;
+    out4[1] = 0;
+    out4[2] = static_cast<int>(a->mem.screenWidth());
+    out4[3] = static_cast<int>(a->mem.screenHeight());
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -380,8 +466,11 @@ int cm_mount_file(const char* path, int autoLaunch) {
         return ok ? 1 : 0;
     }
     std::string msg;
+    a->singleAppExited = false;
+    a->lastExitedAppName.clear();
     bool ok = a->desktop.mountExternalFile(p, msg, autoLaunch != 0);
     a->lastStatus = msg;
+    if (ok) a->lastActiveApp = a->desktop.activeAppName();
     return ok ? 1 : 0;
 }
 
@@ -389,6 +478,8 @@ EMSCRIPTEN_KEEPALIVE
 int cm_launch_ppc_demo(const char* name) {
     if (!name || !*name) return 0;
     auto* a = mac::app();
+    a->singleAppExited = false;
+    a->lastExitedAppName.clear();
     if (a->desktop.isRunningPPCApp()) a->desktop.ppcToolbox().stopApplication();
     if (a->tb.isAppRunning()) a->tb.stopApplication();
     a->cursorGuard.reset();
@@ -396,6 +487,7 @@ int cm_launch_ppc_demo(const char* name) {
     if (demo == "browser-ppc" || demo == "macweb-ppc") {
         bool ok = a->desktop.launchBuiltinPPCApp("browser-ppc");
         a->lastStatus = ok ? "Launched MacWeb (PPC)" : "Failed to launch MacWeb (PPC)";
+        if (ok) a->lastActiveApp = a->desktop.activeAppName();
         return ok ? 1 : 0;
     }
     a->desktop.ppcToolbox().setAudio(&a->audio);
@@ -403,6 +495,7 @@ int cm_launch_ppc_demo(const char* name) {
     std::string err;
     bool ok = a->desktop.ppcToolbox().launchDemo(demo, err);
     a->lastStatus = ok ? ("Launched " + demo) : ("Launch failed: " + err);
+    if (ok) a->lastActiveApp = a->desktop.activeAppName();
     return ok ? 1 : 0;
 }
 
@@ -410,25 +503,37 @@ EMSCRIPTEN_KEEPALIVE
 int cm_launch_68k_app(const char* name) {
     if (!name || !*name) return 0;
     auto* a = mac::app();
+    a->singleAppExited = false;
+    a->lastExitedAppName.clear();
     if (a->desktop.isRunningPPCApp()) a->desktop.ppcToolbox().stopApplication();
     if (a->tb.isAppRunning()) a->tb.stopApplication();
     a->cursorGuard.reset();
     bool ok = a->desktop.launchBuiltin68kApp(name);
     a->lastStatus = ok ? (std::string("Launched ") + name) : "Failed to launch 68k app";
+    if (ok) a->lastActiveApp = a->desktop.activeAppName();
     return ok ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE
 void cm_stop_app() {
     auto* a = mac::app();
-    if (a->desktop.isRunningPPCApp()) {
-        a->desktop.ppcToolbox().stopApplication();
+    const bool wasRunning = a->desktop.isRunningPPCApp() || a->tb.isAppRunning();
+    const std::string runningName = a->desktop.activeAppName();
+    if (!runningName.empty()) {
+        a->lastExitedAppName = runningName;
+    } else if (!a->lastActiveApp.empty()) {
+        a->lastExitedAppName = a->lastActiveApp;
     }
-    if (a->tb.isAppRunning()) {
-        a->tb.stopApplication();
+    if (wasRunning) {
+        a->desktop.forceQuitApp();
+    } else if (a->desktop.singleAppMode()) {
+        a->singleAppExited = true;
     }
     a->cursorGuard.reset();
-    a->lastStatus = "Returned to Mac OS 7.5.5 Finder";
+    a->lastActiveApp.clear();
+    a->lastStatus = a->desktop.singleAppMode()
+        ? "Exited app."
+        : "Returned to Mac OS 7.5.5 Finder";
 }
 
 EMSCRIPTEN_KEEPALIVE

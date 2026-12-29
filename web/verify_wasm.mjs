@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Clean-room V8 WebAssembly end-to-end verification test for ClassicMac Web.
-// Usage: node web/verify_wasm.mjs [--out-dir /tmp/dir] [--test-file /path/to/app.sit]
+// Usage: node web/verify_wasm.mjs [--dist-dir /path/to/dist] [--out-dir /tmp/dir] [--test-file /path/to/app.sit]
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,13 +9,13 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DIST_DIR = path.join(__dirname, 'dist');
 const require = createRequire(import.meta.url);
 
 function parseArgs(argv) {
-  const opts = { outDir: null, testFile: null };
+  const opts = { distDir: path.join(__dirname, 'dist'), outDir: null, testFile: null };
   for (let i = 2; i < argv.length; ++i) {
-    if (argv[i] === '--out-dir' && argv[i + 1]) opts.outDir = argv[++i];
+    if (argv[i] === '--dist-dir' && argv[i + 1]) opts.distDir = argv[++i];
+    else if (argv[i] === '--out-dir' && argv[i + 1]) opts.outDir = argv[++i];
     else if (argv[i] === '--test-file' && argv[i + 1]) opts.testFile = argv[++i];
   }
   return opts;
@@ -89,6 +89,7 @@ function withCStr(mod, str, fn) {
 
 async function main() {
   const opts = parseArgs(process.argv);
+  const DIST_DIR = path.resolve(opts.distDir);
   if (opts.outDir) fs.mkdirSync(opts.outDir, { recursive: true });
 
   const createClassicMacModule = require(path.join(DIST_DIR, 'classicmac.js'));
@@ -112,8 +113,44 @@ async function main() {
     mod.FS.writeFile('/mac_apps/IronCrusade_40K.pef', fs.readFileSync(icPef));
   }
 
-  // 1. Boot Mac OS 7.5.5 Desktop + verify framebuffer & Web Audio chime
+  // 1. Standalone Direct-App Mode (ZERO VM boot!)
+  const tInit = performance.now();
+  assert(mod._cm_init_standalone(640, 500, 1) === 1, 'cm_init_standalone failed');
+  const initMs = performance.now() - tInit;
+  assert(mod._cm_is_single_app_mode() === 1, 'Expected single-app mode enabled');
+  assert(mod._cm_did_single_app_exit() === 0, 'Expected singleAppExited == 0 initially');
+  assert(mod._cm_get_ram_mb() === 8, `Expected 8 MB idle RAM, got ${mod._cm_get_ram_mb()}`);
+
+  if (fs.existsSync(icPef)) {
+    const ok = withCStr(mod, '/mac_apps/IronCrusade_40K.pef', (p) => mod._cm_mount_file(p, 1));
+    assert(ok === 1, 'Failed to launch IronCrusade_40K.pef in standalone mode');
+    const t0 = performance.now();
+    for (let i = 0; i < 45; ++i) mod._cm_tick();
+    const dtMs = performance.now() - t0;
+    const ic = framebufferStats(mod);
+    const ramMb = mod._cm_get_ram_mb();
+    assert(mod._cm_is_single_app_mode() === 1, 'Expected single-app mode preserved');
+    assert(mod._cm_is_app_running() === 2, 'Expected PPC app running');
+    assert(mod._cm_is_fullscreen_app() === 1, 'Expected fullscreen app flag == 1');
+    assert(ramMb >= 72, `Expected >=72 MB PPC RAM, got ${ramMb}`);
+    assert(ic.uniqueSampledColors >= 12, `Iron Crusade looks blank (${ic.uniqueSampledColors} colors)`);
+    console.log(`[PASS] Standalone Iron Crusade 40K (PPC): init=${initMs.toFixed(1)}ms, ${ic.w}x${ic.h}, colors=${ic.uniqueSampledColors}, ram=${ramMb}MB, 45f in ${dtMs.toFixed(0)}ms`);
+    if (opts.outDir) writeRGBAtoPNG(path.join(opts.outDir, 'wasm_standalone_iron_crusade_ppc.png'), ic.w, ic.h, ic.rgba);
+  }
+
+  // Stop standalone app -> verify clean exit callback & 8 MB restoration
+  mod._cm_stop_app();
+  assert(mod._cm_did_single_app_exit() === 1, 'Expected singleAppExited == 1 after cm_stop_app()');
+  assert(mod._cm_is_app_running() === 0, 'Expected app stopped after cm_stop_app()');
+  assert(mod._cm_get_ram_mb() === 8, `Expected 8 MB RAM restored after stop, got ${mod._cm_get_ram_mb()}`);
+  const exitedName = mod.UTF8ToString(mod._cm_get_last_exited_app());
+  mod._cm_clear_single_app_exit();
+  assert(mod._cm_did_single_app_exit() === 0, 'Expected singleAppExited cleared');
+  console.log(`[PASS] Standalone clean exit (${exitedName || 'app'}) -> 8 MB restored & exit flag verified`);
+
+  // 2. Full Mac OS 7.5.5 Desktop Mode + verify framebuffer & Web Audio chime
   assert(mod._cm_init(1024, 684, 1, 1) === 1, 'cm_init failed');
+  assert(mod._cm_is_single_app_mode() === 0, 'Expected single-app mode disabled in Desktop mode');
   mod._cm_play_chime();
   for (let i = 0; i < 6; ++i) mod._cm_tick();
 
@@ -133,23 +170,7 @@ async function main() {
   console.log(`[PASS] Desktop 1024x684: colors=${desk.uniqueSampledColors}, ram=${mod._cm_get_ram_mb()}MB, chimeRMS=${chimeRms.toFixed(3)}`);
   if (opts.outDir) writeRGBAtoPNG(path.join(opts.outDir, 'wasm_desktop.png'), desk.w, desk.h, desk.rgba);
 
-  // 2. Launch Iron Crusade 40K (PPC PEF) + verify 64 MB 32-bit EXT_RAM & live rendering
-  if (fs.existsSync(icPef)) {
-    const ok = withCStr(mod, '/mac_apps/IronCrusade_40K.pef', (p) => mod._cm_mount_file(p, 1));
-    assert(ok === 1, 'Failed to launch IronCrusade_40K.pef');
-    const t0 = performance.now();
-    for (let i = 0; i < 45; ++i) mod._cm_tick();
-    const dtMs = performance.now() - t0;
-    const ic = framebufferStats(mod);
-    const ramMb = mod._cm_get_ram_mb();
-    assert(mod._cm_is_app_running() === 2, 'Expected PPC app running');
-    assert(ramMb >= 72, `Expected >=72 MB PPC RAM, got ${ramMb}`);
-    assert(ic.uniqueSampledColors >= 12, `Iron Crusade looks blank (${ic.uniqueSampledColors} colors)`);
-    console.log(`[PASS] Iron Crusade 40K (PPC): ${ic.w}x${ic.h}, colors=${ic.uniqueSampledColors}, ram=${ramMb}MB, 45f in ${dtMs.toFixed(0)}ms`);
-    if (opts.outDir) writeRGBAtoPNG(path.join(opts.outDir, 'wasm_iron_crusade_ppc.png'), ic.w, ic.h, ic.rgba);
-  }
-
-  // 3. Launch built-in Raytracer (PPC) showcase
+  // 3. Launch built-in Raytracer (PPC) showcase inside Desktop Mode
   const rtOk = withCStr(mod, 'raytrace-ppc', (p) => mod._cm_launch_ppc_demo(p));
   assert(rtOk === 1, 'Failed to launch raytrace-ppc');
   for (let i = 0; i < 45; ++i) mod._cm_tick();

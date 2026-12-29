@@ -20,13 +20,29 @@ cmake --build build-wasm -j$(nproc)
 python3 -m http.server 8088 --directory web/dist
 ```
 
-### URL Query Parameters
+### Two Modes (Zero-VM Direct App vs. Full Desktop)
 
-- `?fast=1` — Skip the Happy Mac startup parade
-- `?demo=iron-crusade` — Boot straight into **Iron Crusade 40K (PPC)**
-- `?demo=mandelbrot-ppc` / `?demo=raytrace-ppc` / `?demo=asteroids-ppc` — Launch a built-in PowerPC demo
-- `?res=640x480` — Start at a specific resolution
-- `?mono=1` — Start in classic 1-bit monochrome mode
+Because ClassicMac implements the Classic Mac Toolbox in clean-room HLE, you can run Classic Mac apps **directly without booting a full VM or Finder desktop**:
+
+- **Direct Standalone App Mode**:
+  - `?mode=app` — Opens the tactile Platinum **Direct App Launcher** (drag-and-drop any `.sit`, `.dsk`, `.img`, `.moof`, `.hqx`, `.bin`, or `.pef` to run immediately — no VM boot screen).
+  - `?app=iron-crusade` — Boots straight into **Iron Crusade 40K (PPC)** in a bezel-free edge-to-edge app frame with a slim `34px` bar.
+  - `?app=raytrace-ppc` / `?app=mandelbrot-ppc` / `?app=maze3d-ppc` / `?app=asteroids-ppc` / `?app=breakout-ppc` / `?app=blocks-ppc` / `?app=snake-ppc` / `?app=reversi-ppc` / `?app=synth-ppc` / `?app=68k:qd` — Direct shareable links to built-in PowerPC & 68k apps.
+  - Exiting an app (`Cmd+Q` or **Close App**) returns cleanly to the Direct App Launcher with an exit notice. Click **Full Desktop** anytime to switch to Finder.
+- **Full Mac OS 7.5.5 Desktop Mode** (default `/` or `?mode=desktop`):
+  - Default **Auto (1:1 Crisp)** display sizing matches the viewport pixel-for-pixel, with a **WebGL1 sharp-bilinear presenter** (Canvas2D fallback) so Chicago 12 & Geneva 9 bitmap font stems stay crisp across fractional scales and HiDPI displays.
+  - `?fast=1` — Skip the Happy Mac startup parade
+  - `?demo=iron-crusade` — Launch **Iron Crusade 40K (PPC)** inside the Platinum monitor shell
+  - `?demo=mandelbrot-ppc` / `?demo=raytrace-ppc` / `?demo=asteroids-ppc` — Launch a built-in PowerPC demo inside the desktop shell
+  - `?res=640x480` — Start at a specific resolution
+  - `?mono=1` — Start in classic 1-bit monochrome mode
+  - Click **Standalone** in the toolbar to strip the bezel at any time.
+
+### Headless Verification
+
+```bash
+node web/verify_wasm.mjs --dist-dir web/dist --out-dir /tmp/wasm_check
+```
 
 ## Free Static Hosting
 
