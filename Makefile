@@ -24,6 +24,8 @@ BUILD_DFA_LINUX        ?= build-disk-first-aid-linux
 BUILD_DFA_WIN64        ?= build-disk-first-aid-win64
 BUILD_PROF_LINUX       ?= build-system-profiler-linux
 BUILD_PROF_WIN64       ?= build-system-profiler-win64
+BUILD_IR40_LINUX       ?= build-iron-crusade-linux
+BUILD_IR40_WIN64       ?= build-iron-crusade-win64
 MACWEB_PROXY_URL   ?= http://127.0.0.1:8080
 MACWEB_MODE        ?= STANDALONE
 MACWEB_WIDGETS     ?= TOOLBOX_EMU
@@ -35,6 +37,7 @@ JOBS               ?= $(shell nproc 2>/dev/null || echo 4)
         simpletext-linux simpletext-win64 calculator-linux calculator-win64 \
         movieplayer-linux movieplayer-win64 script-editor-linux script-editor-win64 \
         disk-first-aid-linux disk-first-aid-win64 system-profiler-linux system-profiler-win64 \
+        iron-crusade-linux iron-crusade-win64 \
         baremetal baremetal-qemu baremetal-ppc baremetal-ppc-qemu \
         baremetal-uefi baremetal-uefi-qemu baremetal-rpi baremetal-rpi-qemu \
         mac-packages apps test check-all clean
@@ -181,6 +184,17 @@ system-profiler-win64:
 	$(CMAKE) --build $(BUILD_PROF_WIN64) -j$(JOBS)
 	@ls -lh $(BUILD_PROF_WIN64)/classicprofiler.exe
 
+iron-crusade-linux:
+	$(CMAKE) -S apps/iron_crusade -B $(BUILD_IR40_LINUX) -DCMAKE_BUILD_TYPE=Release
+	$(CMAKE) --build $(BUILD_IR40_LINUX) -j$(JOBS)
+	@ls -lh $(BUILD_IR40_LINUX)/ironcrusade
+
+iron-crusade-win64:
+	$(CMAKE) -S apps/iron_crusade -B $(BUILD_IR40_WIN64) -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
+	$(CMAKE) --build $(BUILD_IR40_WIN64) -j$(JOBS)
+	@ls -lh $(BUILD_IR40_WIN64)/ironcrusade.exe
+
 # Portable bare-metal ClassicMac OS (Platform-Agnostic Kernel + HAL + BSPs)
 baremetal:
 	$(MAKE) -C baremetal PLATFORM=$(BAREMETAL_PLATFORM) all
@@ -221,7 +235,7 @@ mac-packages: linux
 apps: macpaint-linux macpaint-win64 simpletext-linux simpletext-win64 \
       calculator-linux calculator-win64 movieplayer-linux movieplayer-win64 \
       script-editor-linux script-editor-win64 disk-first-aid-linux disk-first-aid-win64 \
-      system-profiler-linux system-profiler-win64
+      system-profiler-linux system-profiler-win64 iron-crusade-linux iron-crusade-win64
 
 test: linux
 	$(CTEST) --test-dir $(BUILD_LINUX) --output-on-failure
@@ -235,5 +249,5 @@ clean:
 		$(BUILD_MACPAINT_LINUX) $(BUILD_MACPAINT_WIN64) $(BUILD_SIMPLETEXT_LINUX) $(BUILD_SIMPLETEXT_WIN64) \
 		$(BUILD_CALC_LINUX) $(BUILD_CALC_WIN64) $(BUILD_MOVIE_LINUX) $(BUILD_MOVIE_WIN64) \
 		$(BUILD_SCRIPT_LINUX) $(BUILD_SCRIPT_WIN64) $(BUILD_DFA_LINUX) $(BUILD_DFA_WIN64) \
-		$(BUILD_PROF_LINUX) $(BUILD_PROF_WIN64) build
+		$(BUILD_PROF_LINUX) $(BUILD_PROF_WIN64) $(BUILD_IR40_LINUX) $(BUILD_IR40_WIN64) build
 	$(MAKE) -C baremetal clean

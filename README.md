@@ -8,6 +8,10 @@ Just build and run `./classicmac` (Linux) or `classicmac.exe` (Windows x64) to b
 
 ## Screenshots
 
+| Native PowerPC RTS `Iron Crusade: Sector 40K` (Live inside ClassicMac PPC) | `Iron Crusade: Sector 40K` — Dread-Mech RLE Wireframe, 3D Portrait & Clash |
+| :---: | :---: |
+| ![Iron Crusade 40K Native PowerPC](docs/screenshots/iron_crusade_40k_ppc.png) | ![Iron Crusade 40K Dread-Mech HUD](docs/screenshots/iron_crusade_40k_dread.png) |
+
 | Intel Mac UEFI Bare-Metal OS (`BOOTX64.EFI` on OVMF GOP) | Raspberry Pi 3B AArch64 Bare-Metal OS (`kernel8.img` VideoCore FB) |
 | :---: | :---: |
 | ![Intel Mac UEFI Bare-Metal OS](docs/screenshots/baremetal_uefi_mac.png) | ![Raspberry Pi AArch64 Bare-Metal OS](docs/screenshots/baremetal_rpi_aarch64.png) |
