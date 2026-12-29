@@ -13285,5 +13285,117 @@ TEST(ToolboxAppsTest, WindowListNextLinksLockRangeAndDialogEditText) {
     EXPECT_EQ(mem.readPString(a5 - 320u), "Ho!");
 }
 
+TEST(ToolboxAppsTest, StdBitsA8EBAndDeviceLoopABCAS40) {
+    // Verifies Sprint 40 68k fixes: _StdBits (0xA8EB, SimCity 2000), _GetForeColor/_GetBackColor trapNames,
+    // and _DeviceLoop (0xABCA, Musical Space Invaders 2.0) invoking a guest Pascal callback.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    EXPECT_STREQ(Toolbox::trapName(0xA8EB), "_StdBits");
+    EXPECT_STREQ(Toolbox::trapName(0xAA19), "_GetForeColor");
+    EXPECT_STREQ(Toolbox::trapName(0xAA1A), "_GetBackColor");
+    EXPECT_STREQ(Toolbox::trapName(0xABCA), "_DeviceLoop");
+
+    constexpr int16_t PORT = -120, BITS = -140, SRC_PX = -160, RECT = -170, RGN = -180;
+    constexpr int16_t CB_USER = -190, CB_DEPTH = -192, CB_FLAGS = -194, CB_DEV = -198, SENTINEL = -204;
+    M68kAsm b;
+    b.lea_a5(PORT, 0); b.moveL_a_to_sp(0); b.trap(0xA86F); // _OpenPort(&port)
+    b.moveW_imm_a5(0x00FF, SRC_PX); b.moveW_imm_a5(0x00FF, SRC_PX + 2);
+    b.lea_a5(SRC_PX, 0); b.moveL_a_a5(0, BITS + 0);      // BitMap.baseAddr
+    b.moveW_imm_a5(2, BITS + 4);                          // BitMap.rowBytes
+    b.moveW_imm_a5(0, BITS + 6); b.moveW_imm_a5(0, BITS + 8);
+    b.moveW_imm_a5(2, BITS + 10); b.moveW_imm_a5(8, BITS + 12);
+    b.moveW_imm_a5(0, RECT + 0); b.moveW_imm_a5(0, RECT + 2);
+    b.moveW_imm_a5(2, RECT + 4); b.moveW_imm_a5(8, RECT + 6);
+    b.pea_a5(BITS); b.pea_a5(RECT); b.pea_a5(RECT); b.moveW_imm_to_sp(0); b.clrL_to_sp();
+    b.trap(0xA8EB); // _StdBits(srcBits, srcRect, dstRect, srcCopy, nil)
+    b.clrL_to_sp(); b.trap(0xA8D8); b.moveL_from_sp(0); b.moveL_d_a5(0, RGN);
+    b.moveL_a5_to_sp(RGN);
+    b.pea_pc("devloop_cb");
+    b.moveL_imm_to_sp(0x12345678u);
+    b.clrL_to_sp();
+    b.trap(0xABCA); // _DeviceLoop
+    b.moveL_a5_to_sp(RGN); b.trap(0xA8D9);
+    b.moveL_imm_d(0xC0DEF00Du, 0); b.moveL_d_a5(0, SENTINEL);
+    b.trap(0xA9F4);
+
+    // Pascal callback: DrawProc(depth:2, deviceFlags:2, targetDevice:4, userData:4) (12B args)
+    b.label("devloop_cb");
+    b.emit16(0x2B6F); b.emit16(4);  b.emit16(static_cast<uint16_t>(CB_USER));  // MOVE.L 4(A7), CB_USER(A5)
+    b.emit16(0x2B6F); b.emit16(8);  b.emit16(static_cast<uint16_t>(CB_DEV));   // MOVE.L 8(A7), CB_DEV(A5)
+    b.emit16(0x3B6F); b.emit16(12); b.emit16(static_cast<uint16_t>(CB_FLAGS)); // MOVE.W 12(A7), CB_FLAGS(A5)
+    b.emit16(0x3B6F); b.emit16(14); b.emit16(static_cast<uint16_t>(CB_DEPTH)); // MOVE.W 14(A7), CB_DEPTH(A5)
+    b.emit16(0x205F);             // MOVE.L (A7)+, A0
+    b.emit16(0x4FEF); b.emit16(12); // LEA 12(A7), A7
+    b.emit16(0x4ED0);             // JMP (A0)
+
+    ResourceFork rf = b.buildMacApp(512);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("S40StdBitsDevLoopTest", rf, err)) << err;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(CB_USER)), 0x12345678u);
+    EXPECT_NE(mem.read32(a5 + static_cast<uint32_t>(CB_DEV)), 0u);
+    EXPECT_NE(mem.read16(a5 + static_cast<uint32_t>(CB_DEPTH)), 0u);
+    EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(CB_FLAGS)) & 0xA000u, 0xA000u);
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(SENTINEL)), 0xC0DEF00Du);
+}
+
+TEST(ToolboxAppsTest, GetMCInfoTableBufPtrAndFontCurResFileScopeS40) {
+    // Verifies Sprint 40 68k fixes:
+    //  - 0xAA61 _GetMCInfo returns a valid 30-byte MCTableHandle terminated by mctLastIDIndic (-99)
+    //  - 0xAA60..0xAA65 Menu Color Table Manager traps preserve stack cleanly
+    //  - Low-memory BufPtr (0x010C) matches ScrnBase (0x0824) (Dark Castle 1 startup check)
+    //  - _GetFName / _GetFNum respect UseResFile(SYS_RES_REFNUM) (Ultima III 1.3 font-conflict check)
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    EXPECT_STREQ(Toolbox::trapName(0xAA60), "_DelMCEntries");
+    EXPECT_STREQ(Toolbox::trapName(0xAA61), "_GetMCInfo");
+    EXPECT_STREQ(Toolbox::trapName(0xAA62), "_SetMCInfo");
+    EXPECT_STREQ(Toolbox::trapName(0xAA63), "_DispMCInfo");
+    EXPECT_STREQ(Toolbox::trapName(0xAA64), "_GetMCEntry");
+    EXPECT_STREQ(Toolbox::trapName(0xAA65), "_SetMCEntries");
+
+    constexpr int16_t MC_H = -40, BUFPTR = -44, SCRN = -48, NAME_SYS = -120, NAME_APP = -200, SENTINEL = -204;
+    M68kAsm a;
+    a.emit16(0x2038); a.emit16(0x010Cu); a.moveL_d_a5(0, BUFPTR);
+    a.emit16(0x2038); a.emit16(0x0824u); a.moveL_d_a5(0, SCRN);
+    a.clrL_to_sp(); a.trap(0xAA61); a.moveL_from_sp(0); a.moveL_d_a5(0, MC_H);
+    a.moveL_a5_to_sp(MC_H); a.trap(0xAA62); // _SetMCInfo
+    a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(1); a.trap(0xAA60); // _DelMCEntries
+    a.clrL_to_sp(); a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(1); a.trap(0xAA64); a.moveL_from_sp(0); // _GetMCEntry
+    a.moveW_imm_to_sp(0); a.clrL_to_sp(); a.trap(0xAA65); // _SetMCEntries
+    a.moveL_a5_to_sp(MC_H); a.trap(0xAA63); // _DispMCInfo
+
+    // App-bundled FOND #200 must be visible under APP_RES_REFNUM but hidden under SYS_RES_REFNUM
+    a.moveW_imm_to_sp(200); a.pea_a5(NAME_APP); a.trap(0xA8FF); // _GetFName(200) in app fork
+    a.moveW_imm_to_sp(MacVFS::SYS_RES_REFNUM); a.trap(0xA998); // _UseResFile(1)
+    a.moveW_imm_to_sp(200); a.pea_a5(NAME_SYS); a.trap(0xA8FF); // _GetFName(200) in system fork
+    a.moveL_imm_d(0x55AA33CCu, 0); a.moveL_d_a5(0, SENTINEL);
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(512);
+    rf.addResource(fourCC("FOND"), 200, {0, 0, 0, 0}, "TestAppFont");
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("S40MCInfoBufPtrTest", rf, err)) << err;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    uint32_t mcH = mem.read32(a5 + static_cast<uint32_t>(MC_H));
+    ASSERT_NE(mcH, 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(mem.derefHandle(mcH) + 0)), -99);
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(BUFPTR)), mem.read32(a5 + static_cast<uint32_t>(SCRN)));
+    EXPECT_GE(mem.read32(a5 + static_cast<uint32_t>(BUFPTR)), HEAP_END);
+    EXPECT_EQ(mem.readPString(a5 + static_cast<uint32_t>(NAME_APP)), "TestAppFont");
+    EXPECT_EQ(mem.readPString(a5 + static_cast<uint32_t>(NAME_SYS)), "");
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(SENTINEL)), 0x55AA33CCu);
+}
+
 } // namespace
 } // namespace mac

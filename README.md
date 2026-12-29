@@ -330,7 +330,12 @@ ClassicMac unpacks `.sit` (StuffIt 1.5–5.0, including LZ/Huffman/Arsenic), `.h
 | **Strategic Conquest 3.01** (Delta Tao, 1990) | Motorola 68000 | StuffIt 5 unpack, title screen + interactive `Choose a Game Setup:` dialog (skill scrollbar, 1P/2P/AppleTalk) & menus | **`438K` insns** live |
 | **Solitaire Till Dawn 4.0.1** | Motorola 68020 | 46-file StuffIt 5 unpack, vibrant 256-color `"Ace The Card Shark"` splash → `FREE DEMO` dialog & MacRoman `Décor` menus | **`7.1M` insns** live |
 | **Sid Meier's Civilization 1.0.7** (MicroProse) | Motorola 68020 | HFS 6.23 MB auto-launch, crimson `"A MicroProse Presentation"` intro & full `Orders Advisors World Civilopedia City` menus | **`27.5M` insns** live |
-| **Ultima III Editor 1.0d6** | Motorola 68020 | Nested BinHex 4.0 + StuffIt (`.hqx`) unpack, 256-color splash & `File Edit Map Window` menus | **`1.04M` insns** live |
+| **SimCity 2000 1.1** (Maxis, 1993) | Motorola 68020 | `_StdBits` (`$A8EB`): Maxis splash → `New City` dialog → `New City Courier` → **live 256-color isometric city** with river, lakes, forests, cliffs, full tool palette, RCI bars & `Feb 1900 <New City> $20,000` | **`48.6M` insns** live |
+| **Ultima III 1.3** (Origin / LairWare) | Motorola 68020 | `_GetMCInfo` (`$AA61` `MCTableHandle`) & `CurResFile` font scoping: **live 256-color animated party vs green dragon** dungeon scene (plus **Ultima III Editor 1.0d6** nested BinHex+StuffIt) | **`5.24M` insns** live |
+| **The Oregon Trail** (MECC) | Motorola 68000 | Full-art covered-wagon title screen (`Load Game` / `Travel the Trail`) → `"Welcome to The Oregon Trail!"` interactive intro | **`1.03M` insns** live |
+| **Lode Runner** (Brøderbund, 1984) | Motorola 68000 | MFS floppy auto-launch, crisp 1-bit `File Editor Game Options Scores` menu bar & `High Scores - Lode Runner` window | **`53K` insns** live |
+| **Musical Space Invaders 2.0** | Motorola 68020 | `_DeviceLoop` (`$ABCA`) Pascal callback dispatch: demo dialog → live musical staff screen (`File View Web` menus) | **`47.2M` insns** live |
+| **Pathways into Darkness Demo** (Bungie, 1993) | Fat Binary | Full-color chrome-gradient Bungie splash screen & `File Edit Actions Windows` menu bar | **Live Splash** |
 
 ---
 

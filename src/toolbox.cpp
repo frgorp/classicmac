@@ -1117,6 +1117,9 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA9EB: return "_Pack4";
         case 0xA9EC: return "_Pack5";
         case 0xAA18: return "_GetCTable";
+        case 0xAA19: return "_GetForeColor";
+        case 0xAA1A: return "_GetBackColor";
+        case 0xABCA: return "_DeviceLoop";
         case 0xAA33: return "_Color2Index";
         case 0xAA34: return "_Index2Color";
         case 0xAA39: return "_MakeITable";
@@ -1127,6 +1130,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xAAA2: return "_PaletteDispatch";
         case 0xAAA3: return "_CodecDispatch";
         case 0xA800: return "_SoundDispatch";
+        case 0xA8EB: return "_StdBits";
         case 0xA8EC: return "_CopyBits";
         case 0xA8EF: return "_ScrollRect";
         case 0xA8F2: return "_PicComment";
@@ -1176,6 +1180,12 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xAA46: return "_GetNewCWindow";
         case 0xAA47: return "_SetDeskCPat";
         case 0xAA48: return "_GetCWMgrPort";
+        case 0xAA60: return "_DelMCEntries";
+        case 0xAA61: return "_GetMCInfo";
+        case 0xAA62: return "_SetMCInfo";
+        case 0xAA63: return "_DispMCInfo";
+        case 0xAA64: return "_GetMCEntry";
+        case 0xAA65: return "_SetMCEntries";
         case 0xAA68: return "_DialogDispatch";
         case 0xAA90: return "_InitPalettes";
         case 0xAA91: return "_NewPalette";
@@ -1786,6 +1796,12 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     syncResMapChain();
     mem_.write32(0x0130, HEAP_END);    // ApplLimit
     mem_.write32(0x0114, HEAP_END);    // HeapEnd
+    {
+        uint32_t scrnBase = mem_.read32(0x0824u); // ScrnBase
+        if (scrnBase >= HEAP_END && scrnBase <= RAM_SIZE) {
+            mem_.write32(0x010Cu, scrnBase); // BufPtr (top of app space below screen buffer)
+        }
+    }
     mem_.write32(0x08A4, mainGDeviceHandle_); // TheGDevice
     mem_.write32(0x08A8, mainGDeviceHandle_); // MainDevice
     mem_.write32(0x08A0, mainGDeviceHandle_); // DeviceList
@@ -5406,6 +5422,29 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
                               mode, maskRgn);
             return true;
         }
+        case 0xA8EB: { // _StdBits(srcBits, srcRect, dstRect, mode, maskRgn)
+            uint32_t maskRgn    = cpu_.pop32();
+            int16_t mode        = static_cast<int16_t>(cpu_.pop16());
+            uint32_t dstRectPtr = cpu_.pop32();
+            uint32_t srcRectPtr = cpu_.pop32();
+            uint32_t srcBitsPtr = cpu_.pop32();
+            syncQuickDrawFromPort(currentPort_);
+            uint32_t dstBitsPtr = 0;
+            if (currentPort_) {
+                uint16_t verOrRb = mem_.read16(currentPort_ + 6);
+                if ((verOrRb & 0xC000u) == 0xC000u) {
+                    uint32_t pmH = mem_.read32(currentPort_ + 2);
+                    dstBitsPtr = pmH ? mem_.derefHandle(pmH) : 0;
+                } else {
+                    dstBitsPtr = currentPort_ + 2;
+                }
+            }
+            if (dstBitsPtr) {
+                colorQD_.copyBits(currentPort_, srcBitsPtr, dstBitsPtr,
+                                  mem_.readRect(srcRectPtr), mem_.readRect(dstRectPtr), mode, maskRgn);
+            }
+            return true;
+        }
         case 0xA8EC: { // _CopyBits(srcBits, dstBits, srcRect, dstRect, mode, maskRgn)
             uint32_t maskRgn    = cpu_.pop32();
             int16_t mode        = static_cast<int16_t>(cpu_.pop16());
@@ -5416,6 +5455,48 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             syncQuickDrawFromPort(currentPort_);
             colorQD_.copyBits(currentPort_, srcBitsPtr, dstBitsPtr,
                               mem_.readRect(srcRectPtr), mem_.readRect(dstRectPtr), mode, maskRgn);
+            return true;
+        }
+        case 0xABCA: { // _DeviceLoop(drawingRgn, drawingProc, userData, flags)
+            /*uint32_t flags =*/ cpu_.pop32();
+            uint32_t userData = cpu_.pop32();
+            uint32_t procAddr = cpu_.pop32() & 0x00FFFFFFu;
+            /*uint32_t rgnH =*/ cpu_.pop32();
+            if (procAddr && mainGDeviceHandle_ && userItemFinishTramp_ && userItemDepth_ == 0 && !cpu_.halted) {
+                uint32_t savedD[8], savedA[8];
+                for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
+                uint32_t savedPC = cpu_.pc;
+                uint16_t savedSR = cpu_.sr;
+                bool savedYield = cpu_.yieldRequested;
+                bool savedIdle = idleYieldFrame_;
+                uint32_t savedTrampRet = trampolineReturnPC_;
+
+                int16_t depth = qd_.colorMode() ? 8 : 1;
+                uint16_t devFlags = static_cast<uint16_t>(0xA000u | (qd_.colorMode() ? 1u : 0u)); // mainScreen | screenDevice | gdDevType
+                // Pascal: procedure DrawProc(depth: Integer; deviceFlags: Integer; targetDevice: GDHandle; userData: LongInt)
+                cpu_.push16(static_cast<uint16_t>(depth));
+                cpu_.push16(devFlags);
+                cpu_.push32(mainGDeviceHandle_);
+                cpu_.push32(userData);
+                cpu_.push32(userItemFinishTramp_);
+                cpu_.pc = procAddr;
+                cpu_.yieldRequested = false;
+                userItemDepth_++;
+                userItemReturned_ = false;
+                int budget = 500000;
+                while (!userItemReturned_ && !cpu_.halted && budget > 0) {
+                    int ran = cpu_.run(std::min(budget, 8192));
+                    budget -= ran;
+                    if (ran == 0) break;
+                }
+                userItemDepth_--;
+                for (int i = 0; i < 8; ++i) { cpu_.d[i] = savedD[i]; cpu_.a[i] = savedA[i]; }
+                cpu_.pc = savedPC;
+                cpu_.sr = savedSR;
+                cpu_.yieldRequested = savedYield;
+                idleYieldFrame_ = savedIdle;
+                trampolineReturnPC_ = savedTrampRet;
+            }
             return true;
         }
         case 0xA8EF: { // _ScrollRect(r, dh, dv, updateRgn)
@@ -10016,6 +10097,35 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
             if (op == 0xA983 && dlgPtr) mem_.disposePtr(dlgPtr);
             if (currentPort_ == dlgPtr) currentPort_ = frontWindow() ? frontWindow()->ptr : screenPort_;
             redrawDesktopAndWindows();
+            return true;
+        }
+        case 0xAA60: { // _DelMCEntries(menuID: int16, menuItem: int16)
+            cpu_.pop16(); cpu_.pop16();
+            return true;
+        }
+        case 0xAA61: { // _GetMCInfo() -> MCTableHandle (valid empty table with mctLastIDIndic = -99)
+            uint32_t h = mem_.newHandle(30, true);
+            if (h) {
+                uint32_t p = mem_.derefHandle(h);
+                if (p && p + 30u <= RAM_SIZE) {
+                    mem_.write16(p + 0, static_cast<uint16_t>(static_cast<int16_t>(-99))); // mctLastIDIndic
+                }
+            }
+            mem_.write32(cpu_.a[7], h);
+            return true;
+        }
+        case 0xAA62:   // _SetMCInfo(menuCTbl: MCTableHandle)
+        case 0xAA63: { // _DispMCInfo(menuCTbl: MCTableHandle)
+            cpu_.pop32();
+            return true;
+        }
+        case 0xAA64: { // _GetMCEntry(menuID: int16, menuItem: int16) -> MCEntryPtr
+            cpu_.pop16(); cpu_.pop16();
+            mem_.write32(cpu_.a[7], 0);
+            return true;
+        }
+        case 0xAA65: { // _SetMCEntries(numEntries: int16, menuCEntries: MCTablePtr)
+            cpu_.pop32(); cpu_.pop16();
             return true;
         }
         case 0xAA68: return handleDialogDispatch();
@@ -24740,9 +24850,11 @@ int16_t Toolbox::resolveFontNum(const std::string& name) const {
     for (const auto& f : kStdMacFonts) {
         if (iequalsAscii(name, f.name)) return f.id;
     }
-    if (const ResourceFork* rf = vfs_.appResourceFork()) {
-        if (const ResourceEntry* fond = rf->findNamedIgnoreCase(fourCC("FOND"), name)) {
-            return fond->id;
+    if (vfs_.curResFile() != MacVFS::SYS_RES_REFNUM) {
+        if (const ResourceFork* rf = vfs_.appResourceFork()) {
+            if (const ResourceEntry* fond = rf->findNamedIgnoreCase(fourCC("FOND"), name)) {
+                return fond->id;
+            }
         }
     }
     return 0; // Inside Macintosh: GetFNum returns 0 if font name is not found
@@ -24753,9 +24865,11 @@ std::string Toolbox::resolveFontName(int16_t fontNum) const {
     for (const auto& f : kStdMacFonts) {
         if (f.id == fontNum) return f.name;
     }
-    if (const ResourceFork* rf = vfs_.appResourceFork()) {
-        if (const ResourceEntry* fond = rf->find(fourCC("FOND"), fontNum)) {
-            if (!fond->name.empty()) return fond->name;
+    if (vfs_.curResFile() != MacVFS::SYS_RES_REFNUM) {
+        if (const ResourceFork* rf = vfs_.appResourceFork()) {
+            if (const ResourceEntry* fond = rf->find(fourCC("FOND"), fontNum)) {
+                if (!fond->name.empty()) return fond->name;
+            }
         }
     }
     return ""; // Inside Macintosh: GetFontName returns empty string if unknown
