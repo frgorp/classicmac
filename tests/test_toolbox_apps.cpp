@@ -13397,5 +13397,151 @@ TEST(ToolboxAppsTest, GetMCInfoTableBufPtrAndFontCurResFileScopeS40) {
     EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(SENTINEL)), 0x55AA33CCu);
 }
 
+TEST(ToolboxAppsTest, CurPageOptionAndPreFondFontGlyphsS41) {
+    // Verifies Sprint 41 68k fixes:
+    //  - CurPageOption (0x0936) == 0x8000 in 1-bit Classic Mac mode (Dark Castle 1 check)
+    //    and 0x0000 in 8-bit Color QuickDraw mode.
+    //  - Pre-FOND Classic Mac 'FONT' family header (id = 12 << 7 = 1536, named "TileTest")
+    //    resolves via _GetFNum / _GetFontName and respects CurResFile == SYS_RES_REFNUM.
+    //  - Custom 'FONT' resource at id = (12 << 7) | 12 = 1548 rasterizes via _DrawChar /
+    //    _DrawString and reports matching advance width via _CharWidth / _GetFontInfo.
+    auto makeSyntheticFont1548 = []() {
+        // Minimal FontRec for firstChar='A' (65), lastChar='B' (66), fRectH=8, rowWords=1 (16 px wide),
+        // ascent=6, descent=2, leading=1, widMax=8.
+        // Glyph 'A' (cols 0..7): solid 8x8 black block; glyph 'B' (cols 8..11): 4x8 black block.
+        std::vector<uint8_t> d;
+        auto push16 = [&](uint16_t v) {
+            d.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+            d.push_back(static_cast<uint8_t>(v & 0xFF));
+        };
+        push16(0x9000); // fontType
+        push16('A');    // firstChar
+        push16('B');    // lastChar
+        push16(11);     // widMax
+        push16(0);      // kernMax
+        push16(static_cast<uint16_t>(-2)); // nDescent
+        push16(12);     // fRectWidth
+        push16(8);      // fRectHeight
+        // owTLoc = word offset from byte offset 16 to offset/width table:
+        // header=26B, image=16B, locTable=(2+2)*2=8B -> owOff=50 -> (50-16)/2 = 17
+        push16(17);     // owTLoc
+        push16(6);      // ascent
+        push16(2);      // descent
+        push16(1);      // leading
+        push16(1);      // rowWords
+        // Bit image (8 rows x 2 bytes): cols 0..7 = 0xFF, cols 8..11 = 0xF0
+        for (int y = 0; y < 8; ++y) {
+            d.push_back(0xFF);
+            d.push_back(0xF0);
+        }
+        // Location table: 'A'=[0,8), 'B'=[8,12), missing=[12,12)
+        push16(0);
+        push16(8);
+        push16(12);
+        push16(12);
+        // Offset/width table: (offset=0, width=11) for 'A', (0, 6) for 'B', (0, 4) missing
+        d.push_back(0); d.push_back(11);
+        d.push_back(0); d.push_back(6);
+        d.push_back(0); d.push_back(4);
+        return d;
+    };
+
+    // 1. Mono (1-bit) mode: CurPageOption == 0x8000 + pre-FOND family lookup + custom glyph blit
+    {
+        Memory mem;
+        M68kCPU cpu(mem);
+        QuickDraw qd(mem);
+        Toolbox tb(mem, cpu, qd);
+        mem.setDisplayMode(512, 342, 1);
+        qd.setColorMode(false);
+        qd.setHiResMode(false);
+        qd.syncResolution();
+        qd.clearScreen(false);
+
+        constexpr int16_t PAGE_OPT = -40, FNUM = -42, FNUM_SYS = -44, CW_A = -46, PEN_X = -50;
+        constexpr int16_t FNAME = -120, FINFO = -136, SENTINEL = -140;
+        M68kAsm a;
+        a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+        a.emit16(0x3038); a.emit16(0x0936u); a.moveW_d_a5(0, PAGE_OPT);
+        a.lea_pc("fname", 0); a.emit16(0x2F08); a.pea_a5(FNUM); a.trap(0xA900); // _GetFNum("TileTest") -> 12
+        a.moveW_imm_to_sp(200); a.pea_a5(FNAME); a.trap(0xA8FF);                // _GetFontName(200) -> "Tile200"
+        a.moveW_imm_to_sp(12); a.trap(0xA887);                                  // _TextFont(12)
+        a.moveW_imm_to_sp(12); a.trap(0xA88A);                                  // _TextSize(12)
+        a.clrW_to_sp(); a.moveW_imm_to_sp('A'); a.trap(0xA88D);                 // _CharWidth('A')
+        a.moveW_from_sp(0); a.moveW_d_a5(0, CW_A);
+        a.pea_a5(FINFO); a.trap(0xA88B);                                        // _GetFontInfo
+        a.moveW_imm_to_sp(40); a.moveW_imm_to_sp(40); a.trap(0xA893);           // _MoveTo(40, 40)
+        a.moveW_imm_to_sp('A'); a.trap(0xA883);                                 // _DrawChar('A')
+        a.pea_a5(PEN_X); a.trap(0xA89A);                                        // _GetPen (Point: v, h)
+        // Switching CurResFile to system fork hides app pre-FOND family name
+        a.moveW_imm_to_sp(MacVFS::SYS_RES_REFNUM); a.trap(0xA998);
+        a.lea_pc("fname", 0); a.emit16(0x2F08); a.pea_a5(FNUM_SYS); a.trap(0xA900);
+        a.moveL_imm_d(0xCAFEBABEu, 0); a.moveL_d_a5(0, SENTINEL);
+        a.trap(0xA9F4);
+
+        a.align2();
+        a.label("fname"); a.emitPString("TileTest"); a.align2();
+
+        ResourceFork rf = a.buildMacApp(512);
+        rf.addResource(fourCC("FONT"), static_cast<int16_t>(12 << 7), {}, "TileTest");
+        rf.addResource(fourCC("FONT"), static_cast<int16_t>((12 << 7) | 12), makeSyntheticFont1548(), "");
+        rf.addResource(fourCC("FONT"), static_cast<int16_t>(200 << 7), {}, "Tile200");
+
+        std::string err;
+        ASSERT_TRUE(tb.launchApplication("S41FontPageTest", rf, err)) << err;
+        uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+        for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+        EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+        EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(PAGE_OPT)), 0x8000u);
+        EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(FNUM)), 12u);
+        EXPECT_EQ(mem.readPString(a5 + static_cast<uint32_t>(FNAME)), "Tile200");
+        EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(CW_A)), 11u);
+        EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(FINFO + 0)), 6u);  // ascent
+        EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(FINFO + 2)), 2u);  // descent
+        EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(FINFO + 4)), 11u); // widMax
+        EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(FINFO + 6)), 1u);  // leading
+        EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(PEN_X + 2)), 51u); // pen moved 40 + 11
+        EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(FNUM_SYS)), 0u);
+        EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(SENTINEL)), 0xCAFEBABEu);
+        // Verify custom 8x8 solid black glyph landed at x=40..47, y=34..41 (40 - ascent 6)
+        uint32_t base = mem.screenBase();
+        int rb = (static_cast<int>(mem.screenWidth()) + 7) / 8;
+        int blackPx = 0;
+        for (int y = 34; y < 42; ++y) {
+            for (int x = 40; x < 48; ++x) {
+                if ((mem.read8(base + static_cast<uint32_t>(y * rb + (x >> 3))) & (0x80u >> (x & 7))) != 0u) {
+                    ++blackPx;
+                }
+            }
+        }
+        EXPECT_EQ(blackPx, 64);
+    }
+
+    // 2. Color QuickDraw mode (with 'SIZE' so colorQD640Active_ == true): CurPageOption == 0x0000
+    {
+        Memory mem;
+        M68kCPU cpu(mem);
+        QuickDraw qd(mem);
+        Toolbox tb(mem, cpu, qd);
+        mem.setDisplayMode(640, 480, 8);
+        qd.setColorMode(true);
+        qd.setHiResMode(true);
+        qd.syncResolution();
+        qd.clearScreen(false);
+
+        M68kAsm a;
+        a.emit16(0x3038); a.emit16(0x0936u); a.moveW_d_a5(0, -40);
+        a.trap(0xA9F4);
+        ResourceFork rf = a.buildMacApp(512);
+        rf.addResource(fourCC("SIZE"), -1, std::vector<uint8_t>(10, 0));
+        std::string err;
+        ASSERT_TRUE(tb.launchApplication("S41ColorPageTest", rf, err)) << err;
+        uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+        for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+        EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+        EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(-40)), 0u);
+    }
+}
+
 } // namespace
 } // namespace mac

@@ -187,6 +187,9 @@ void Memory::initSyntheticRom() {
         put16(off + 0, static_cast<uint16_t>(0xA000u | t));
         put16(off + 2, 0x4E75u); // RTS
     }
+    // Sentinel RTE right after trampoline table so classic 68k apps (e.g. Shanghai)
+    // scanning forward from _GetTrapAddress() for 0x4E73 terminate cleanly inside ROM!
+    put16(0x14000u, 0x4E73u); // RTE
     // _Unimplemented sentinel at ROM_BASE + 0x1FFFC: RTS
     put16(0x1FFFCu, 0x4E75u);
 }

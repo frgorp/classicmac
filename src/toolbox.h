@@ -886,6 +886,12 @@ private:
     int16_t resolveFontNum(const std::string& name) const;
     std::string resolveFontName(int16_t fontNum) const;
     bool isRealFont(int16_t fontNum, int16_t size) const;
+    const ResourceEntry* findAppFontResource(int16_t fontID, int16_t txSize) const;
+    bool queryAppFontCharMetrics(int16_t fontID, int16_t txSize, uint8_t ch,
+                                 int16_t& outWidth, uint16_t* outFRectH = nullptr,
+                                 uint16_t* outAscent = nullptr, int16_t* outDescent = nullptr,
+                                 int16_t* outLeading = nullptr, int16_t* outWidMax = nullptr) const;
+    bool tryDrawAppFontGlyph(uint8_t ch);
     int measureCharWidth(int16_t font, int16_t size, uint8_t face, uint8_t ch) const;
     int measureTextWidth(int16_t font, int16_t size, uint8_t face, const uint8_t* bytes, size_t len) const;
     void computeFontInfo(int16_t font, int16_t size, uint8_t face,

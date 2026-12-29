@@ -1790,7 +1790,7 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     mem_.write32(0x031A, 0x00FFFFFFu); // Lo3Bytes
     mem_.write16(0x0900, MacVFS::APP_RES_REFNUM); // CurApRefNum
     mem_.write16(0x0934, static_cast<uint16_t>(jtOff)); // CurJTOffset
-    mem_.write16(0x0936, 0);           // CurPageOption
+    mem_.write16(0x0936, colorQD640Active_ ? 0 : 0x8000u); // CurPageOption (<0: alt page on 1-bit Classic Mac)
     mem_.write16(lm::SysMap, MacVFS::SYS_RES_REFNUM);   // SysMap (System Resource File = 1)
     mem_.write16(lm::CurMap, MacVFS::APP_RES_REFNUM);   // CurMap
     syncResMapChain();
@@ -5125,14 +5125,17 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
         case 0xA883: { // _DrawChar(ch)
             uint8_t ch = static_cast<uint8_t>(cpu_.pop16() & 0xFF);
             syncQuickDrawFromPort(currentPort_);
-            qd_.drawChar(ch);
+            if (!tryDrawAppFontGlyph(ch)) qd_.drawChar(ch);
             syncPortFromQuickDraw(currentPort_);
             return true;
         }
         case 0xA884: { // _DrawString(s)
             uint32_t p = cpu_.pop32();
             syncQuickDrawFromPort(currentPort_);
-            qd_.drawString(mem_.readPString(p));
+            std::string s = mem_.readPString(p);
+            for (unsigned char ch : s) {
+                if (!tryDrawAppFontGlyph(ch)) qd_.drawChar(ch);
+            }
             syncPortFromQuickDraw(currentPort_);
             return true;
         }
@@ -5142,7 +5145,8 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             uint32_t buf  = cpu_.pop32();
             syncQuickDrawFromPort(currentPort_);
             for (int i = 0; i < count; ++i) {
-                qd_.drawChar(mem_.read8(buf + first + i));
+                uint8_t ch = mem_.read8(buf + first + i);
+                if (!tryDrawAppFontGlyph(ch)) qd_.drawChar(ch);
             }
             syncPortFromQuickDraw(currentPort_);
             return true;
@@ -24855,6 +24859,10 @@ int16_t Toolbox::resolveFontNum(const std::string& name) const {
             if (const ResourceEntry* fond = rf->findNamedIgnoreCase(fourCC("FOND"), name)) {
                 return fond->id;
             }
+            // Pre-FOND Classic Mac font family header: named 'FONT' at id = (fontNum << 7)
+            if (const ResourceEntry* fnt = rf->findNamedIgnoreCase(fourCC("FONT"), name)) {
+                if (fnt->id >= 128) return static_cast<int16_t>(static_cast<uint16_t>(fnt->id) >> 7);
+            }
         }
     }
     return 0; // Inside Macintosh: GetFNum returns 0 if font name is not found
@@ -24869,6 +24877,12 @@ std::string Toolbox::resolveFontName(int16_t fontNum) const {
         if (const ResourceFork* rf = vfs_.appResourceFork()) {
             if (const ResourceEntry* fond = rf->find(fourCC("FOND"), fontNum)) {
                 if (!fond->name.empty()) return fond->name;
+            }
+            if (fontNum > 0) {
+                int16_t famId = static_cast<int16_t>(static_cast<uint16_t>(fontNum) << 7);
+                if (const ResourceEntry* fnt = rf->find(fourCC("FONT"), famId)) {
+                    if (!fnt->name.empty()) return fnt->name;
+                }
             }
         }
     }
@@ -24895,7 +24909,151 @@ bool Toolbox::isRealFont(int16_t fontNum, int16_t size) const {
     return false;
 }
 
+const ResourceEntry* Toolbox::findAppFontResource(int16_t fontID, int16_t txSize) const {
+    if (vfs_.curResFile() == MacVFS::SYS_RES_REFNUM) return nullptr;
+    const ResourceFork* rf = vfs_.appResourceFork();
+    if (!rf) return nullptr;
+    int16_t effSize = (txSize > 0) ? txSize : 12;
+    const ResourceEntry* nfnt = nullptr;
+    if (const ResourceEntry* fond = rf->find(fourCC("FOND"), fontID); fond && fond->data.size() >= 54u) {
+        const uint8_t* fd = fond->data.data();
+        auto u16 = [&](size_t o) -> uint16_t {
+            return static_cast<uint16_t>((static_cast<uint16_t>(fd[o]) << 8) | fd[o + 1u]);
+        };
+        int count = static_cast<int>(u16(52)) + 1;
+        int16_t bestID = -1;
+        int bestDiff = 100000;
+        for (int i = 0; i < count && 54u + static_cast<size_t>(i + 1) * 6u <= fond->data.size(); ++i) {
+            size_t off = 54u + static_cast<size_t>(i) * 6u;
+            int16_t sz = static_cast<int16_t>(u16(off));
+            uint16_t st = u16(off + 2u);
+            int16_t fid = static_cast<int16_t>(u16(off + 4u));
+            if (sz == 0) continue;
+            int diff = std::abs(static_cast<int>(sz) - static_cast<int>(effSize)) * 2 + (st ? 1 : 0);
+            if (diff < bestDiff) { bestDiff = diff; bestID = fid; }
+        }
+        if (bestID >= 0) {
+            nfnt = rf->find(fourCC("NFNT"), bestID);
+            if (!nfnt) nfnt = rf->find(fourCC("FONT"), bestID);
+        }
+    }
+    if (!nfnt && fontID > 1) {
+        int16_t resID = static_cast<int16_t>((static_cast<uint16_t>(fontID) << 7) | (static_cast<uint16_t>(effSize) & 0x7Fu));
+        nfnt = rf->find(fourCC("NFNT"), resID);
+        if (!nfnt) nfnt = rf->find(fourCC("FONT"), resID);
+    }
+    if (!nfnt && fontID > 23) {
+        nfnt = rf->find(fourCC("NFNT"), fontID);
+        if (!nfnt) nfnt = rf->find(fourCC("FONT"), fontID);
+    }
+    if (!nfnt || nfnt->data.size() < 26u) return nullptr;
+    return nfnt;
+}
+
+bool Toolbox::queryAppFontCharMetrics(int16_t fontID, int16_t txSize, uint8_t ch,
+                                        int16_t& outWidth, uint16_t* outFRectH,
+                                        uint16_t* outAscent, int16_t* outDescent,
+                                        int16_t* outLeading, int16_t* outWidMax) const {
+    const ResourceEntry* nfnt = findAppFontResource(fontID, txSize);
+    if (!nfnt) return false;
+    const uint8_t* d = nfnt->data.data();
+    size_t len = nfnt->data.size();
+    auto u16 = [&](size_t o) -> uint16_t {
+        return static_cast<uint16_t>((static_cast<uint16_t>(d[o]) << 8) | d[o + 1u]);
+    };
+    uint16_t firstChar = u16(2), lastChar = u16(4);
+    uint16_t widMax = u16(6);
+    uint16_t fRectH = u16(14), owTLoc = u16(16), ascent = u16(18), descent = u16(20), leading = u16(22), rowWords = u16(24);
+    if (lastChar < firstChar || fRectH == 0 || fRectH > 128 || rowWords == 0 || rowWords > 512) return false;
+    size_t imgBytes = static_cast<size_t>(rowWords) * 2u * fRectH;
+    size_t locOff = 26u + imgBytes;
+    size_t numChars = static_cast<size_t>(lastChar - firstChar + 1);
+    if (locOff + (numChars + 2u) * 2u > len) return false;
+    size_t idx = (ch >= firstChar && ch <= lastChar) ? static_cast<size_t>(ch - firstChar) : numChars;
+    uint16_t x0 = u16(locOff + idx * 2u);
+    uint16_t x1 = u16(locOff + (idx + 1u) * 2u);
+    int16_t adv = (x1 >= x0) ? static_cast<int16_t>(x1 - x0) : 0;
+    size_t owOff = 16u + static_cast<size_t>(owTLoc) * 2u;
+    if (owTLoc != 0 && owOff + (idx + 1u) * 2u <= len) {
+        int8_t o = static_cast<int8_t>(d[owOff + idx * 2u]);
+        int8_t w = static_cast<int8_t>(d[owOff + idx * 2u + 1u]);
+        if ((o != -1 || w != -1) && w >= 0) adv = w;
+    }
+    outWidth = adv;
+    if (outFRectH) *outFRectH = fRectH;
+    if (outAscent) *outAscent = ascent;
+    if (outDescent) *outDescent = static_cast<int16_t>(descent);
+    if (outLeading) *outLeading = static_cast<int16_t>(leading);
+    if (outWidMax) *outWidMax = static_cast<int16_t>(widMax);
+    return true;
+}
+
+bool Toolbox::tryDrawAppFontGlyph(uint8_t ch) {
+    const auto& st = qd_.state();
+    const ResourceEntry* nfnt = findAppFontResource(st.txFont, st.txSize);
+    if (!nfnt) return false;
+    const uint8_t* d = nfnt->data.data();
+    size_t len = nfnt->data.size();
+    auto u16 = [&](size_t o) -> uint16_t {
+        return static_cast<uint16_t>((static_cast<uint16_t>(d[o]) << 8) | d[o + 1u]);
+    };
+    auto s16 = [&](size_t o) -> int16_t { return static_cast<int16_t>(u16(o)); };
+    uint16_t firstChar = u16(2), lastChar = u16(4);
+    int16_t kernMax = s16(8);
+    uint16_t fRectH = u16(14), owTLoc = u16(16), ascent = u16(18), rowWords = u16(24);
+    if (lastChar < firstChar || fRectH == 0 || fRectH > 128 || rowWords == 0 || rowWords > 512) return false;
+    size_t imgBytes = static_cast<size_t>(rowWords) * 2u * fRectH;
+    size_t locOff = 26u + imgBytes;
+    size_t numChars = static_cast<size_t>(lastChar - firstChar + 1);
+    if (locOff + (numChars + 2u) * 2u > len) return false;
+    size_t idx = (ch >= firstChar && ch <= lastChar) ? static_cast<size_t>(ch - firstChar) : numChars;
+    uint16_t x0 = u16(locOff + idx * 2u);
+    uint16_t x1 = u16(locOff + (idx + 1u) * 2u);
+    int16_t gw = (x1 >= x0) ? static_cast<int16_t>(x1 - x0) : 0;
+    int16_t adv = gw;
+    int16_t xOff = 0;
+    size_t owOff = 16u + static_cast<size_t>(owTLoc) * 2u;
+    if (owTLoc != 0 && owOff + (idx + 1u) * 2u <= len) {
+        int8_t o = static_cast<int8_t>(d[owOff + idx * 2u]);
+        int8_t w = static_cast<int8_t>(d[owOff + idx * 2u + 1u]);
+        if (o != -1 || w != -1) {
+            xOff = static_cast<int16_t>(kernMax + o);
+            if (w >= 0) adv = w;
+        }
+    }
+    if (gw > 0 && gw <= 128) {
+        int rb = (gw + 7) / 8;
+        std::vector<uint8_t> glyph(static_cast<size_t>(rb) * fRectH, 0u);
+        for (uint16_t y = 0; y < fRectH; ++y) {
+            size_t srcRow = 26u + static_cast<size_t>(y) * rowWords * 2u;
+            for (int gx = 0; gx < gw; ++gx) {
+                int sx = static_cast<int>(x0) + gx;
+                if (sx < 0 || sx >= static_cast<int>(rowWords) * 16) continue;
+                if ((d[srcRow + static_cast<size_t>(sx >> 3)] & (0x80u >> (sx & 7))) != 0u) {
+                    glyph[static_cast<size_t>(y) * static_cast<size_t>(rb) + static_cast<size_t>(gx >> 3)] |=
+                        static_cast<uint8_t>(0x80u >> (gx & 7));
+                }
+            }
+        }
+        int16_t dstX = static_cast<int16_t>(st.penLoc.h + xOff);
+        int16_t dstY = static_cast<int16_t>(st.penLoc.v - static_cast<int16_t>(ascent));
+        qd_.drawBitmap1Bit(glyph.data(), rb, gw, static_cast<int>(fRectH), dstX, dstY, st.txMode);
+    }
+    qd_.move(adv, 0);
+    return true;
+}
+
 int Toolbox::measureCharWidth(int16_t font, int16_t size, uint8_t face, uint8_t ch) const {
+    int16_t appAdv = 0;
+    if (queryAppFontCharMetrics(font, size, ch, appAdv)) {
+        int w = appAdv;
+        if (face & 0x01u) w += 1; // Bold
+        if (face & 0x08u) w += 2; // Outline
+        if (face & 0x10u) w += (face & 0x08u) ? 1 : 2; // Shadow
+        if (face & 0x20u) w = std::max(1, w - 1); // Condense
+        if (face & 0x40u) w += 1; // Extend
+        return w;
+    }
     int16_t mapped = font;
     int16_t natSize = 12;
     if (font == FONT_MONACO || font == 22 /*Courier*/) {
@@ -24932,6 +25090,23 @@ int Toolbox::measureTextWidth(int16_t font, int16_t size, uint8_t face, const ui
 
 void Toolbox::computeFontInfo(int16_t font, int16_t size, uint8_t face,
                               int16_t& ascent, int16_t& descent, int16_t& widMax, int16_t& leading) const {
+    int16_t dummyW = 0, appDesc = 0, appLead = 0, appWidMax = 0;
+    uint16_t appAsc = 0;
+    if (queryAppFontCharMetrics(font, size, 'M', dummyW, nullptr, &appAsc, &appDesc, &appLead, &appWidMax)) {
+        int baseAsc = appAsc;
+        int baseDesc = appDesc;
+        int baseLead = appLead;
+        int maxW = std::max<int>(1, appWidMax);
+        if (face & 0x08u) { baseAsc += 1; baseDesc += 1; }
+        if (face & 0x10u) { baseDesc += 1; }
+        if ((face & 0x04u) && baseDesc < 2) { baseDesc = 2; }
+        if (face & 0x02u) maxW += 2;
+        ascent  = static_cast<int16_t>(baseAsc);
+        descent = static_cast<int16_t>(baseDesc);
+        widMax  = static_cast<int16_t>(maxW);
+        leading = static_cast<int16_t>(baseLead);
+        return;
+    }
     int16_t mapped = (font == FONT_MONACO || font == 22) ? FONT_MONACO
                    : (font == FONT_CHICAGO ? FONT_CHICAGO : FONT_GENEVA);
     int16_t natSize = (mapped == FONT_MONACO) ? 9 : 12;
