@@ -10859,5 +10859,313 @@ TEST(PPCToolboxTest, HardwareDacFadePixPatResourceAndSprint36CFMParity) {
     EXPECT_EQ(mem.read8(fmOut + 14u), 9u);
 }
 
+TEST(PPCToolboxTest, Sprint37SoundVersionGestaltAndFileSystemParity) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stubLib = [&](const char* lib, const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub(lib, sym, nullptr, &tv);
+        return tv;
+    };
+    auto callLib = [&](const char* lib, const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stubLib(lib, sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        return callLib("InterfaceLib", sym, args);
+    };
+
+    // 1. SndSoundManagerVersion hidden r3 struct-return pointer ABI (DOOM I & Warcraft I PPC)
+    uint32_t verOut = mem.newPtr(8u, true);
+    mem.write32(verOut, 0xDEADBEEFu);
+    uint32_t verRet = call("SndSoundManagerVersion", {verOut});
+    EXPECT_EQ(verRet, 0x03208000u);
+    EXPECT_EQ(mem.read32(verOut), 0x03208000u);
+
+    // 2. Gestalt('qdrw') bit 0 (gestaltHasColor) & Gestalt('vers')
+    uint32_t resp = mem.newPtr(8u, true);
+    EXPECT_EQ(static_cast<int16_t>(call("Gestalt", {fourCC("qdrw"), resp}) & 0xFFFFu), 0);
+    EXPECT_NE(mem.read32(resp) & 1u, 0u);
+    EXPECT_EQ(static_cast<int16_t>(call("Gestalt", {fourCC("vers"), resp}) & 0xFFFFu), 0);
+    EXPECT_GE(mem.read32(resp), 1u);
+
+    // 3. NewString, PBHCreateSync, PBHSetFInfoSync, PBWriteSync, PBReadSync, PBGetEOFSync, PBCloseSync
+    uint32_t strPtr = mem.newPtr(32u, true);
+    mem.writePString(strPtr, "HelloS37");
+    uint32_t sh = call("NewString", {strPtr});
+    ASSERT_NE(sh, 0u);
+    EXPECT_EQ(mem.readPString(mem.derefHandle(sh)), "HelloS37");
+
+    uint32_t pb = mem.newPtr(128u, true);
+    uint32_t nameP = mem.newPtr(64u, true);
+    mem.writePString(nameP, "s37test.dat");
+    mem.write32(pb + 18u, nameP);
+    mem.write16(pb + 22u, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write32(pb + 48u, static_cast<uint32_t>(tb.vfs().appDirID()));
+    EXPECT_EQ(static_cast<int16_t>(call("PBHCreateSync", {pb}) & 0xFFFFu), 0);
+    mem.write32(pb + 32u, fourCC("TEXT"));
+    mem.write32(pb + 36u, fourCC("S37!"));
+    EXPECT_EQ(static_cast<int16_t>(call("PBHSetFInfoSync", {pb}) & 0xFFFFu), 0);
+
+    // Open, write, rewind, read back via PBHOpenDFSync / PBWriteSync / PBReadSync / PBGetEOFSync / PBCloseSync
+    mem.write8(pb + 27u, 3u); // fsRdWrPerm
+    EXPECT_EQ(static_cast<int16_t>(call("PBHOpenDFSync", {pb}) & 0xFFFFu), 0);
+    uint16_t ref = mem.read16(pb + 24u);
+    ASSERT_NE(ref, 0u);
+    uint32_t wBuf = mem.newPtr(16u, true);
+    const char payload[] = "ClassicMac37";
+    mem.writeBytes(wBuf, payload, 12u);
+    mem.write32(pb + 32u, wBuf);
+    mem.write32(pb + 36u, 12u);
+    mem.write16(pb + 44u, 1u); // fsFromStart
+    mem.write32(pb + 46u, 0u);
+    EXPECT_EQ(static_cast<int16_t>(call("PBWriteSync", {pb}) & 0xFFFFu), 0);
+    EXPECT_EQ(mem.read32(pb + 40u), 12u);
+    EXPECT_EQ(static_cast<int16_t>(call("PBGetEOFSync", {pb}) & 0xFFFFu), 0);
+    EXPECT_EQ(mem.read32(pb + 28u), 12u);
+    uint32_t rBuf = mem.newPtr(16u, true);
+    mem.write32(pb + 32u, rBuf);
+    mem.write32(pb + 36u, 12u);
+    mem.write16(pb + 44u, 1u);
+    mem.write32(pb + 46u, 0u);
+    EXPECT_EQ(static_cast<int16_t>(call("PBReadSync", {pb}) & 0xFFFFu), 0);
+    EXPECT_EQ(mem.read32(pb + 40u), 12u);
+    char got[13] = {};
+    mem.readBytes(rBuf, got, 12u);
+    EXPECT_STREQ(got, "ClassicMac37");
+    EXPECT_EQ(static_cast<int16_t>(call("PBCloseSync", {pb}) & 0xFFFFu), 0);
+
+    // 4. dirID == 2 -> appDirID fallback & relative-colon subdir fallback (Warcraft I & II PPC)
+    int32_t subDirID = 0;
+    ASSERT_EQ(tb.vfs().createDir(MacVFS::DEFAULT_VREFNUM, tb.vfs().appDirID(), "Demo Data", subDirID), 0);
+    ASSERT_EQ(tb.vfs().createFile(MacVFS::DEFAULT_VREFNUM, subDirID, "MAIN.WAR", fourCC("DATA"), fourCC("WC2!")), 0);
+    uint32_t spec = mem.newPtr(72u, true);
+    uint32_t relName = mem.newPtr(64u, true);
+    mem.writePString(relName, "Demo Data:MAIN.WAR");
+    EXPECT_EQ(static_cast<int16_t>(call("FSMakeFSSpec", {static_cast<uint32_t>(MacVFS::DEFAULT_VREFNUM),
+              static_cast<uint32_t>(tb.vfs().appDirID()), relName, spec}) & 0xFFFFu), 0);
+    mem.write16(spec + 0u, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write32(spec + 2u, 2u);
+    mem.writePString(spec + 6u, "Demo Data:MAIN.WAR");
+    uint32_t refOut = mem.newPtr(4u, true);
+    EXPECT_EQ(static_cast<int16_t>(call("FSpOpenDF", {spec, 1u, refOut}) & 0xFFFFu), 0);
+    EXPECT_NE(mem.read16(refOut), 0u);
+    call("FSClose", {mem.read16(refOut)});
+
+    // 5. PBHGetVInfoSync ioVolIndex > 1 -> nsvErr (-35) & PBHGetFInfoSync ioFDirIndex enumeration
+    mem.write16(pb + 28u, 2u);
+    EXPECT_EQ(static_cast<int16_t>(call("PBHGetVInfoSync", {pb}) & 0xFFFFu), -35);
+    mem.write16(pb + 28u, 1u);
+    mem.write32(pb + 48u, static_cast<uint32_t>(subDirID));
+    EXPECT_EQ(static_cast<int16_t>(call("PBHGetFInfoSync", {pb}) & 0xFFFFu), 0);
+    mem.write16(pb + 28u, 99u);
+    EXPECT_EQ(static_cast<int16_t>(call("PBHGetFInfoSync", {pb}) & 0xFFFFu), MacVFS::fnfErr);
+
+    // 6. Communications Toolbox, Sound Input & CarbonLib getters
+    EXPECT_EQ(static_cast<int16_t>(call("InitCTBUtilities", {}) & 0xFFFFu), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("InitCRM", {}) & 0xFFFFu), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("InitCM", {}) & 0xFFFFu), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("SPBOpenDevice", {0u, 0u, refOut}) & 0xFFFFu), -227);
+    EXPECT_EQ(static_cast<int16_t>(call("SPBGetDeviceInfo", {1u, 0u, 0u}) & 0xFFFFu), -220);
+    EXPECT_EQ(static_cast<int16_t>(call("SPBCloseDevice", {1u}) & 0xFFFFu), 0);
+    uint32_t patOut = mem.newPtr(8u, true);
+    callLib("CarbonLib", "GetQDGlobalsGray", {patOut});
+    EXPECT_EQ(mem.read8(patOut), QuickDraw::PAT_GRAY[0]);
+    callLib("CarbonLib", "GetQDGlobalsWhite", {patOut});
+    EXPECT_EQ(mem.read8(patOut), QuickDraw::PAT_WHITE[0]);
+    EXPECT_EQ(callLib("CarbonLib", "QDIsPortBuffered", {0u}) & 0xFFu, 0u);
+    EXPECT_GE(static_cast<int16_t>(callLib("CarbonLib", "GetPixDepth", {0u}) & 0xFFFFu), 8);
+    uint32_t stRect = mem.newPtr(8u, true);
+    callLib("CarbonLib", "GetWindowStandardState", {0u, stRect});
+    EXPECT_GT(mem.readRect(stRect).width(), 0);
+    callLib("CarbonLib", "GetWindowUserState", {0u, stRect});
+    EXPECT_GT(mem.readRect(stRect).width(), 0);
+    call("SetToolboxTrapAddress", {0u, 0xA89Fu});
+    call("SetGrowZone", {0u});
+    call("InitZone", {0u, 0u, 0u, 0u});
+}
+
+TEST(PPCToolboxTest, Sprint37DialogCNTLVisibilityHideShowFindAndCustomNFNT) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.colorQD().setDepth(tb.colorQD().mainGDevice(), 8, 0, 0);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    // Build clean-room ResourceFork with DLOG/DITL/CNTL + custom FOND/NFNT + 'cfrg'
+    ResourceFork rf;
+    // CNTL 500: pushbutton "Play"
+    std::vector<uint8_t> cntl(28u, 0u);
+    cntl[8] = 0; cntl[9] = 0;     // value
+    cntl[12] = 0; cntl[13] = 0;   // min
+    cntl[14] = 0; cntl[15] = 1;   // max
+    cntl[16] = 0; cntl[17] = 0;   // procID = pushButProc (0)
+    cntl[22] = 4;                 // title len
+    cntl[23] = 'P'; cntl[24] = 'l'; cntl[25] = 'a'; cntl[26] = 'y';
+    rf.addOrReplaceResource(fourCC("CNTL"), 500, cntl, "Play");
+    // DITL 500: 1 item (type=7 resCtrl -> CNTL 500) at (20, 20, 44, 100)
+    std::vector<uint8_t> ditl = {
+        0, 0,             // count - 1 = 0 (1 item)
+        0, 0, 0, 0,       // placeholder handle
+        0, 20, 0, 20,     // top, left
+        0, 44, 0, 100,    // bottom, right
+        7, 2,             // resCtrl (7), dataLen = 2
+        1, 0xF4           // CNTL id 500
+    };
+    rf.addOrReplaceResource(fourCC("DITL"), 500, ditl, "");
+    // DLOG 500: invisible initially (vis=0)
+    std::vector<uint8_t> dlog(20u, 0u);
+    dlog[0] = 0; dlog[1] = 60; dlog[2] = 0; dlog[3] = 80;
+    dlog[4] = 0; dlog[5] = 180; dlog[6] = 1; dlog[7] = 24;
+    dlog[8] = 0; dlog[9] = 5;   // movableDBoxProc
+    dlog[10] = 0;               // visible = false
+    dlog[18] = 1; dlog[19] = 0xF4; // DITL 500
+    rf.addOrReplaceResource(fourCC("DLOG"), 500, dlog, "");
+
+    // Custom FOND 32001 ("CardTest") pointing to NFNT 24001 with a solid 4x4 glyph for 'A'
+    std::vector<uint8_t> fond(60u, 0u);
+    fond[52] = 0; fond[53] = 0;     // 1 assoc entry (count - 1 = 0)
+    fond[54] = 0; fond[55] = 12;    // size 12
+    fond[56] = 0; fond[57] = 0;     // plain style
+    fond[58] = 0x5D; fond[59] = 0xC1; // NFNT id 24001
+    rf.addOrReplaceResource(fourCC("FOND"), 32001, fond, "CardTest");
+
+    // NFNT 24001: first='A' (65), last='A' (65), fRectH=4, rowWords=1, glyph width=4 solid 0xF000
+    std::vector<uint8_t> nfnt;
+    auto push16 = [&](uint16_t v) { nfnt.push_back(static_cast<uint8_t>(v >> 8)); nfnt.push_back(static_cast<uint8_t>(v & 0xFFu)); };
+    push16(0x9001u); // fontType
+    push16(65u);     // firstChar 'A'
+    push16(65u);     // lastChar 'A'
+    push16(4u);      // widMax
+    push16(0u);      // kernMax
+    push16(0u);      // nDescent
+    push16(4u);      // fRectWidth
+    push16(4u);      // fRectHeight
+    push16(12u);     // owTLoc (byte 16 + 12*2 = 40)
+    push16(4u);      // ascent
+    push16(0u);      // descent
+    push16(0u);      // leading
+    push16(1u);      // rowWords
+    // bitImage: 4 rows * 2 bytes (byte 26..33)
+    for (int y = 0; y < 4; ++y) push16(0xF000u);
+    // locTable: 3 entries (byte 34..39)
+    push16(0u); push16(4u); push16(4u);
+    // owTable: 2 entries (byte 40..43)
+    nfnt.push_back(0u); nfnt.push_back(5u); // offset=0, width=5 for 'A'
+    nfnt.push_back(0xFFu); nfnt.push_back(0xFFu);
+    rf.addOrReplaceResource(fourCC("NFNT"), 24001, nfnt, "");
+
+    // Minimal Joy!peff main fragment (no-op blr) + identical sub-fragment "SubLib" in data fork
+    std::vector<uint8_t> pef;
+    auto push16Pef = [&](uint16_t v) {
+        pef.push_back(static_cast<uint8_t>(v >> 8));
+        pef.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+    auto push32 = [&](uint32_t v) {
+        pef.push_back(static_cast<uint8_t>(v >> 24));
+        pef.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        pef.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        pef.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+    push32(fourCC("Joy!")); push32(fourCC("peff")); push32(fourCC("pwpc")); push32(1u);
+    push32(0u); push32(0u); push32(0u); push32(0u);
+    push16Pef(2u); push16Pef(1u); push32(0u);
+    // Section 0 @ offset 96 (4 bytes: blr)
+    push32(0xFFFFFFFFu); push32(0u); push32(4u); push32(4u); push32(4u); push32(96u);
+    pef.push_back(0u); pef.push_back(2u); pef.push_back(0u); pef.push_back(0u);
+    // Section 1 (loader) @ offset 100 (56 bytes header, mainSection=0, mainOffset=0)
+    push32(0xFFFFFFFFu); push32(0u); push32(56u); push32(56u); push32(56u); push32(100u);
+    pef.push_back(4u); pef.push_back(2u); pef.push_back(0u); pef.push_back(0u);
+    push32(0x4E800020u); // blr
+    // Loader header (56 bytes)
+    push32(0u); push32(0u); // mainSection = 0, mainOffset = 0
+    push32(0xFFFFFFFFu); push32(0u); // initSection = -1
+    push32(0xFFFFFFFFu); push32(0u); // termSection = -1
+    push32(0u); push32(0u); // numImportedLibraries, numTotalImportedSymbols
+    push32(0u); push32(0u); // numRelocSections, relocInstrOffset
+    push32(56u); push32(56u); // loaderStringsOffset, exportHashOffset
+    push32(0u); push32(0u); // exportHashTablePower, numExportedSymbols
+
+    // Add 'cfrg' containing 2 members: main app "MainApp" + sub-fragment "SubLib" (like FATCarbon 1.3)
+    std::vector<uint8_t> cfrg(32u, 0u);
+    cfrg[8] = 0; cfrg[9] = 0; cfrg[10] = 0; cfrg[11] = 1; // version 1
+    cfrg[28] = 0; cfrg[29] = 0; cfrg[30] = 0; cfrg[31] = 2; // 2 members
+    auto appendCfrgMember = [&](uint8_t usage, const char* nm) {
+        size_t nlen = std::strlen(nm);
+        std::vector<uint8_t> memRec(42u + 1u + nlen, 0u);
+        uint32_t arch = fourCC("pwpc");
+        memRec[0] = static_cast<uint8_t>(arch >> 24); memRec[1] = static_cast<uint8_t>(arch >> 16);
+        memRec[2] = static_cast<uint8_t>(arch >> 8);  memRec[3] = static_cast<uint8_t>(arch);
+        memRec[22] = usage;
+        memRec[23] = 1; // where = dataFork (1)
+        uint32_t mlen = static_cast<uint32_t>(pef.size());
+        memRec[28] = static_cast<uint8_t>(mlen >> 24); memRec[29] = static_cast<uint8_t>(mlen >> 16);
+        memRec[30] = static_cast<uint8_t>(mlen >> 8);  memRec[31] = static_cast<uint8_t>(mlen);
+        memRec[40] = 0; memRec[41] = static_cast<uint8_t>(memRec.size());
+        memRec[42] = static_cast<uint8_t>(nlen);
+        std::memcpy(&memRec[43], nm, nlen);
+        cfrg.insert(cfrg.end(), memRec.begin(), memRec.end());
+    };
+    appendCfrgMember(1u, "MainApp");
+    appendCfrgMember(0u, "SubLib");
+    rf.addOrReplaceResource(fourCC("cfrg"), 0, cfrg, "");
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("S37Test", pef, rf, err)) << err;
+
+    // 1. Test GetSharedLibrary loading 'cfrg' sub-fragment "SubLib" (Klondike FATCarbon 1.3)
+    uint32_t libName = mem.newPtr(16u, true);
+    mem.writePString(libName, "SubLib");
+    uint32_t connOut = mem.newPtr(8u, true);
+    uint32_t mainOut = mem.newPtr(8u, true);
+    EXPECT_EQ(static_cast<int16_t>(call("GetSharedLibrary", {libName, fourCC("pwpc"), 1u, connOut, mainOut, 0u}) & 0xFFFFu), 0);
+    EXPECT_GE(mem.read32(connOut), 2u);
+    EXPECT_NE(mem.read32(mainOut), 0u);
+
+    // 2. Test GetFNum + CharWidth + DrawChar with custom FOND/NFNT (Klondike suit pips)
+    uint32_t fnStr = mem.newPtr(16u, true);
+    mem.writePString(fnStr, "CardTest");
+    uint32_t fnumOut = mem.newPtr(4u, true);
+    call("GetFNum", {fnStr, fnumOut});
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(fnumOut)), 32001);
+    call("TextFont", {32001u});
+    call("TextSize", {12u});
+    EXPECT_EQ(static_cast<int16_t>(call("CharWidth", {'A'}) & 0xFFFFu), 5);
+    call("MoveTo", {10u, 20u});
+    call("DrawChar", {'A'});
+
+    // 3. Test hidden dialog SetControlValue does NOT leak, ShowWindow + UpdateDialog draws CNTL, FindDialogItem/HideDialogItem/ShowDialogItem
+    uint32_t dlg = call("GetNewDialog", {500u, 0u, 0xFFFFFFFFu});
+    ASSERT_NE(dlg, 0u);
+    uint32_t typeOut = mem.newPtr(4u, true), hOut = mem.newPtr(4u, true), rOut = mem.newPtr(8u, true);
+    call("GetDialogItem", {dlg, 1u, typeOut, hOut, rOut});
+    uint32_t ctrlH = mem.read32(hOut);
+    ASSERT_NE(ctrlH, 0u);
+    call("SetControlValue", {ctrlH, 1u});
+    EXPECT_EQ(static_cast<int16_t>(call("FindDialogItem", {dlg, (30u << 16) | 40u}) & 0xFFFFu), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("FindDialogItem", {dlg, (5u << 16) | 5u}) & 0xFFFFu), -1);
+    call("HideDialogItem", {dlg, 1u});
+    EXPECT_EQ(static_cast<int16_t>(call("FindDialogItem", {dlg, (30u << 16) | 40u}) & 0xFFFFu), -1);
+    call("ShowDialogItem", {dlg, 1u});
+    EXPECT_EQ(static_cast<int16_t>(call("FindDialogItem", {dlg, (30u << 16) | 40u}) & 0xFFFFu), 0);
+    call("ShowHide", {dlg, 1u});
+    call("UpdateDialog", {dlg, 0u});
+    call("DisposeDialog", {dlg});
+    EXPECT_EQ(call("LMGetWindowList", {}), 0u);
+}
+
 } // namespace
 } // namespace mac

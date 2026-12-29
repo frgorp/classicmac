@@ -419,6 +419,9 @@ private:
     WebEngine* web_   = nullptr;
 
     LoadedFragment fragment_;
+    std::vector<CfrgMember> appCfrgMembers_;
+    std::vector<uint8_t> appDataFork_;
+    std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> loadedSubFrags_; // name -> (connID, mainTvec)
     std::string    appName_;
     bool           appRunning_ = false;
     bool           appCrashed_ = false;
