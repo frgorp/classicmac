@@ -11384,5 +11384,160 @@ TEST(PPCToolboxTest, ConfigurableMemoryProfileAndExtended32BitPPCRam) {
     EXPECT_EQ(mem.totalLogicalRamBytes(), RAM_SIZE);
 }
 
+TEST(PPCToolboxTest, Sprint40FlagshipToolboxAnd32BitBoundsFixes) {
+    Memory mem;
+    MemoryProfile prof{};
+    prof.addressing32Bit = true;
+    prof.extHeapMB = 64u;
+    mem.configureMemoryProfile(prof);
+
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCCPU cpu(mem);
+    PPCToolbox tb(mem, cpu, qd);
+
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) -> uint32_t {
+        uint32_t stubAddr = 0u, tvAddr = 0u;
+        tb.registerImportStub("InterfaceLib", sym, &stubAddr, &tvAddr);
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(tvAddr, v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()), 10000u);
+    };
+
+    // 1. Gestalt('fs  '), Gestalt('thds'), and Gestalt('snd ') return full Mac OS 7.5.5 bitmasks
+    uint32_t resp = mem.newPtr(4u, true);
+    ASSERT_EQ(call("Gestalt", {fourCC("fs  "), resp}), 0u);
+    EXPECT_EQ(mem.read32(resp), 0x00000007u);
+    ASSERT_EQ(call("Gestalt", {fourCC("thds"), resp}), 0u);
+    EXPECT_EQ(mem.read32(resp), 0x00000007u);
+    ASSERT_EQ(call("Gestalt", {fourCC("snd "), resp}), 0u);
+    EXPECT_EQ(mem.read32(resp), 0x00001CFBu);
+
+    // 2. GetProcessInformation populates processAppSpec (+56) with leaf filename (no subfolder slash)
+    std::vector<uint8_t> dummyPef;
+    ResourceFork dummyRf;
+    tb.vfs().initApplication("Folder/SubApp", dummyRf, dummyPef);
+    uint32_t psn = mem.newPtr(8u, true);
+    mem.write32(psn + 4u, 2u);
+    uint32_t info = mem.newPtr(64u, true);
+    uint32_t namePtr = mem.newPtr(64u, true);
+    uint32_t specPtr = mem.newPtr(72u, true);
+    mem.write32(info + 0u, 60u);
+    mem.write32(info + 4u, namePtr);
+    mem.write32(info + 56u, specPtr);
+    EXPECT_EQ(call("GetProcessInformation", {psn, info}), 0u);
+    EXPECT_EQ(mem.read32(info + 32u), mem.totalLogicalRamBytes());
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(specPtr + 0u)), MacVFS::DEFAULT_VREFNUM);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(specPtr + 2u)), tb.vfs().appDirID());
+    EXPECT_EQ(mem.readPString(specPtr + 6u), "PPCApp");
+
+    // 3. BlockMoveData safely ignores null src/dst without corrupting low RAM or stubs
+    uint32_t srcBuf = mem.newPtr(16u, true);
+    mem.write32(srcBuf, 0xDEADBEEFu);
+    uint32_t sentinelBefore = mem.read32(0x00000000u);
+    call("BlockMoveData", {srcBuf, 0u, 16u});
+    EXPECT_EQ(mem.read32(0x00000000u), sentinelBefore);
+    call("BlockMoveData", {0u, srcBuf, 16u});
+    EXPECT_EQ(mem.read32(srcBuf), 0xDEADBEEFu);
+
+    // 4. HSetVol / HGetVol / SetVol / FSMakeFSSpec / PBSetFPosSync / PBGetFPosSync / FSpDirCreate
+    int32_t subDirID = 0;
+    uint32_t dirSpec = mem.newPtr(72u, true);
+    uint32_t outDirPtr = mem.newPtr(4u, true);
+    mem.write16(dirSpec + 0u, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write32(dirSpec + 2u, static_cast<uint32_t>(tb.vfs().appDirID()));
+    mem.writePString(dirSpec + 6u, "Support", 63);
+    EXPECT_EQ(call("FSpDirCreate", {dirSpec, 0u, outDirPtr}), 0u);
+    subDirID = static_cast<int32_t>(mem.read32(outDirPtr));
+    ASSERT_GT(subDirID, 0);
+
+    int32_t fileId = 0;
+    ASSERT_EQ(tb.vfs().createFile(MacVFS::DEFAULT_VREFNUM, subDirID, "LABELS.TXT", fourCC("TEXT"), fourCC("ttxt"), &fileId), 0);
+    int16_t wf = 0;
+    ASSERT_EQ(tb.vfs().openFork(MacVFS::DEFAULT_VREFNUM, subDirID, "LABELS.TXT", false, 2, wf), 0);
+    const char kPayload[] = "0123456789ABCDEF";
+    uint32_t act = 0, npos = 0;
+    ASSERT_EQ(tb.vfs().writeFork(wf, reinterpret_cast<const uint8_t*>(kPayload), 16u, 1u, 0, act, npos), 0);
+    tb.vfs().closeFork(wf);
+
+    EXPECT_EQ(call("HSetVol", {0u, static_cast<uint32_t>(static_cast<int32_t>(MacVFS::DEFAULT_VREFNUM)), static_cast<uint32_t>(subDirID)}), 0u);
+    uint32_t outV = mem.newPtr(2u, true), outD = mem.newPtr(4u, true);
+    EXPECT_EQ(call("HGetVol", {0u, outV, outD}), 0u);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(outD)), subDirID);
+
+    uint32_t nmPtr = mem.newPtr(32u, true);
+    mem.writePString(nmPtr, "LABELS.TXT");
+    uint32_t foundSpec = mem.newPtr(72u, true);
+    EXPECT_EQ(call("FSMakeFSSpec", {0u, 0u, nmPtr, foundSpec}), 0u);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(foundSpec + 2u)), subDirID);
+
+    uint32_t refPtr = mem.newPtr(2u, true);
+    EXPECT_EQ(call("OpenDF", {nmPtr, static_cast<uint32_t>(static_cast<int32_t>(MacVFS::DEFAULT_VREFNUM)), refPtr}), 0u);
+    uint16_t rfNum = mem.read16(refPtr);
+    uint32_t pb = mem.newPtr(64u, true);
+    mem.write16(pb + 24u, rfNum);
+    mem.write16(pb + 44u, 1u); // fsFromStart
+    mem.write32(pb + 46u, 10u);
+    EXPECT_EQ(call("PBSetFPosSync", {pb}), 0u);
+    EXPECT_EQ(mem.read32(pb + 46u), 10u);
+    mem.write32(pb + 46u, 0u);
+    EXPECT_EQ(call("PBGetFPosSync", {pb}), 0u);
+    EXPECT_EQ(mem.read32(pb + 46u), 10u);
+    call("FSClose", {rfNum});
+
+    EXPECT_EQ(call("SetVol", {0u, static_cast<uint32_t>(static_cast<int32_t>(MacVFS::APP_WD_REFNUM))}), 0u);
+    EXPECT_EQ(call("HGetVol", {0u, outV, outD}), 0u);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(outD)), tb.vfs().appDirID());
+
+    // 5. QD globals, MovePortTo/PortSize, GetRegionBounds, IUCompPString, SetEventMask, KeyTranslate, LMGetKbdType
+    uint32_t patPtr = mem.newPtr(8u, true);
+    EXPECT_NE(call("GetQDGlobalsBlack", {patPtr}), 0u);
+    EXPECT_EQ(mem.read32(patPtr), 0xFFFFFFFFu);
+    EXPECT_NE(call("GetQDGlobalsLightGray", {patPtr}), 0u);
+    EXPECT_NE(call("GetQDGlobalsDarkGray", {patPtr}), 0u);
+    call("SetEventMask", {0x0555u});
+    EXPECT_EQ(mem.read16(0x0144u), 0x0555u);
+    EXPECT_EQ(call("LMGetKbdType", {}), 2u);
+    EXPECT_EQ(call("KeyTranslate", {0u, 0x0000u, 0u}), static_cast<uint32_t>('a'));
+    EXPECT_EQ(call("KeyTranslate", {0u, 0x0200u, 0u}), static_cast<uint32_t>('A'));
+
+    uint32_t s1 = mem.newPtr(16u, true), s2 = mem.newPtr(16u, true);
+    mem.writePString(s1, "alpha");
+    mem.writePString(s2, "BETA");
+    EXPECT_LT(static_cast<int16_t>(call("IUCompPString", {s1, s2, 0u})), 0);
+
+    // 6. SndSoundManagerVersion works when output pointer resides in EXT_RAM (> 8 MB)
+    uint32_t extOut = mem.newPtr(10u * 1024u * 1024u, true);
+    ASSERT_GE(extOut, EXT_RAM_BASE);
+    call("SndSoundManagerVersion", {extOut});
+    EXPECT_EQ(mem.read32(extOut), 0x03208000u);
+
+    // 7. QuickTime / Navigation / AEObject / MathLib helpers
+    uint32_t mvRef = mem.newPtr(2u, true);
+    EXPECT_EQ(static_cast<int16_t>(call("OpenMovieFile", {dirSpec, mvRef, 1u})), -43);
+    EXPECT_EQ(static_cast<int16_t>(call("CloseMovieFile", {0u})), 0);
+    EXPECT_EQ(call("NavServicesCanRun", {}), 1u);
+    EXPECT_EQ(call("AEObjectInit", {}), 0u);
+    EXPECT_EQ(call("fesetround", {0u}), 0u);
+    EXPECT_EQ(call("fetestexcept", {0u}), 0u);
+    EXPECT_EQ(call("feclearexcept", {0u}), 0u);
+
+    uint32_t decStr = mem.newPtr(16u, true), ixPtr = mem.newPtr(2u, true);
+    uint32_t decBuf = mem.newPtr(24u, true), vpPtr = mem.newPtr(2u, true);
+    mem.writeBytes(decStr, "-12.5", 6u);
+    mem.write16(ixPtr, 0u);
+    call("str2dec", {decStr, ixPtr, decBuf, vpPtr});
+    EXPECT_EQ(mem.read16(vpPtr), 1u);
+    EXPECT_EQ(mem.read8(decBuf), 1u);
+    uint32_t stubD = 0u, tvD = 0u;
+    tb.registerImportStub("MathLib", "dec2num", &stubD, &tvD);
+    cpu.callTVector(tvD, &decBuf, 1u, 1000u);
+    EXPECT_DOUBLE_EQ(cpu.fpr[1], -12.5);
+
+    // 8. GetMemFragment rejects null/invalid buffer cleanly with cfragFragmentCorruptErr (-2809)
+    uint32_t connOut = mem.newPtr(4u, true), mainOut = mem.newPtr(4u, true), errOut = mem.newPtr(64u, true);
+    EXPECT_EQ(static_cast<int16_t>(call("GetMemFragment", {0u, 16u, 0u, 1u, connOut, mainOut, errOut})), -2809);
+}
+
 } // namespace
 } // namespace mac

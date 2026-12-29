@@ -554,6 +554,8 @@ private:
     std::unordered_map<uint32_t, MacAudio::SoundConverterState> soundConverters_;
     uint32_t nextSoundConverter_ = 0x53430001u; // 'SC' + serial
     int16_t hilitedMenuID_ = 0;
+    int16_t curVRefOverride_ = 0;
+    int32_t curDirOverride_  = 0;
 
     struct ControlTrackState {
         bool     active      = false;
