@@ -306,12 +306,19 @@ ClassicMac unpacks `.sit` (StuffIt 1.5–5.0, including LZ/Huffman/Arsenic), `.h
 | **SimCity 1.11** (Maxis, 1989) | Motorola 68000 (`--mono --classic-res`) | HFS 800 KB auto-launch, all 8 scenarios (`San Francisco 1906` .. `Rio 2047`), live procedural terrain generator (`Generate New Terrain` / `Use This Map`) | **`9.05M` insns** live |
 | **Scarab of RA 1.4** (Rick Holzgrafe, 1987) | Motorola 68000 | HFS auto-launch, full 3D first-person lantern pyramid corridor, movement pad, `News`/`Inventory` windows, `Prestige`/`Gold`/`Health`/`Hunger` HUD | **`506K` insns** live |
 | **Klondike 7.7.1** (Michael Casteel) | Motorola 68020 (`--arch 68k`) | StuffIt 5 Fat binary, `Players` dialog → 256-color green felt Solitaire table with crisp deck, tableau & foundation slots | **`845K` insns** live |
-| **Prince of Persia** (Brøderbund, 1992) | Motorola 68020 | 256-color `Persia(COLOR)` (`_QD32` + `activateEvt` + `_SndDoCommand`/`_SndDoImmediate`), live palace archway & `"a game by Jordan Mechner"` intro | **`10.0M` insns** live |
-| **Beyond Dark Castle** (Silicon Beach, 1987) | Motorola 68000 | Sub-launches `'dc2d'` `BDC Data A` via `_Launch` (`$A9F2`) into iconic 1-bit gothic castle & full-moon title screen | **`93.1M` insns** live |
-| **Tetris** (Spectrum HoloByte) | Motorola 68020 | `_SetFontLock` (`$A903`), 256-color St. Basil's Cathedral splash inside `TETRIS` Mac window & `File Edit Options` menus | **`48.2M` insns** live |
-| **Oh No! More Lemmings** (Psygnosis) | Motorola 68020 | 256-color Psygnosis logo → vibrant `Oh No! More Lemmings` interactive main menu (`LETS GO!`, `NEW LEVEL`, `TAME`) | **`584K` insns** live |
+| **Prince of Persia** (Brøderbund, 1992) | Motorola 68020 | 256-color `Persia(COLOR)` (`_QD32`, `activateEvt`, `_SndDoCommand`/`_SndDoImmediate`, resident `VBLQueue` sentinel): palace intro → **live Level 1 dungeon gameplay** (torches, potions, iron gate, `60 MINUTES LEFT`, zero `DebugStr`) | **`41.6M` insns** live |
+| **Beyond Dark Castle** (Silicon Beach, 1987) | Motorola 68000 | Sub-launches `'dc2d'` `BDC Data A` via `_Launch` (`$A9F2`) → iconic 1-bit castle title → `Scores of Merit` → live castle hall with prince & burning torches | **`404M` insns** live |
+| **Tetris** (Spectrum HoloByte) | Motorola 68020 | `_SetFontLock` (`$A903`) + authentic `_InverRgn` (`$A8D5`), 256-color St. Basil's Cathedral splash → **live falling tetromino gameplay** | **`77.1M` insns** live |
+| **Oh No! More Lemmings** (Psygnosis) | Motorola 68020 | 256-color Psygnosis logo → main menu → `LETS GO!` → `Level 1 Down And Out Lemmings` briefing → **live Level 1 gameplay** (lemmings walking, skill bar, minimap, timer) | **`22.2M` insns** live |
 | **MacWrite 4.5** (Apple) | Motorola 68000 | `_SpaceExtra` (`$A88E`), crisp 1-bit `File Edit Search Format Font Style` menu bar + `Untitled` document window with scrollbars | **`60.9M` insns** live |
-| **Super ResEdit 2.1.3** (Apple) | Motorola 68020 | Bit-exact StuffIt LZW unpack + `pbSetVol` volume-name restoration; boots cleanly into `File Edit Resource Window` menus (zero `"damaged"` error) | **`566K` insns** live |
+| **Super ResEdit 2.1.3** (Apple) | Motorola 68020 | Bit-exact StuffIt LZW unpack, `pbSetVol` WD restoration, and live `TopMapHndl`/`SysMapHndl` resource map chain; `Cmd+O` opens **`ResEdit Preferences`** live resource picker (`FILE`, `GNRL`) | **`627K` insns** live |
+| **Battle Chess** (Interplay, 1991) | Motorola 68000 | HFS 3.67 MB auto-launch → title screen → **live 3D isometric chessboard** with all 32 pieces & `File Edit Move Settings Level Modem` menus | **`12.1M` insns** live |
+| **Airborne!** (Silicon Beach, 1985) | Motorola 68000 | Toolbox auto-pop (`0xAC6E _InitGraf`), full iconic 1-bit chopper/tank/paratrooper title screen | **`181.5M` insns** live |
+| **Shadowgate** (ICOM Simulations, 1987) | Motorola 68000 | DiskCopy 4.2 `.dc42` MFS + `_NewString` (`$A906`), iconic 1-bit dragon/knight/Grim Reaper title screen | **`413M` insns** live |
+| **Strategic Conquest 3.01** (Delta Tao, 1990) | Motorola 68000 | StuffIt 5 unpack, title screen + interactive `Choose a Game Setup:` dialog (skill scrollbar, 1P/2P/AppleTalk) & menus | **`438K` insns** live |
+| **Solitaire Till Dawn 4.0.1** | Motorola 68020 | 46-file StuffIt 5 unpack, vibrant 256-color `"Ace The Card Shark"` splash → `FREE DEMO` dialog & MacRoman `Décor` menus | **`7.1M` insns** live |
+| **Sid Meier's Civilization 1.0.7** (MicroProse) | Motorola 68020 | HFS 6.23 MB auto-launch, crimson `"A MicroProse Presentation"` intro & full `Orders Advisors World Civilopedia City` menus | **`27.5M` insns** live |
+| **Ultima III Editor 1.0d6** | Motorola 68020 | Nested BinHex 4.0 + StuffIt (`.hqx`) unpack, 256-color splash & `File Edit Map Window` menus | **`1.04M` insns** live |
 
 ---
 

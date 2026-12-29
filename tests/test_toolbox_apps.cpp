@@ -5318,8 +5318,11 @@ TEST(ToolboxAppsTest, VerticalRetraceManagerVBLTasksSlotVInstallAndVBLQueue68k) 
     EXPECT_EQ(mem.read16(a5 - 402), 0u);
     EXPECT_EQ(mem.read16(a5 - 400), 0u);
     EXPECT_EQ(tb.vblTaskCount(), 2u);
-    EXPECT_EQ(mem.read32(0x0162), a5 - 300); // VBLQueue.qHead
-    EXPECT_EQ(mem.read32(0x0166), a5 - 340); // VBLQueue.qTail
+    uint32_t sysVbl = mem.read32(0x0162); // Resident system VBL sentinel at VBLQueue.qHead
+    ASSERT_NE(sysVbl, 0u);
+    ASSERT_NE(sysVbl, a5 - 300);
+    EXPECT_EQ(mem.read32(sysVbl), a5 - 300);  // sysVbl.qLink -> task1
+    EXPECT_EQ(mem.read32(0x0166), a5 - 340);  // VBLQueue.qTail
     EXPECT_EQ(mem.read32(a5 - 300), a5 - 340); // task1.qLink -> task2
 
     for (int f = 1; f < 30; ++f) tb.tickFrame(50000); // frames 2..30
@@ -5329,7 +5332,8 @@ TEST(ToolboxAppsTest, VerticalRetraceManagerVBLTasksSlotVInstallAndVBLQueue68k) 
     EXPECT_EQ(mem.read16(a5 - 290), 3u);   // vblCount reloaded by callback
     EXPECT_EQ(tb.vblTaskCount(), 1u);
     EXPECT_EQ(tb.vblCallbackCount(), 12u);
-    EXPECT_EQ(mem.read32(0x0162), a5 - 300);
+    EXPECT_EQ(mem.read32(0x0162), sysVbl);
+    EXPECT_EQ(mem.read32(sysVbl), a5 - 300);
     EXPECT_EQ(mem.read32(0x0166), a5 - 300);
 
     tb.postKeyDown('q', 12, 0);
@@ -12985,6 +12989,158 @@ TEST(ToolboxAppsTest, SndDoCommandAndSndDoImmediateTrapNumbersS36) {
     EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(D1)), 0u);
     EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(D2)), 0u);
     EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(VOL_OUT)), 0x00770055u);
+}
+
+TEST(ToolboxAppsTest, ToolboxAutoPopFlagNewStringAndPack2DiskInitS37) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    EXPECT_STREQ(Toolbox::trapName(0xA906), "_NewString");
+    EXPECT_STREQ(Toolbox::trapName(0xA9E9), "_Pack2");
+
+    // Test _NewString (0xA906), auto-pop _NewString (0xAD06) via BSR glue stub,
+    // auto-pop _InitGraf (0xAC6E), and _Pack2 Disk Init selectors (0, 2, 4, 6, 8, 10).
+    constexpr int16_t SRC = -40, H1 = -52, H2 = -56, ERR_SUM = -60, SENTINEL = -64, STUB_OK = -68;
+    M68kAsm a;
+    a.moveL_imm_d(0x0548656Cu, 0); a.moveL_d_a5(0, SRC);      // "\pHel.."
+    a.moveW_imm_a5(0x6C6F, SRC + 4);                           // "lo"
+    a.clrL_to_sp(); a.pea_a5(SRC); a.trap(0xA906); a.moveL_from_sp(0); a.moveL_d_a5(0, H1); // _NewString
+
+    // Call glue stub with BSR: stub executes auto-pop 0xAD06 and skips unreachable RTS/clear
+    a.clrL_to_sp(); a.pea_a5(SRC);
+    a.bsr("autopop_stub");
+    a.moveL_from_sp(0); a.moveL_d_a5(0, H2);
+    a.moveL_imm_d(0x13572468u, 0); a.moveL_d_a5(0, STUB_OK);
+    a.bra("after_stub");
+    a.label("autopop_stub");
+    a.trap(0xAD06);                     // auto-pop _NewString
+    a.moveL_imm_d(0, 0); a.moveL_d_a5(0, STUB_OK); // unreachable if auto-pop popped caller ret
+    a.emit16(0x4E75);                   // RTS (unreachable)
+    a.label("after_stub");
+
+    // _Pack2 selectors: DILoad(2), DIUnload(4), DIBadMount(0), DIFormat(6), DIVerify(8), DIZero(10)
+    a.moveq(0, 7);
+    a.moveW_imm_to_sp(2); a.trap(0xA9E9);
+    a.moveW_imm_to_sp(4); a.trap(0xA9E9);
+    a.clrW_to_sp(); a.clrL_to_sp(); a.clrL_to_sp(); a.moveW_imm_to_sp(0); a.trap(0xA9E9);
+    a.moveW_from_sp(0); a.emit16(0xDE40); // ADD.W D0,D7
+    a.clrW_to_sp(); a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(6); a.trap(0xA9E9);
+    a.moveW_from_sp(0); a.emit16(0xDE40);
+    a.clrW_to_sp(); a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(8); a.trap(0xA9E9);
+    a.moveW_from_sp(0); a.emit16(0xDE40);
+    a.clrW_to_sp(); a.moveW_imm_to_sp(1); a.pea_a5(SRC); a.moveW_imm_to_sp(10); a.trap(0xA9E9);
+    a.moveW_from_sp(0); a.emit16(0xDE40);
+    a.moveW_d_a5(7, ERR_SUM);
+    a.moveL_imm_d(0xCAFEBABEu, 0); a.moveL_d_a5(0, SENTINEL);
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(512);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("S37AutoPopTest", rf, err)) << err;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    uint32_t h1 = mem.read32(a5 + static_cast<uint32_t>(H1));
+    uint32_t h2 = mem.read32(a5 + static_cast<uint32_t>(H2));
+    ASSERT_NE(h1, 0u);
+    ASSERT_NE(h2, 0u);
+    EXPECT_EQ(mem.readPString(mem.derefHandle(h1)), "Hello");
+    EXPECT_EQ(mem.readPString(mem.derefHandle(h2)), "Hello");
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(STUB_OK)), 0x13572468u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(ERR_SUM))), 0);
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(SENTINEL)), 0xCAFEBABEu);
+}
+
+TEST(ToolboxAppsTest, VBLQueueSentinelSupportsPredecessorWalkS37) {
+    // Mirrors Prince of Persia's VBL installer: installs a task via _VInstall, walks VBLQueue (0x0160)
+    // checking A1->qLink == myTask starting from qHead, and confirms predecessor exists.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t TASK = -120, FOUND = -124, REM_ERR = -126;
+    M68kAsm a;
+    a.moveL_imm_d(0, 0); a.moveL_d_a5(0, TASK + 0);
+    a.moveW_imm_a5(1, TASK + 4);      // vType = 1
+    a.moveL_d_a5(0, TASK + 6);        // vblAddr = 0
+    a.moveW_imm_a5(10, TASK + 10);    // vblCount = 10
+    a.moveW_imm_a5(0, TASK + 12);     // vblPhase = 0
+    a.lea_a5(TASK, 0); a.trap(0xA033); // _VInstall
+    // Walk VBLQueue from qHead checking (A1) == TASK
+    a.lea_a5(TASK, 0); a.emit16(0x2008); // MOVE.L A0,D0
+    a.emit16(0x2278); a.emit16(0x0162);  // MOVE.L $0162.W,A1 (qHead)
+    a.moveW_imm_a5(0, FOUND);
+    a.emit16(0xB091);                    // CMP.L (A1),D0
+    a.emit16(0x6606);                    // BNE +6
+    a.moveW_imm_a5(1, FOUND);
+    a.lea_a5(TASK, 0); a.trap(0xA034); // _VRemove
+    a.moveW_d_a5(0, REM_ERR);
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(512);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("S37VblSentinelTest", rf, err)) << err;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(FOUND)), 1u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(REM_ERR))), 0);
+}
+
+TEST(ToolboxAppsTest, TopMapHndlChainAndInverRgnA8D5S37) {
+    // Verifies lm::TopMapHndl (0x0A50) / lm::SysMapHndl (0x0A54) hold valid linked Resource Map handles
+    // readable via _HandToHand (fixing Super ResEdit 2.1.3's -109 error), and 0xA8D5 _InverRgn works.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    EXPECT_STREQ(Toolbox::trapName(0xA8D5), "_InverRgn");
+
+    constexpr int16_t REFNUM = -40, COPY_H = -48, COPY_ERR = -52, RGN = -56, TOP_MAP = -60, SYS_MAP = -64, SENTINEL = -68;
+    M68kAsm a;
+    a.emit16(0x2038); a.emit16(lm::TopMapHndl); a.moveL_d_a5(0, TOP_MAP);
+    a.emit16(0x2038); a.emit16(lm::SysMapHndl); a.moveL_d_a5(0, SYS_MAP);
+    // _HandToHand on TopMapHndl (must succeed, not nilHandleErr -109!)
+    a.emit16(0x2078); a.emit16(lm::TopMapHndl);
+    a.trap(0xA9E1); // _HandToHand
+    a.moveL_a_a5(0, COPY_H);
+    a.moveW_d_a5(0, COPY_ERR);
+    // Check refNum stored at (*TopMapHndl)+20
+    a.emit16(0x2078); a.emit16(lm::TopMapHndl);
+    a.emit16(0x2050); // MOVE.L (A0),A0
+    a.emit16(0x3028); a.emit16(20); // MOVE.W 20(A0),D0
+    a.moveW_d_a5(0, REFNUM);
+    // Exercise 0xA8D5 _InverRgn on a small rect region
+    a.clrL_to_sp(); a.trap(0xA8D8); a.moveL_from_sp(0); a.moveL_d_a5(0, RGN);
+    a.moveL_a5_to_sp(RGN);
+    a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(16); a.moveW_imm_to_sp(16);
+    a.trap(0xA8DE); // _SetRectRgn
+    a.moveL_a5_to_sp(RGN); a.trap(0xA8D5); // _InverRgn
+    a.moveL_a5_to_sp(RGN); a.trap(0xA8D9); // _DisposRgn
+    a.moveL_imm_d(0x1234ABCDu, 0); a.moveL_d_a5(0, SENTINEL);
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(512);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("S37TopMapTest", rf, err)) << err;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    uint32_t topH = mem.read32(a5 + static_cast<uint32_t>(TOP_MAP));
+    uint32_t sysH = mem.read32(a5 + static_cast<uint32_t>(SYS_MAP));
+    ASSERT_NE(topH, 0u);
+    ASSERT_NE(sysH, 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(COPY_ERR))), 0);
+    EXPECT_NE(mem.read32(a5 + static_cast<uint32_t>(COPY_H)), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(REFNUM))), MacVFS::APP_RES_REFNUM);
+    uint32_t topP = mem.derefHandle(topH);
+    EXPECT_EQ(mem.read32(topP + 16), sysH); // App map nextMap -> Sys map
+    EXPECT_EQ(mem.read16(mem.derefHandle(sysH) + 20), static_cast<uint16_t>(MacVFS::SYS_RES_REFNUM));
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(SENTINEL)), 0x1234ABCDu);
 }
 
 } // namespace

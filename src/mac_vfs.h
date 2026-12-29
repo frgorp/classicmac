@@ -185,6 +185,7 @@ public:
     void hCreateResFile(int16_t vRefNum, int32_t dirID, const std::string& macPath, Memory* mem = nullptr);
     void useResFile(int16_t refNum, Memory* mem = nullptr);
     int16_t curResFile() const { return curResFile_; }
+    const std::vector<OpenResFile>& openResFiles() const { return openResFiles_; }
     int16_t homeResFile(uint32_t handle, Memory* mem = nullptr);
     void closeResFile(int16_t refNum, Memory* mem = nullptr);
     void updateResFile(int16_t refNum, Memory* mem = nullptr);

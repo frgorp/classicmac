@@ -387,7 +387,9 @@ void Toolbox::reset() {
     tmInited_ = false;
     ftInited_ = false;
     vblTasks_.clear();
+    sysVblNode_ = 0;
     vblCallbackCount_ = 0;
+    resMapHandles_.clear();
     mem_.write16(0x0160, 0);   // VBLQueue.qFlags
     mem_.write32(0x0162, 0);   // VBLQueue.qHead
     mem_.write32(0x0166, 0);   // VBLQueue.qTail
@@ -662,7 +664,9 @@ void Toolbox::stopApplication() {
     tmInited_ = false;
     ftInited_ = false;
     vblTasks_.clear();
+    sysVblNode_ = 0;
     vblCallbackCount_ = 0;
+    resMapHandles_.clear();
     mem_.write16(0x0160, 0);   // VBLQueue.qFlags
     mem_.write32(0x0162, 0);   // VBLQueue.qHead
     mem_.write32(0x0166, 0);   // VBLQueue.qTail
@@ -1084,6 +1088,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA8D2: return "_FrameRgn";
         case 0xA8D3: return "_PaintRgn";
         case 0xA8D4: return "_EraseRgn";
+        case 0xA8D5: return "_InverRgn";
         case 0xA8D6: return "_FillRgn";
         case 0xA8D7: return "_InvertRgn";
         case 0xA900: return "_GetFNum";
@@ -1100,6 +1105,8 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA9E5: return "_InitPack";
         case 0xA9E6: return "_InitAllPacks";
         case 0xA9E7: return "_Pack0";
+        case 0xA906: return "_NewString";
+        case 0xA9E9: return "_Pack2";
         case 0xA9EA: return "_Pack3";
         case 0xA9EB: return "_Pack4";
         case 0xA9EC: return "_Pack5";
@@ -1769,6 +1776,7 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     mem_.write16(0x0936, 0);           // CurPageOption
     mem_.write16(lm::SysMap, MacVFS::SYS_RES_REFNUM);   // SysMap (System Resource File = 1)
     mem_.write16(lm::CurMap, MacVFS::APP_RES_REFNUM);   // CurMap
+    syncResMapChain();
     mem_.write32(0x0130, HEAP_END);    // ApplLimit
     mem_.write32(0x0114, HEAP_END);    // HeapEnd
     mem_.write32(0x08A4, mainGDeviceHandle_); // TheGDevice
@@ -1778,6 +1786,17 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     mem_.write32(lm::GrayRgn, grayRgnH);
     uint32_t appParmH = mem_.newHandle(4, true); // AppParmHandle (0 Finder files)
     mem_.write32(0x0AEC, appParmH);
+    // Resident system VBL task node at head of VBLQueue (0x0160) matching real Mac OS 7.5.5
+    // (apps such as Prince of Persia walk VBLQueue from qHead expecting a predecessor node).
+    sysVblNode_ = mem_.newPtr(14, true);
+    if (sysVblNode_) {
+        mem_.write32(sysVblNode_ + 0, 0);      // qLink
+        mem_.write16(sysVblNode_ + 4, 1);      // qType = vType
+        mem_.write32(sysVblNode_ + 6, 0);      // vblAddr (host-owned sentinel)
+        mem_.write16(sysVblNode_ + 10, 0x7FFF);// vblCount
+        mem_.write16(sysVblNode_ + 12, 0);     // vblPhase
+        syncVBLQueueHeader();
+    }
     initDeviceUnitTable();
 
     // Preload ONLY the entry CODE segment referenced by JT entry 0 (usually CODE 1, or CODE 4 in
@@ -3231,19 +3250,35 @@ void Toolbox::handleTrap(uint16_t op) {
         }
         // Keep resLoadEnabled_ synced with low-mem ResLoad ($0A5E) (THINK C sets ST $0A5E directly!)
         resLoadEnabled_ = (mem_.read8(0x0A5Eu) != 0);
-        bool handled = handleQuickDrawTrap(op) ||
-                       handleWindowTrap(op) ||
-                       handleMenuTrap(op) ||
-                       handleEventTrap(op) ||
-                       handleResourceTrap(op) ||
-                       handleControlDialogTrap(op) ||
-                       handleUtilityTrap(op);
+        // Classic Mac Toolbox traps (0xA800..0xAFFF) use bit 10 (0x0400) as the auto-pop flag:
+        // pop the caller's return address before dispatching the canonical trap (0xA800..0xABFF),
+        // then jump to it on return. Exclude ClassicMac internal synthetic traps (0xAE00..0xAE10, 0xAE71..0xAE7F).
+        bool isInternalTrap = (op >= 0xAE00u && op <= 0xAE10u) || (op >= 0xAE71u && op <= 0xAE7Fu);
+        bool autoPop = !viaRomTrampoline && !isInternalTrap && ((op & 0x0400u) != 0);
+        uint16_t dispatchOp = autoPop ? static_cast<uint16_t>(op & 0xFBFFu) : op;
+        uint32_t autoPopRet = 0;
+        if (autoPop) {
+            autoPopRet = cpu_.pop32();
+            trampolineReturnPC_ = autoPopRet & 0x00FFFFFFu;
+        }
+        bool handled = handleQuickDrawTrap(dispatchOp) ||
+                       handleWindowTrap(dispatchOp) ||
+                       handleMenuTrap(dispatchOp) ||
+                       handleEventTrap(dispatchOp) ||
+                       handleResourceTrap(dispatchOp) ||
+                       handleControlDialogTrap(dispatchOp) ||
+                       handleUtilityTrap(dispatchOp);
         trampolineReturnPC_ = 0;
         if (handled) {
-            if (viaRomTrampoline && !cpu_.halted && cpu_.pc == ((trapPC + 2) & 0x00FFFFFFu)) {
+            if (autoPop && !cpu_.halted && cpu_.pc == ((trapPC + 2) & 0x00FFFFFFu)) {
+                cpu_.pc = autoPopRet & 0x00FFFFFFu;
+            } else if (viaRomTrampoline && !cpu_.halted && cpu_.pc == ((trapPC + 2) & 0x00FFFFFFu)) {
                 cpu_.pc = savedTrampRet & 0x00FFFFFFu;
             }
             return;
+        }
+        if (autoPop) {
+            cpu_.push32(autoPopRet);
         }
     }
 
@@ -5311,6 +5346,7 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             qd_.fillRgn(rgn, pat);
             return true;
         }
+        case 0xA8D5:   // _InverRgn (authentic Mac OS trap number; 0xA8D7 kept as alias for legacy callers)
         case 0xA8D7: { uint32_t rgn = cpu_.pop32(); syncQuickDrawFromPort(currentPort_); qd_.invertRgn(rgn); return true; }
         case 0xA817: { // _CopyMask(srcBits, maskBits, dstBits, srcRect, maskRect, dstRect)
             uint32_t dstRectPtr  = cpu_.pop32();
@@ -6953,6 +6989,24 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             uint32_t delta = (static_cast<uint32_t>(static_cast<uint16_t>(dv)) << 16) |
                              static_cast<uint16_t>(dh);
             mem_.write32(cpu_.a[7], delta);
+            return true;
+        }
+        case 0xA906: { // _NewString(theString: Str255) -> StringHandle
+            uint32_t strPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t len = (strPtr && strPtr < RAM_SIZE) ? static_cast<uint32_t>(mem_.read8(strPtr)) : 0u;
+            uint32_t sz = 1u + len;
+            uint32_t h = mem_.newHandle(sz, false);
+            if (h) {
+                uint32_t p = mem_.derefHandle(h);
+                if (p && p + sz <= RAM_SIZE) {
+                    if (strPtr && strPtr + sz <= RAM_SIZE) {
+                        for (uint32_t i = 0; i < sz; ++i) mem_.write8(p + i, mem_.read8(strPtr + i));
+                    } else {
+                        mem_.write8(p, 0);
+                    }
+                }
+            }
+            mem_.write32(cpu_.a[7], h);
             return true;
         }
         case 0xA927: // _InvalRgn(badRgn)
@@ -9290,6 +9344,12 @@ bool Toolbox::handleResourceTrap(uint16_t op) {
         if (op == 0xA99B) {
             mem_.write8(0x0A5Eu, resLoadEnabled_ ? 0xFFu : 0x00u);
         }
+        // Keep TopMapHndl (0x0A50) / SysMapHndl (0x0A54) Resource Map chain synchronized on mutations
+        if (op == 0xA997 || op == 0xA81A || op == 0xA9C4 || op == 0xA99A || op == 0xA999 ||
+            op == 0xA9AB || op == 0xA9AA || op == 0xA9B1 || op == 0xA81B || op == 0xA9F7 ||
+            op == 0xA9A9 || op == 0xA9AD || op == 0xA9B0) {
+            syncResMapChain();
+        }
         return true;
     }
 
@@ -11501,6 +11561,29 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
         case 0xA9E6: // _InitAllPacks
             return true;
         case 0xA9E7: return handlePack0ListMgr(); // _Pack0 (List Manager!)
+        case 0xA9E9: { // _Pack2 (Disk Initialization Package)
+            uint16_t sel = cpu_.pop16();
+            switch (sel) {
+                case 0: // DIBadMount(where: Point, evtMessage: long) -> OSErr
+                    cpu_.pop32(); cpu_.pop32();
+                    mem_.write16(cpu_.a[7], 0);
+                    return true;
+                case 2: // DILoad()
+                case 4: // DIUnload()
+                    return true;
+                case 6: // DIFormat(drvNum: short) -> OSErr
+                case 8: // DIVerify(drvNum: short) -> OSErr
+                    cpu_.pop16();
+                    mem_.write16(cpu_.a[7], 0);
+                    return true;
+                case 10: // DIZero(drvNum: short, volName: Str255) -> OSErr
+                    cpu_.pop32(); cpu_.pop16();
+                    mem_.write16(cpu_.a[7], 0);
+                    return true;
+                default:
+                    return false;
+            }
+        }
         case 0xA9EA: return handlePack3StdFile(); // _Pack3 (Standard File!)
         case 0xA9EB: return sane_.handleFP68K(cpu_, mem_);    // _Pack4 (Apple SANE FP68K!)
         case 0xA9EC: return sane_.handleElems68K(cpu_, mem_); // _Pack5 (Apple SANE Elems68K!)
@@ -11672,6 +11755,7 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
                     int16_t vRef = 0; int32_t parID = 0; std::string name;
                     readSpec(specPtr, vRef, parID, name);
                     int16_t ref = vfs_.hOpenResFile(vRef, parID, name, perm, &mem_);
+                    syncResMapChain();
                     mem_.write16(cpu_.a[7], static_cast<uint16_t>(ref));
                     return true;
                 }
@@ -11683,6 +11767,7 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
                     int16_t vRef = 0; int32_t parID = 0; std::string name;
                     readSpec(specPtr, vRef, parID, name);
                     vfs_.hCreateResFile(vRef, parID, name, &mem_);
+                    syncResMapChain();
                     if (auto* n = vfs_.resolveNode(vRef, parID, name)) {
                         if (ftype) n->fileType = ftype;
                         if (creator) n->creator = creator;
@@ -18860,8 +18945,71 @@ bool Toolbox::callGuestRegisterProc(uint32_t procAddr, uint32_t a0, uint32_t d0,
     return ok;
 }
 
+void Toolbox::syncResMapChain() {
+    const auto& files = vfs_.openResFiles();
+    for (auto it = resMapHandles_.begin(); it != resMapHandles_.end(); ) {
+        bool stillOpen = std::any_of(files.begin(), files.end(),
+                                     [&](const MacVFS::OpenResFile& f) { return f.refNum == it->first; });
+        if (!stillOpen) {
+            if (it->second.handle) mem_.disposeHandle(it->second.handle);
+            it = resMapHandles_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    uint32_t topHandle = 0;
+    uint32_t sysHandle = 0;
+    for (const auto& f : files) {
+        auto& entry = resMapHandles_[f.refNum];
+        std::vector<uint8_t> full = f.fork.serialize();
+        uint32_t mapOff = 0, mapLen = 0;
+        if (full.size() >= 16) {
+            mapOff = (static_cast<uint32_t>(full[4]) << 24) | (static_cast<uint32_t>(full[5]) << 16) |
+                     (static_cast<uint32_t>(full[6]) << 8) | static_cast<uint32_t>(full[7]);
+            mapLen = (static_cast<uint32_t>(full[12]) << 24) | (static_cast<uint32_t>(full[13]) << 16) |
+                     (static_cast<uint32_t>(full[14]) << 8) | static_cast<uint32_t>(full[15]);
+        }
+        std::vector<uint8_t> mapBytes;
+        if (mapLen >= 28 && static_cast<size_t>(mapOff) + mapLen <= full.size()) {
+            mapBytes.assign(full.begin() + static_cast<ptrdiff_t>(mapOff),
+                            full.begin() + static_cast<ptrdiff_t>(mapOff + mapLen));
+        } else {
+            mapBytes.assign(30, 0);
+            mapBytes[25] = 28; // typeListOffset = 28
+            mapBytes[27] = 30; // nameListOffset = 30
+            mapBytes[28] = 0xFF;
+            mapBytes[29] = 0xFF; // numTypes - 1 = -1 (0 types)
+        }
+        if (!entry.handle || !mem_.derefHandle(entry.handle) || entry.mapBytes != mapBytes) {
+            if (!entry.handle || !mem_.derefHandle(entry.handle)) {
+                entry.handle = mem_.newHandle(static_cast<uint32_t>(mapBytes.size()), false);
+            } else if (mem_.getHandleSize(entry.handle) != mapBytes.size()) {
+                mem_.setHandleSize(entry.handle, static_cast<uint32_t>(mapBytes.size()));
+            }
+            uint32_t p = entry.handle ? mem_.derefHandle(entry.handle) : 0;
+            if (p && p + mapBytes.size() <= RAM_SIZE) {
+                mem_.writeBytes(p, mapBytes.data(), static_cast<uint32_t>(mapBytes.size()));
+            }
+            entry.mapBytes = std::move(mapBytes);
+        }
+        if (entry.handle) {
+            uint32_t p = mem_.derefHandle(entry.handle);
+            if (p && p + 28u <= RAM_SIZE) {
+                mem_.write32(p + 16, topHandle); // nextMap handle
+                mem_.write16(p + 20, static_cast<uint16_t>(f.refNum));
+                mem_.write16(p + 22, f.attrs);
+            }
+            topHandle = entry.handle;
+            if (f.refNum == MacVFS::SYS_RES_REFNUM) sysHandle = entry.handle;
+        }
+    }
+    mem_.write32(lm::TopMapHndl, topHandle);
+    mem_.write32(lm::SysMapHndl, sysHandle);
+}
+
 void Toolbox::syncVBLQueueHeader() {
     // Low-memory VBLQueue (0x0160): QHdr { qFlags:2, qHead:4, qTail:4 } + linked VBLTask.qLink chain
+    // Keep the resident system VBL sentinel at qHead so apps walking A1->qLink find newly installed tasks.
     for (size_t i = 0; i < vblTasks_.size(); ++i) {
         uint32_t tp = vblTasks_[i].taskPtr;
         if (tp + 4u > RAM_SIZE) continue;
@@ -18869,8 +19017,14 @@ void Toolbox::syncVBLQueueHeader() {
         mem_.write32(tp + 0, next);
     }
     mem_.write16(0x0160, 0);
-    mem_.write32(0x0162, vblTasks_.empty() ? 0u : vblTasks_.front().taskPtr);
-    mem_.write32(0x0166, vblTasks_.empty() ? 0u : vblTasks_.back().taskPtr);
+    if (sysVblNode_ && sysVblNode_ + 14u <= RAM_SIZE) {
+        mem_.write32(sysVblNode_ + 0, vblTasks_.empty() ? 0u : vblTasks_.front().taskPtr);
+        mem_.write32(0x0162, sysVblNode_);
+        mem_.write32(0x0166, vblTasks_.empty() ? sysVblNode_ : vblTasks_.back().taskPtr);
+    } else {
+        mem_.write32(0x0162, vblTasks_.empty() ? 0u : vblTasks_.front().taskPtr);
+        mem_.write32(0x0166, vblTasks_.empty() ? 0u : vblTasks_.back().taskPtr);
+    }
 }
 
 void Toolbox::pumpVBLTasks() {

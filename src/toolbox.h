@@ -376,6 +376,12 @@ private:
     uint32_t mainGDeviceHandle_ = 0;
     uint32_t mainPixMapHandle_  = 0;
     bool resLoadEnabled_   = true;
+    struct CachedResMap {
+        uint32_t handle = 0;
+        std::vector<uint8_t> mapBytes;
+    };
+    std::unordered_map<int16_t, CachedResMap> resMapHandles_;
+    void syncResMapChain();
     MountedVolume lastVolume_{};
     bool hasLastVolume_    = false;
 
@@ -1278,6 +1284,7 @@ private:
         int16_t slot = -1; // -1 = system VBL queue
     };
     std::vector<VBLTaskEntry> vblTasks_;
+    uint32_t sysVblNode_ = 0; // Resident system VBLTask at head of VBLQueue (0x0160)
     uint64_t vblCallbackCount_ = 0;
     void pumpVBLTasks();
     void syncVBLQueueHeader();
