@@ -386,7 +386,7 @@ void QuickDraw::setBackIndex(uint8_t idx) {
 bool QuickDraw::activeSurface(uint32_t& baseAddr, int& rowBytes, int& pixelSize,
                               int& surfW, int& surfH, bool& isScreen) const {
     if (target_.active) {
-        baseAddr  = target_.baseAddr & 0x00FFFFFFu;
+        baseAddr  = mem_.maskAddr(target_.baseAddr);
         rowBytes  = target_.rowBytes;
         pixelSize = target_.pixelSize;
         surfW     = target_.bounds.width();
@@ -395,7 +395,7 @@ bool QuickDraw::activeSurface(uint32_t& baseAddr, int& rowBytes, int& pixelSize,
         return (baseAddr != 0 && rowBytes > 0 && surfW > 0 && surfH > 0);
     }
     if (mem_.indexedColorMode()) {
-        baseAddr  = mem_.activeScreenBase() & 0x00FFFFFFu;
+        baseAddr  = mem_.maskAddr(mem_.activeScreenBase());
         rowBytes  = mem_.activeScreenRowBytes();
         pixelSize = 8;
         surfW     = static_cast<int>(mem_.screenWidth());
@@ -407,16 +407,7 @@ bool QuickDraw::activeSurface(uint32_t& baseAddr, int& rowBytes, int& pixelSize,
 }
 
 uint8_t* QuickDraw::resolveHostPtr(uint32_t addr, uint32_t byteLen) const {
-    addr &= 0x00FFFFFFu;
-    if (addr < RAM_SIZE && byteLen <= RAM_SIZE - addr) {
-        return mem_.rawRam() + addr;
-    }
-    const uint32_t vramSz = mem_.vramMappedSize();
-    if (addr >= COLOR_VRAM_BASE && addr < COLOR_VRAM_BASE + vramSz &&
-        byteLen <= (COLOR_VRAM_BASE + vramSz) - addr) {
-        return mem_.vram() + (addr - COLOR_VRAM_BASE);
-    }
-    return nullptr;
+    return mem_.rawWritableSlice(addr, byteLen);
 }
 
 uint8_t QuickDraw::getPixelIndexSurface(int px, int py) const {
@@ -2647,7 +2638,7 @@ void QuickDraw::copyBits(uint32_t srcBaseAddr, int16_t srcRowBytes, const MacRec
     int sw = srcRect.width();
     int sh = srcRect.height();
 
-    bool dstIsScreen = ((dstBaseAddr & 0x00FFFFFFu) == mem_.screenBase()) && !target_.active && !mem_.indexedColorMode();
+    bool dstIsScreen = (mem_.maskAddr(dstBaseAddr) == mem_.screenBase()) && !target_.active && !mem_.indexedColorMode();
 
     // Upfront destination clipping
     int dxStart = 0, dxEnd = dw;

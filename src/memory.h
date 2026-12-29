@@ -70,15 +70,26 @@ inline uint32_t packRGBA(uint8_t r, uint8_t g, uint8_t b) {
 }
 } // namespace detail
 
-// 8 MB Macintosh II / ClassicMac 24-bit memory layout
-// Preserves all Classic 4 MB Mac Plus fixed addresses (SCREEN_BASE, HIRES_SCREEN_BASE,
-// HEAP_BASE..HEAP_END, STACK_TOP, A5_DEFAULT) while adding a second 3.8 MB heap pool,
-// contiguous read-only synthetic ROM right above 8 MB RAM, and 1 MB 8-bit Color VRAM.
-static constexpr uint32_t RAM_SIZE          = 8 * 1024 * 1024; // 0x000000 - 0x7FFFFF (8 MB writable RAM)
+// 8 MB Macintosh II base memory layout + optional dynamically-sized 32-bit clean extended RAM.
+// Preserves all Classic 4 MB Mac Plus / 8 MB Mac II fixed addresses (SCREEN_BASE, HIRES_SCREEN_BASE,
+// HEAP_BASE..HEAP_END, STACK_TOP, A5_DEFAULT, HEAP2_BASE..HEAP2_END, ROM_BASE, COLOR_VRAM_BASE)
+// while allowing per-app compatibility memory profiles up to 256 MB at EXT_RAM_BASE (0x01000000+).
+static constexpr uint32_t RAM_SIZE          = 8 * 1024 * 1024; // 0x000000 - 0x7FFFFF (8 MB base RAM)
 static constexpr uint32_t ROM_BASE          = 0x800000;        // 0x800000 - 0x81FFFF (128 KB synthetic ROM, contiguous!)
 static constexpr uint32_t ROM_SIZE          = 128 * 1024;      // 128 KB
 static constexpr uint32_t COLOR_VRAM_BASE   = 0x900000;        // 0x900000 - 0x9FFFFF (1 MB 8-bit Color VRAM)
 static constexpr uint32_t COLOR_VRAM_SIZE   = 1024 * 1024;     // 1 MB
+static constexpr uint32_t EXT_RAM_BASE      = 0x01000000u;     // 16 MB boundary (cleanly above 24-bit space)
+static constexpr uint32_t DEFAULT_PPC_EXT_MB = 64u;            // Default 64 MB contiguous PowerPC pool (72 MB total)
+static constexpr uint32_t MAX_EXT_RAM_MB    = 256u;            // Per-instance upper safety cap (256 MB)
+
+// Per-instance memory compatibility profile: caps addressing width (24-bit vs 32-bit clean),
+// extended heap size, and optional app-compatibility heap cap independently per emulator instance.
+struct MemoryProfile {
+    bool     addressing32Bit = false; // false = classic 24-bit Mac, true = 32-bit clean (PowerPC / System 7)
+    uint32_t extHeapMB       = 0;     // Contiguous extended pool at EXT_RAM_BASE (0..MAX_EXT_RAM_MB)
+    uint32_t heapCapBytes    = 0;     // Optional compatibility cap for FreeMem/MaxBlock/allocs (0 = uncapped)
+};
 
 static constexpr uint32_t SCREEN_WIDTH       = 512;
 static constexpr uint32_t SCREEN_HEIGHT      = 342;
@@ -173,59 +184,103 @@ public:
 
     void reset();
 
-    // Fast inline 24-bit big-endian memory access (zero ROM branch on reads!)
+    // Per-instance memory compatibility profile (24-bit 8 MB classic vs 32-bit clean PowerPC/big-heap)
+    void configureMemoryProfile(const MemoryProfile& profile);
+    const MemoryProfile& memoryProfile() const { return memProfile_; }
+    bool addressing32Bit() const { return extRamEnabled_; }
+    uint32_t extRamSize() const { return extRamSize_; }
+    uint32_t totalLogicalRamBytes() const { return RAM_SIZE + extRamSize_; }
+    uint8_t* extRamData() { return extRamPtr_; }
+    const uint8_t* extRamData() const { return extRamPtr_; }
+
+    inline uint32_t maskAddr(uint32_t addr) const {
+        return extRamEnabled_ ? addr : (addr & 0x00FFFFFFu);
+    }
+
+    // Direct host pointer slice across base RAM, Color VRAM, and 32-bit extended RAM (nullptr if unmapped)
+    uint8_t* rawWritableSlice(uint32_t addr, uint32_t len);
+    const uint8_t* rawReadableSlice(uint32_t addr, uint32_t len) const;
+
+    // Fast inline big-endian memory access (24-bit masked in classic mode, full 32-bit in PPC/32-bit mode)
     inline uint8_t read8(uint32_t addr) const {
-        addr &= 0x00FFFFFFu;
+        addr = maskAddr(addr);
         if (CM_LIKELY(addr < RAM_SIZE + ROM_SIZE)) {
             return ramPtr_[addr];
+        }
+        if (extRamPtr_ && addr >= EXT_RAM_BASE && addr - EXT_RAM_BASE < extRamSize_) {
+            return extRamPtr_[addr - EXT_RAM_BASE];
         }
         return read8Slow(addr);
     }
 
     inline uint16_t read16(uint32_t addr) const {
-        addr &= 0x00FFFFFFu;
+        addr = maskAddr(addr);
         if (CM_LIKELY(addr < RAM_SIZE + ROM_SIZE - 1u)) {
             uint16_t v;
             std::memcpy(&v, ramPtr_ + addr, 2);
+            return detail::be16(v);
+        }
+        if (extRamPtr_ && addr >= EXT_RAM_BASE && extRamSize_ >= 2u && addr - EXT_RAM_BASE <= extRamSize_ - 2u) {
+            uint16_t v;
+            std::memcpy(&v, extRamPtr_ + (addr - EXT_RAM_BASE), 2);
             return detail::be16(v);
         }
         return read16Slow(addr);
     }
 
     inline uint32_t read32(uint32_t addr) const {
-        addr &= 0x00FFFFFFu;
+        addr = maskAddr(addr);
         if (CM_LIKELY(addr < RAM_SIZE + ROM_SIZE - 3u)) {
             uint32_t v;
             std::memcpy(&v, ramPtr_ + addr, 4);
+            return detail::be32(v);
+        }
+        if (extRamPtr_ && addr >= EXT_RAM_BASE && extRamSize_ >= 4u && addr - EXT_RAM_BASE <= extRamSize_ - 4u) {
+            uint32_t v;
+            std::memcpy(&v, extRamPtr_ + (addr - EXT_RAM_BASE), 4);
             return detail::be32(v);
         }
         return read32Slow(addr);
     }
 
     inline void write8(uint32_t addr, uint8_t val) {
-        addr &= 0x00FFFFFFu;
+        addr = maskAddr(addr);
         if (CM_LIKELY(addr < RAM_SIZE)) {
             ramPtr_[addr] = val;
+            return;
+        }
+        if (extRamPtr_ && addr >= EXT_RAM_BASE && addr - EXT_RAM_BASE < extRamSize_) {
+            extRamPtr_[addr - EXT_RAM_BASE] = val;
             return;
         }
         write8Slow(addr, val);
     }
 
     inline void write16(uint32_t addr, uint16_t val) {
-        addr &= 0x00FFFFFFu;
+        addr = maskAddr(addr);
         if (CM_LIKELY(addr < RAM_SIZE - 1u)) {
             uint16_t be = detail::be16(val);
             std::memcpy(ramPtr_ + addr, &be, 2);
+            return;
+        }
+        if (extRamPtr_ && addr >= EXT_RAM_BASE && extRamSize_ >= 2u && addr - EXT_RAM_BASE <= extRamSize_ - 2u) {
+            uint16_t be = detail::be16(val);
+            std::memcpy(extRamPtr_ + (addr - EXT_RAM_BASE), &be, 2);
             return;
         }
         write16Slow(addr, val);
     }
 
     inline void write32(uint32_t addr, uint32_t val) {
-        addr &= 0x00FFFFFFu;
+        addr = maskAddr(addr);
         if (CM_LIKELY(addr < RAM_SIZE - 3u)) {
             uint32_t be = detail::be32(val);
             std::memcpy(ramPtr_ + addr, &be, 4);
+            return;
+        }
+        if (extRamPtr_ && addr >= EXT_RAM_BASE && extRamSize_ >= 4u && addr - EXT_RAM_BASE <= extRamSize_ - 4u) {
+            uint32_t be = detail::be32(val);
+            std::memcpy(extRamPtr_ + (addr - EXT_RAM_BASE), &be, 4);
             return;
         }
         write32Slow(addr, val);
@@ -328,6 +383,13 @@ public:
 private:
     std::vector<uint8_t> ram_;  // Contiguous [0..RAM_SIZE-1] RAM + [ROM_BASE..ROM_BASE+ROM_SIZE-1] ROM
     uint8_t* ramPtr_ = nullptr;
+    MemoryProfile memProfile_{};
+    bool extRamEnabled_ = false;
+    std::vector<uint8_t> extRam_; // Optional 32-bit clean extended RAM at EXT_RAM_BASE
+    uint8_t* extRamPtr_ = nullptr;
+    uint32_t extRamSize_ = 0;
+    uint32_t extRamHighWater_ = 0;
+    uint32_t totalHeapBytes_ = 0;
     std::vector<uint8_t> vram_; // 8-bit Color VRAM mapped at COLOR_VRAM_BASE (grows past 1 MB for widescreen)
     uint8_t* vramPtr_ = nullptr;
     std::vector<uint8_t> extMonoFB_; // Host-side 1-bit framebuffer when resolution exceeds in-RAM safe window

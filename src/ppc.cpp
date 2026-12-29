@@ -172,11 +172,19 @@ inline double roundNearestEven(double v) {
 }
 
 inline uint64_t readMem64(const Memory& mem, const uint8_t* ram, uint32_t ea) {
-    uint32_t a = ea & 0x00FFFFFFu;
+    uint32_t a = mem.maskAddr(ea);
     if (PPC_LIKELY(a < RAM_SIZE + ROM_SIZE - 7u)) {
         uint64_t raw;
         std::memcpy(&raw, ram + a, 8);
         return be64ToHost(raw);
+    }
+    if (const uint8_t* ext = mem.extRamData()) {
+        uint32_t extSz = mem.extRamSize();
+        if (a >= EXT_RAM_BASE && extSz >= 8u && a - EXT_RAM_BASE <= extSz - 8u) {
+            uint64_t raw;
+            std::memcpy(&raw, ext + (a - EXT_RAM_BASE), 8);
+            return be64ToHost(raw);
+        }
     }
     uint64_t hi = mem.read32(ea);
     uint64_t lo = mem.read32(ea + 4u);
@@ -184,11 +192,19 @@ inline uint64_t readMem64(const Memory& mem, const uint8_t* ram, uint32_t ea) {
 }
 
 inline void writeMem64(Memory& mem, uint8_t* ram, uint32_t ea, uint64_t val) {
-    uint32_t a = ea & 0x00FFFFFFu;
+    uint32_t a = mem.maskAddr(ea);
     if (PPC_LIKELY(a < RAM_SIZE - 7u)) {
         uint64_t raw = be64ToHost(val);
         std::memcpy(ram + a, &raw, 8);
         return;
+    }
+    if (uint8_t* ext = mem.extRamData()) {
+        uint32_t extSz = mem.extRamSize();
+        if (a >= EXT_RAM_BASE && extSz >= 8u && a - EXT_RAM_BASE <= extSz - 8u) {
+            uint64_t raw = be64ToHost(val);
+            std::memcpy(ext + (a - EXT_RAM_BASE), &raw, 8);
+            return;
+        }
     }
     mem.write32(ea, static_cast<uint32_t>(val >> 32));
     mem.write32(ea + 4u, static_cast<uint32_t>(val & 0xFFFFFFFFu));
@@ -1230,6 +1246,8 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
     uint32_t* const g = this->gpr;
     double*   const f = this->fpr;
     uint8_t*  const ram = mem_.rawRam();
+    uint8_t*  const extRam = mem_.extRamData();
+    const uint32_t  extRamSz = mem_.extRamSize();
     const uint32_t (*const maskTbl)[32] = reinterpret_cast<const uint32_t (*)[32]>(kMaskTable.data());
 
     uint32_t batchStart = maxCycles;
@@ -1247,67 +1265,96 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
         return 0u;
     }
 
-    // Fast inline RAM read/write helpers inside runLoop
+    // Fast inline RAM + 32-bit Extended RAM read/write helpers inside runLoop
     auto fastRead8 = [&](uint32_t ea) -> uint8_t {
-        uint32_t a = ea & 0x00FFFFFFu;
-        if (PPC_LIKELY(a < RAM_SIZE + ROM_SIZE)) return ram[a];
+        if (PPC_LIKELY(ea < RAM_SIZE + ROM_SIZE)) return ram[ea];
+        if (PPC_LIKELY(extRam && ea >= EXT_RAM_BASE && ea - EXT_RAM_BASE < extRamSz)) {
+            return extRam[ea - EXT_RAM_BASE];
+        }
         return mem_.read8(ea);
     };
     auto fastRead16 = [&](uint32_t ea) -> uint16_t {
-        uint32_t a = ea & 0x00FFFFFFu;
-        if (PPC_LIKELY(a < RAM_SIZE + ROM_SIZE - 1u)) {
+        if (PPC_LIKELY(ea < RAM_SIZE + ROM_SIZE - 1u)) {
             uint16_t v;
-            std::memcpy(&v, ram + a, 2);
+            std::memcpy(&v, ram + ea, 2);
+            return be16ToHost(v);
+        }
+        if (PPC_LIKELY(extRam && ea >= EXT_RAM_BASE && extRamSz >= 2u && ea - EXT_RAM_BASE <= extRamSz - 2u)) {
+            uint16_t v;
+            std::memcpy(&v, extRam + (ea - EXT_RAM_BASE), 2);
             return be16ToHost(v);
         }
         return mem_.read16(ea);
     };
     auto fastRead32 = [&](uint32_t ea) -> uint32_t {
-        uint32_t a = ea & 0x00FFFFFFu;
-        if (PPC_LIKELY(a < RAM_SIZE + ROM_SIZE - 3u)) {
+        if (PPC_LIKELY(ea < RAM_SIZE + ROM_SIZE - 3u)) {
             uint32_t v;
-            std::memcpy(&v, ram + a, 4);
+            std::memcpy(&v, ram + ea, 4);
+            return be32ToHost(v);
+        }
+        if (PPC_LIKELY(extRam && ea >= EXT_RAM_BASE && extRamSz >= 4u && ea - EXT_RAM_BASE <= extRamSz - 4u)) {
+            uint32_t v;
+            std::memcpy(&v, extRam + (ea - EXT_RAM_BASE), 4);
             return be32ToHost(v);
         }
         return mem_.read32(ea);
     };
     auto fastWrite8 = [&](uint32_t ea, uint8_t val) {
-        uint32_t a = ea & 0x00FFFFFFu;
-        if (PPC_LIKELY(a < RAM_SIZE)) { ram[a] = val; return; }
+        if (PPC_LIKELY(ea < RAM_SIZE)) { ram[ea] = val; return; }
+        if (PPC_LIKELY(extRam && ea >= EXT_RAM_BASE && ea - EXT_RAM_BASE < extRamSz)) {
+            extRam[ea - EXT_RAM_BASE] = val;
+            return;
+        }
         mem_.write8(ea, val);
     };
     auto fastWrite16 = [&](uint32_t ea, uint16_t val) {
-        uint32_t a = ea & 0x00FFFFFFu;
-        if (PPC_LIKELY(a < RAM_SIZE - 1u)) {
+        if (PPC_LIKELY(ea < RAM_SIZE - 1u)) {
             uint16_t be = be16ToHost(val);
-            std::memcpy(ram + a, &be, 2);
+            std::memcpy(ram + ea, &be, 2);
+            return;
+        }
+        if (PPC_LIKELY(extRam && ea >= EXT_RAM_BASE && extRamSz >= 2u && ea - EXT_RAM_BASE <= extRamSz - 2u)) {
+            uint16_t be = be16ToHost(val);
+            std::memcpy(extRam + (ea - EXT_RAM_BASE), &be, 2);
             return;
         }
         mem_.write16(ea, val);
     };
     auto fastWrite32 = [&](uint32_t ea, uint32_t val) {
-        uint32_t a = ea & 0x00FFFFFFu;
-        if (PPC_LIKELY(a < RAM_SIZE - 3u)) {
+        if (PPC_LIKELY(ea < RAM_SIZE - 3u)) {
             uint32_t be = be32ToHost(val);
-            std::memcpy(ram + a, &be, 4);
+            std::memcpy(ram + ea, &be, 4);
+            return;
+        }
+        if (PPC_LIKELY(extRam && ea >= EXT_RAM_BASE && extRamSz >= 4u && ea - EXT_RAM_BASE <= extRamSz - 4u)) {
+            uint32_t be = be32ToHost(val);
+            std::memcpy(extRam + (ea - EXT_RAM_BASE), &be, 4);
             return;
         }
         mem_.write32(ea, val);
     };
     auto fastRead64 = [&](uint32_t ea) -> uint64_t {
-        uint32_t a = ea & 0x00FFFFFFu;
-        if (PPC_LIKELY(a < RAM_SIZE + ROM_SIZE - 7u)) {
+        if (PPC_LIKELY(ea < RAM_SIZE + ROM_SIZE - 7u)) {
             uint64_t v;
-            std::memcpy(&v, ram + a, 8);
+            std::memcpy(&v, ram + ea, 8);
+            return be64ToHost(v);
+        }
+        if (PPC_LIKELY(extRam && ea >= EXT_RAM_BASE && extRamSz >= 8u && ea - EXT_RAM_BASE <= extRamSz - 8u)) {
+            uint64_t v;
+            std::memcpy(&v, extRam + (ea - EXT_RAM_BASE), 8);
             return be64ToHost(v);
         }
         return readMem64(mem_, ram, ea);
     };
     auto fastWrite64 = [&](uint32_t ea, uint64_t val) {
-        uint32_t a = ea & 0x00FFFFFFu;
-        if (PPC_LIKELY(a < RAM_SIZE - 7u)) {
+        if (PPC_LIKELY(ea < RAM_SIZE - 7u)) {
             uint64_t be = be64ToHost(val);
-            std::memcpy(ram + a, &be, 8);
+            std::memcpy(ram + ea, &be, 8);
+            return;
+        }
+        if (PPC_LIKELY(extRam && ea >= EXT_RAM_BASE && extRamSz >= 8u && ea - EXT_RAM_BASE <= extRamSz - 8u)) {
+            uint64_t be = be64ToHost(val);
+            std::memcpy(extRam + (ea - EXT_RAM_BASE), &be, 8);
             return;
         }
         writeMem64(mem_, ram, ea, val);
@@ -1362,11 +1409,20 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 ++profileTotalSamples_;                                       \
             }                                                                 \
         }                                                                     \
-        if (PPC_UNLIKELY(curPc >= RAM_SIZE + ROM_SIZE - 3u)) {                \
-            curPc &= 0x00FFFFFFu;                                             \
-            if (curPc >= RAM_SIZE + ROM_SIZE - 3u) goto fetch_fault;          \
+        if (PPC_LIKELY(curPc < RAM_SIZE + ROM_SIZE - 3u)) {                   \
+            std::memcpy(&insn, ram + curPc, 4);                               \
+        } else if (extRam && curPc >= EXT_RAM_BASE && extRamSz >= 4u &&       \
+                   curPc - EXT_RAM_BASE <= extRamSz - 4u) {                   \
+            std::memcpy(&insn, extRam + (curPc - EXT_RAM_BASE), 4);           \
+        } else {                                                              \
+            uint32_t _maskedPc = mem_.maskAddr(curPc);                        \
+            if (_maskedPc < RAM_SIZE + ROM_SIZE - 3u) {                       \
+                curPc = _maskedPc;                                            \
+                std::memcpy(&insn, ram + curPc, 4);                           \
+            } else {                                                          \
+                goto fetch_fault;                                             \
+            }                                                                 \
         }                                                                     \
-        std::memcpy(&insn, ram + curPc, 4);                                   \
         insn = be32ToHost(insn);                                              \
         if constexpr (RecordTrace) {                                          \
             traceBuf[tPos & (TRACE_SIZE - 1u)] = {curPc, insn};               \
@@ -1423,11 +1479,20 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 ++profileTotalSamples_;
             }
         }
-        uint32_t _fetchAddr = curPc & 0x00FFFFFFu;
-        if (_fetchAddr >= RAM_SIZE + ROM_SIZE - 3u) {
-            goto fetch_fault;
+        if (PPC_LIKELY(curPc < RAM_SIZE + ROM_SIZE - 3u)) {
+            std::memcpy(&insn, ram + curPc, 4);
+        } else if (extRam && curPc >= EXT_RAM_BASE && extRamSz >= 4u &&
+                   curPc - EXT_RAM_BASE <= extRamSz - 4u) {
+            std::memcpy(&insn, extRam + (curPc - EXT_RAM_BASE), 4);
+        } else {
+            uint32_t _fetchAddr = mem_.maskAddr(curPc);
+            if (_fetchAddr < RAM_SIZE + ROM_SIZE - 3u) {
+                curPc = _fetchAddr;
+                std::memcpy(&insn, ram + curPc, 4);
+            } else {
+                goto fetch_fault;
+            }
         }
-        std::memcpy(&insn, ram + _fetchAddr, 4);
         insn = be32ToHost(insn);
         if constexpr (RecordTrace) {
             traceBuf[tPos & (TRACE_SIZE - 1u)] = {curPc, insn};
@@ -1570,7 +1635,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
         // (e.g. WaitNextEvent), complete the synthetic `blr` immediately so PC always returns
         // cleanly to the real PowerPC application code instead of parking on the stub's `blr`!
         if (PPC_UNLIKELY(yieldRequested && !halted &&
-                         curPc + 8u <= RAM_SIZE + ROM_SIZE &&
+                         mem_.rawReadableSlice(curPc, 8u) != nullptr &&
                          mem_.read32(curPc) == 0x4E800020u &&
                          mem_.read32(curPc + 4u) == STUB_MAGIC)) {
             curPc = curLr & ~3u;
@@ -2333,8 +2398,9 @@ uint32_t PPCCPU::stepOver(uint32_t maxCycles) {
 
 uint32_t PPCCPU::stepOut(uint32_t maxCycles) {
     if (halted) return 0u;
-    uint32_t target = lr & 0x00FFFFFCu;
-    if (target < 0x100u || target >= RAM_SIZE + ROM_SIZE - 3u || target == (pc & 0x00FFFFFCu)) {
+    uint32_t target = mem_.maskAddr(lr) & ~3u;
+    if (target < 0x100u || mem_.rawReadableSlice(target, 4u) == nullptr ||
+        target == (mem_.maskAddr(pc) & ~3u)) {
         return step();
     }
     yieldRequested = false;

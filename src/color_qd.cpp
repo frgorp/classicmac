@@ -348,16 +348,7 @@ void ColorQD::reset() {
 }
 
 uint8_t* ColorQD::resolveHostPtr(uint32_t addr, uint32_t byteLen) const {
-    addr &= 0x00FFFFFFu;
-    if (addr < RAM_SIZE && byteLen <= RAM_SIZE - addr) {
-        return mem_.rawRam() + addr;
-    }
-    const uint32_t vramSz = mem_.vramMappedSize();
-    if (addr >= COLOR_VRAM_BASE && addr < COLOR_VRAM_BASE + vramSz &&
-        byteLen <= (COLOR_VRAM_BASE + vramSz) - addr) {
-        return mem_.vram() + (addr - COLOR_VRAM_BASE);
-    }
-    return nullptr;
+    return mem_.rawWritableSlice(addr, byteLen);
 }
 
 uint32_t ColorQD::createRectRegion(const MacRect& r) {
@@ -557,7 +548,7 @@ void ColorQD::initMainDevice(int width, int height, int depth) {
 }
 
 void ColorQD::setGDevice(uint32_t gdH) {
-    curGDeviceHandle_ = gdH ? (gdH & 0x00FFFFFFu) : mainGDeviceHandle_;
+    curGDeviceHandle_ = gdH ? mem_.maskAddr(gdH) : mainGDeviceHandle_;
     mem_.write32(0x0CC8, curGDeviceHandle_); // TheGDevice
     activeClutSeed_ = 0; // Force lazy re-sync on next Color2Index if switching GDevice
 }
@@ -612,7 +603,7 @@ void ColorQD::initGDevice(int16_t refNum, int32_t mode, uint32_t gdH) {
 }
 
 void ColorQD::disposeGDevice(uint32_t gdH) {
-    gdH &= 0x00FFFFFFu;
+    gdH = mem_.maskAddr(gdH);
     if (!gdH || gdH == mainGDeviceHandle_) return;
     if (curGDeviceHandle_ == gdH) curGDeviceHandle_ = mainGDeviceHandle_;
     mem_.disposeHandle(gdH);
@@ -1122,7 +1113,7 @@ uint32_t ColorQD::newPixMap() {
 }
 
 void ColorQD::disposePixMap(uint32_t pmH) {
-    pmH &= 0x00FFFFFFu;
+    pmH = mem_.maskAddr(pmH);
     if (!pmH || pmH == mainPixMapHandle_) return;
     mem_.disposeHandle(pmH);
 }
@@ -1405,7 +1396,7 @@ void ColorQD::syncQuickDrawFromPort(uint32_t portPtr) {
         uint32_t pmH = mem_.read32(portPtr + 2);
         uint32_t pm  = mem_.derefHandle(pmH);
         if (pm) {
-            uint32_t baseAddr = mem_.read32(pm + 0) & 0x00FFFFFFu;
+            uint32_t baseAddr = mem_.maskAddr(mem_.read32(pm + 0));
             int rb = static_cast<int>(mem_.read16(pm + 4) & 0x3FFFu);
             bounds = mem_.readRect(pm + 6);
             int pSize = static_cast<int>(mem_.read16(pm + 32));
@@ -1428,7 +1419,7 @@ void ColorQD::syncQuickDrawFromPort(uint32_t portPtr) {
             qd_.clearTargetSurface();
         }
     } else {
-        uint32_t baseAddr = mem_.read32(portPtr + 2) & 0x00FFFFFFu;
+        uint32_t baseAddr = mem_.maskAddr(mem_.read32(portPtr + 2));
         int rb = static_cast<int>(mem_.read16(portPtr + 6) & 0x3FFFu);
         bounds = mem_.readRect(portPtr + 8);
         bool isOffscreen = (baseAddr != 0 && baseAddr != mem_.screenBase() &&
@@ -1650,7 +1641,7 @@ uint32_t ColorQD::getNewPalette(int16_t paletteID) {
 }
 
 void ColorQD::disposePalette(uint32_t palH) {
-    palH &= 0x00FFFFFFu;
+    palH = mem_.maskAddr(palH);
     if (!palH) return;
     if (activePaletteHandle_ == palH) activePaletteHandle_ = 0;
     for (auto it = windowPalettes_.begin(); it != windowPalettes_.end(); ) {
@@ -1662,8 +1653,8 @@ void ColorQD::disposePalette(uint32_t palH) {
 
 void ColorQD::setPalette(uint32_t winPtr, uint32_t palH, bool cUpdates) {
     (void)cUpdates;
-    winPtr &= 0x00FFFFFFu;
-    palH &= 0x00FFFFFFu;
+    winPtr = mem_.maskAddr(winPtr);
+    palH = mem_.maskAddr(palH);
     if (winPtr) {
         if (palH) windowPalettes_[winPtr] = palH;
         else      windowPalettes_.erase(winPtr);
@@ -1679,7 +1670,7 @@ void ColorQD::nSetPalette(uint32_t winPtr, uint32_t palH, int16_t nCUpdates) {
 }
 
 uint32_t ColorQD::getPalette(uint32_t winPtr) const {
-    auto it = windowPalettes_.find(winPtr & 0x00FFFFFFu);
+    auto it = windowPalettes_.find(mem_.maskAddr(winPtr));
     return (it != windowPalettes_.end()) ? it->second : 0;
 }
 
@@ -1998,13 +1989,13 @@ void ColorQD::restoreBack(uint32_t portPtr, uint32_t colorSpecPtr) {
 
 ResolvedPixMap ColorQD::resolveBitOrPixMap(uint32_t bitsPtr) const {
     ResolvedPixMap out;
-    bitsPtr &= 0x00FFFFFFu;
+    bitsPtr = mem_.maskAddr(bitsPtr);
     if (!bitsPtr) return out;
 
     uint16_t rbWord = mem_.read16(bitsPtr + 4);
     if ((rbWord & 0xC000u) == 0xC000u) {
         // CGrafPort->portBits passed by address: first 4 bytes are PixMapHandle!
-        uint32_t pmH = mem_.read32(bitsPtr) & 0x00FFFFFFu;
+        uint32_t pmH = mem_.maskAddr(mem_.read32(bitsPtr));
         uint32_t pm  = mem_.derefHandle(pmH);
         if (!pm) return out;
         out.handle = pmH;
@@ -2014,21 +2005,21 @@ ResolvedPixMap ColorQD::resolveBitOrPixMap(uint32_t bitsPtr) const {
 
     if ((rbWord & 0x8000u) != 0) {
         out.isPixMap  = true;
-        out.baseAddr  = mem_.read32(bitsPtr + 0) & 0x00FFFFFFu;
+        out.baseAddr  = mem_.maskAddr(mem_.read32(bitsPtr + 0));
         out.rowBytes  = static_cast<int>(rbWord & 0x3FFFu);
         out.bounds    = mem_.readRect(bitsPtr + 6);
         out.pixelType = static_cast<int>(mem_.read16(bitsPtr + 30));
         out.pixelSize = static_cast<int>(mem_.read16(bitsPtr + 32));
         out.cmpCount  = static_cast<int>(mem_.read16(bitsPtr + 34));
         out.cmpSize   = static_cast<int>(mem_.read16(bitsPtr + 36));
-        out.pmTable   = mem_.read32(bitsPtr + 42) & 0x00FFFFFFu;
+        out.pmTable   = mem_.maskAddr(mem_.read32(bitsPtr + 42));
         if (out.pixelSize != 1 && out.pixelSize != 2 && out.pixelSize != 4 &&
             out.pixelSize != 8 && out.pixelSize != 16 && out.pixelSize != 32) {
             out.pixelSize = 8;
         }
     } else {
         out.isPixMap  = false;
-        out.baseAddr  = mem_.read32(bitsPtr + 0) & 0x00FFFFFFu;
+        out.baseAddr  = mem_.maskAddr(mem_.read32(bitsPtr + 0));
         out.rowBytes  = static_cast<int>(rbWord & 0x3FFFu);
         out.bounds    = mem_.readRect(bitsPtr + 6);
         out.pixelType = 0;

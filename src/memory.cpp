@@ -4,12 +4,13 @@
 
 namespace mac {
 
-static constexpr uint32_t TOTAL_HEAP_BYTES =
+static constexpr uint32_t BASE_HEAP_BYTES =
     (HEAP_END - HEAP_BASE) + (HEAP2_END - HEAP2_BASE);
 
 Memory::Memory()
     : ram_(RAM_SIZE + ROM_SIZE, 0),
       ramPtr_(ram_.data()),
+      totalHeapBytes_(BASE_HEAP_BYTES),
       vram_(COLOR_VRAM_SIZE, 0),
       vramPtr_(vram_.data()),
       masterPtrUsed_(MASTER_PTR_COUNT, 0),
@@ -19,6 +20,14 @@ Memory::Memory()
 }
 
 void Memory::reset() {
+    memProfile_ = MemoryProfile{};
+    extRamEnabled_ = false;
+    extRamSize_ = 0;
+    extRamPtr_ = nullptr;
+    if (extRamHighWater_ > 0 && !extRam_.empty()) {
+        std::memset(extRam_.data(), 0, std::min<size_t>(extRamHighWater_, extRam_.size()));
+    }
+    extRamHighWater_ = 0;
     std::memset(ramPtr_, 0, RAM_SIZE + ROM_SIZE);
     std::memset(vramPtr_, 0, vram_.size());
     if (!extMonoFB_.empty()) std::memset(extMonoFB_.data(), 0, extMonoFB_.size());
@@ -27,6 +36,36 @@ void Memory::reset() {
     initDefaultClut();
     initSyntheticRom();
     initLowMemory();
+    resetAppHeap();
+}
+
+void Memory::configureMemoryProfile(const MemoryProfile& profile) {
+    MemoryProfile clamped = profile;
+#ifdef CLASSICMAC_BAREMETAL
+    clamped.extHeapMB = 0;
+#else
+    if (clamped.extHeapMB > MAX_EXT_RAM_MB) clamped.extHeapMB = MAX_EXT_RAM_MB;
+#endif
+    if (!clamped.addressing32Bit) clamped.extHeapMB = 0;
+
+    if (extRamHighWater_ > 0 && !extRam_.empty()) {
+        std::memset(extRam_.data(), 0, std::min<size_t>(extRamHighWater_, extRam_.size()));
+        extRamHighWater_ = 0;
+    }
+
+    memProfile_ = clamped;
+    extRamEnabled_ = clamped.addressing32Bit;
+    extRamSize_ = clamped.extHeapMB * 1024u * 1024u;
+    if (extRamEnabled_ && extRamSize_ > 0u) {
+        if (extRam_.size() < extRamSize_) {
+            extRam_.assign(extRamSize_, 0);
+        }
+        extRamPtr_ = extRam_.data();
+    } else {
+        extRamPtr_ = nullptr;
+    }
+
+    write32(lm::MemTop, totalLogicalRamBytes());
     resetAppHeap();
 }
 
@@ -79,6 +118,11 @@ void Memory::resetAppHeap() {
     nextMasterPtr_ = 0;
     zeroBytes(MASTER_PTR_BASE, MASTER_PTR_COUNT * 4);
 
+    if (extRamHighWater_ > 0 && !extRam_.empty()) {
+        std::memset(extRam_.data(), 0, std::min<size_t>(extRamHighWater_, extRam_.size()));
+        extRamHighWater_ = 0;
+    }
+
     blocks_.clear();
     blocks_.reserve(1024);
 
@@ -98,7 +142,20 @@ void Memory::resetAppHeap() {
     pool2.free = true;
     blocks_.push_back(pool2);
 
-    freeMemBytes_ = TOTAL_HEAP_BYTES;
+    totalHeapBytes_ = BASE_HEAP_BYTES;
+
+    // Pool 3: Contiguous 32-bit clean extended heap [EXT_RAM_BASE .. EXT_RAM_BASE + extRamSize_)
+    if (extRamEnabled_ && extRamPtr_ && extRamSize_ > 0u) {
+        HeapBlock pool3;
+        pool3.addr = EXT_RAM_BASE;
+        pool3.size = extRamSize_;
+        pool3.requestedSize = 0;
+        pool3.free = true;
+        blocks_.push_back(pool3);
+        totalHeapBytes_ += extRamSize_;
+    }
+
+    freeMemBytes_ = totalHeapBytes_;
     setMemErr(0);
 }
 
@@ -284,17 +341,45 @@ void Memory::write32Slow(uint32_t addr, uint32_t val) {
     write16(addr + 2u, static_cast<uint16_t>(val & 0xFFFF));
 }
 
-void Memory::readBytes(uint32_t addr, void* dst, uint32_t len) const {
-    if (len == 0) return;
-    addr &= 0x00FFFFFFu;
-    if (addr <= RAM_SIZE + ROM_SIZE && len <= (RAM_SIZE + ROM_SIZE) - addr) {
-        std::memcpy(dst, ramPtr_ + addr, len);
-        return;
+uint8_t* Memory::rawWritableSlice(uint32_t addr, uint32_t len) {
+    addr = maskAddr(addr);
+    if (addr <= RAM_SIZE && len <= RAM_SIZE - addr) {
+        return ramPtr_ + addr;
+    }
+    if (extRamPtr_ && addr >= EXT_RAM_BASE && addr - EXT_RAM_BASE <= extRamSize_ &&
+        len <= extRamSize_ - (addr - EXT_RAM_BASE)) {
+        return extRamPtr_ + (addr - EXT_RAM_BASE);
     }
     const uint32_t vramSz = vramMappedSize();
     if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + vramSz &&
         len <= (COLOR_VRAM_BASE + vramSz) - addr) {
-        std::memcpy(dst, vramPtr_ + (addr - COLOR_VRAM_BASE), len);
+        vramDirty_ = true;
+        return vramPtr_ + (addr - COLOR_VRAM_BASE);
+    }
+    return nullptr;
+}
+
+const uint8_t* Memory::rawReadableSlice(uint32_t addr, uint32_t len) const {
+    addr = maskAddr(addr);
+    if (addr <= RAM_SIZE + ROM_SIZE && len <= (RAM_SIZE + ROM_SIZE) - addr) {
+        return ramPtr_ + addr;
+    }
+    if (extRamPtr_ && addr >= EXT_RAM_BASE && addr - EXT_RAM_BASE <= extRamSize_ &&
+        len <= extRamSize_ - (addr - EXT_RAM_BASE)) {
+        return extRamPtr_ + (addr - EXT_RAM_BASE);
+    }
+    const uint32_t vramSz = vramMappedSize();
+    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + vramSz &&
+        len <= (COLOR_VRAM_BASE + vramSz) - addr) {
+        return vramPtr_ + (addr - COLOR_VRAM_BASE);
+    }
+    return nullptr;
+}
+
+void Memory::readBytes(uint32_t addr, void* dst, uint32_t len) const {
+    if (len == 0) return;
+    if (const uint8_t* p = rawReadableSlice(addr, len)) {
+        std::memcpy(dst, p, len);
         return;
     }
     uint8_t* out = static_cast<uint8_t*>(dst);
@@ -305,16 +390,8 @@ void Memory::readBytes(uint32_t addr, void* dst, uint32_t len) const {
 
 void Memory::writeBytes(uint32_t addr, const void* src, uint32_t len) {
     if (len == 0) return;
-    addr &= 0x00FFFFFFu;
-    if (addr <= RAM_SIZE && len <= RAM_SIZE - addr) {
-        std::memcpy(ramPtr_ + addr, src, len);
-        return;
-    }
-    const uint32_t vramSz = vramMappedSize();
-    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + vramSz &&
-        len <= (COLOR_VRAM_BASE + vramSz) - addr) {
-        std::memcpy(vramPtr_ + (addr - COLOR_VRAM_BASE), src, len);
-        vramDirty_ = true;
+    if (uint8_t* p = rawWritableSlice(addr, len)) {
+        std::memcpy(p, src, len);
         return;
     }
     const uint8_t* in = static_cast<const uint8_t*>(src);
@@ -325,16 +402,8 @@ void Memory::writeBytes(uint32_t addr, const void* src, uint32_t len) {
 
 void Memory::zeroBytes(uint32_t addr, uint32_t len) {
     if (len == 0) return;
-    addr &= 0x00FFFFFFu;
-    if (addr <= RAM_SIZE && len <= RAM_SIZE - addr) {
-        std::memset(ramPtr_ + addr, 0, len);
-        return;
-    }
-    const uint32_t vramSz = vramMappedSize();
-    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + vramSz &&
-        len <= (COLOR_VRAM_BASE + vramSz) - addr) {
-        std::memset(vramPtr_ + (addr - COLOR_VRAM_BASE), 0, len);
-        vramDirty_ = true;
+    if (uint8_t* p = rawWritableSlice(addr, len)) {
+        std::memset(p, 0, len);
         return;
     }
     for (uint32_t i = 0; i < len; ++i) {
@@ -344,10 +413,15 @@ void Memory::zeroBytes(uint32_t addr, uint32_t len) {
 
 std::vector<Memory::QuickJump> Memory::quickJumpTargets(uint32_t m68kA7, uint32_t m68kA5, uint32_t ppcR1) const {
     auto zone = [&](uint32_t global, uint32_t fallback) {
-        uint32_t z = read32(global) & 0x00FFFFFFu;
+        uint32_t z = maskAddr(read32(global));
         return (z >= HEAP_BASE && z < RAM_SIZE) ? z : fallback;
     };
-    auto clampRam = [](uint32_t a) { a &= 0x00FFFFFFu; return a < RAM_SIZE ? a : 0u; };
+    auto clampRam = [&](uint32_t a) {
+        a = maskAddr(a);
+        if (a < RAM_SIZE) return a;
+        if (extRamPtr_ && a >= EXT_RAM_BASE && a - EXT_RAM_BASE < extRamSize_) return a;
+        return 0u;
+    };
     return {
         {"LowMem $0000", 0x000000u,                          "Low-memory globals ($0000-$0FFF)"},
         {"SysHeap",      zone(lm::SysZone, HEAP_BASE),       "System heap zone (SysZone $02A6)"},
@@ -361,7 +435,7 @@ std::vector<Memory::QuickJump> Memory::quickJumpTargets(uint32_t m68kA7, uint32_
 }
 
 std::string Memory::readPString(uint32_t addr) const {
-    addr &= 0x00FFFFFFu;
+    addr = maskAddr(addr);
     if (addr == 0) return {};
     uint8_t len = read8(addr);
     if (len == 0) return {};
@@ -371,7 +445,7 @@ std::string Memory::readPString(uint32_t addr) const {
 }
 
 void Memory::writePString(uint32_t addr, const std::string& s, size_t maxLen) {
-    addr &= 0x00FFFFFFu;
+    addr = maskAddr(addr);
     if (addr == 0) return;
     size_t len = std::min(s.size(), std::min<size_t>(maxLen, 255));
     write8(addr, static_cast<uint8_t>(len));
@@ -439,7 +513,7 @@ uint32_t Memory::allocMasterPtr() {
 }
 
 void Memory::freeMasterPtr(uint32_t mpAddr) {
-    mpAddr &= 0x00FFFFFFu;
+    mpAddr = maskAddr(mpAddr);
     if (mpAddr >= MASTER_PTR_BASE && mpAddr < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4u) {
         uint32_t idx = (mpAddr - MASTER_PTR_BASE) >> 2;
         masterPtrUsed_[idx] = 0;
@@ -451,6 +525,12 @@ void Memory::freeMasterPtr(uint32_t mpAddr) {
 
 uint32_t Memory::allocBlockNoCompact(uint32_t size, uint32_t handleAddr, bool clear) {
     uint32_t aligned = (size == 0) ? 4u : ((size + 3u) & ~3u);
+    if (memProfile_.heapCapBytes > 0u) {
+        uint32_t curUsed = usedMem();
+        if (aligned > memProfile_.heapCapBytes || curUsed > memProfile_.heapCapBytes - aligned) {
+            return 0;
+        }
+    }
     for (size_t i = 0; i < blocks_.size(); ++i) {
         if (blocks_[i].free && blocks_[i].size >= aligned) {
             uint32_t addr = blocks_[i].addr;
@@ -468,6 +548,10 @@ uint32_t Memory::allocBlockNoCompact(uint32_t size, uint32_t handleAddr, bool cl
                 blocks_.insert(blocks_.begin() + static_cast<ptrdiff_t>(i + 1), tail);
             }
             freeMemBytes_ -= aligned;
+            if (addr >= EXT_RAM_BASE) {
+                uint32_t endOff = (addr - EXT_RAM_BASE) + aligned;
+                if (endOff > extRamHighWater_) extRamHighWater_ = endOff;
+            }
             if (handleAddr >= MASTER_PTR_BASE && handleAddr < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4u) {
                 masterPtrReqSize_[(handleAddr - MASTER_PTR_BASE) >> 2] = size;
             }
@@ -515,7 +599,7 @@ void Memory::coalesceAround(size_t idx) {
 }
 
 void Memory::freeBlockByAddr(uint32_t addr) {
-    addr &= 0x00FFFFFFu;
+    addr = maskAddr(addr);
     size_t idx = findBlockIndex(addr);
     if (idx < blocks_.size() && !blocks_[idx].free) {
         uint32_t h = blocks_[idx].handleAddr;
@@ -547,7 +631,7 @@ uint32_t Memory::compactMem(uint32_t cbNeeded) {
                 uint32_t oldAddr = blocks_[i + 1].addr;
                 uint32_t blkSize = blocks_[i + 1].size;
                 uint32_t freeSize = blocks_[i].size;
-                std::memmove(ramPtr_ + newAddr, ramPtr_ + oldAddr, blkSize);
+                blockMove(oldAddr, newAddr, blkSize);
 
                 HeapBlock moved = blocks_[i + 1];
                 moved.addr = newAddr;
@@ -558,7 +642,7 @@ uint32_t Memory::compactMem(uint32_t cbNeeded) {
 
                 blocks_[i] = moved;
                 blocks_[i + 1] = gap;
-                write32(h, newAddr & 0x00FFFFFFu);
+                write32(h, maskAddr(newAddr));
                 coalesceAround(i + 1);
                 ++i;
                 if (cbNeeded != 0xFFFFFFFFu && blocks_[i].free && blocks_[i].size >= cbNeeded) {
@@ -602,12 +686,12 @@ uint32_t Memory::newPtr(uint32_t size, bool clear) {
 }
 
 void Memory::disposePtr(uint32_t ptr) {
-    if ((ptr & 0x00FFFFFFu) == 0) return;
+    if (maskAddr(ptr) == 0) return;
     freeBlockByAddr(ptr);
 }
 
 uint32_t Memory::getPtrSize(uint32_t ptr) const {
-    ptr &= 0x00FFFFFFu;
+    ptr = maskAddr(ptr);
     size_t idx = findBlockIndex(ptr);
     if (idx < blocks_.size() && !blocks_[idx].free) {
         return blocks_[idx].requestedSize;
@@ -616,7 +700,7 @@ uint32_t Memory::getPtrSize(uint32_t ptr) const {
 }
 
 bool Memory::setPtrSize(uint32_t ptr, uint32_t newSize) {
-    ptr &= 0x00FFFFFFu;
+    ptr = maskAddr(ptr);
     size_t idx = findBlockIndex(ptr);
     if (idx >= blocks_.size() || blocks_[idx].free) {
         setMemErr(-111); // memWZErr
@@ -642,12 +726,20 @@ bool Memory::setPtrSize(uint32_t ptr, uint32_t newSize) {
     }
     // Check if an adjacent free block immediately follows in the same pool
     uint32_t need = alignedNew - curSize;
+    if (memProfile_.heapCapBytes > 0u && (usedMem() + need) > memProfile_.heapCapBytes) {
+        setMemErr(-108);
+        return false;
+    }
     if (idx + 1 < blocks_.size() && blocks_[idx + 1].free &&
         blocks_[idx].addr + curSize == blocks_[idx + 1].addr &&
         blocks_[idx + 1].size >= need) {
         blocks_[idx].size = alignedNew;
         blocks_[idx].requestedSize = newSize;
         freeMemBytes_ -= need;
+        if (blocks_[idx].addr >= EXT_RAM_BASE) {
+            uint32_t endOff = (blocks_[idx].addr - EXT_RAM_BASE) + alignedNew;
+            if (endOff > extRamHighWater_) extRamHighWater_ = endOff;
+        }
         if (blocks_[idx + 1].size == need) {
             blocks_.erase(blocks_.begin() + static_cast<ptrdiff_t>(idx + 1));
         } else {
@@ -688,9 +780,9 @@ uint32_t Memory::newEmptyHandle() {
 }
 
 void Memory::disposeHandle(uint32_t handle) {
-    handle &= 0x00FFFFFFu;
+    handle = maskAddr(handle);
     if (handle == 0) return;
-    uint32_t dataAddr = read32(handle) & 0x00FFFFFFu;
+    uint32_t dataAddr = maskAddr(read32(handle));
     if (dataAddr != 0) {
         freeBlockByAddr(dataAddr);
     }
@@ -698,18 +790,18 @@ void Memory::disposeHandle(uint32_t handle) {
 }
 
 uint32_t Memory::derefHandle(uint32_t handle) const {
-    handle &= 0x00FFFFFFu;
+    handle = maskAddr(handle);
     if (handle == 0) return 0;
-    return read32(handle) & 0x00FFFFFFu;
+    return maskAddr(read32(handle));
 }
 
 uint32_t Memory::getHandleSize(uint32_t handle) const {
-    handle &= 0x00FFFFFFu;
+    handle = maskAddr(handle);
     if (handle == 0) return 0;
     if (handle >= MASTER_PTR_BASE && handle < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4u) {
         uint32_t idx = (handle - MASTER_PTR_BASE) >> 2;
         if (masterPtrUsed_[idx]) {
-            uint32_t dataAddr = read32(handle) & 0x00FFFFFFu;
+            uint32_t dataAddr = maskAddr(read32(handle));
             return dataAddr ? masterPtrReqSize_[idx] : 0u;
         }
     }
@@ -723,7 +815,7 @@ uint32_t Memory::getHandleSize(uint32_t handle) const {
 }
 
 bool Memory::setHandleSize(uint32_t handle, uint32_t newSize) {
-    handle &= 0x00FFFFFFu;
+    handle = maskAddr(handle);
     if (handle == 0) return false;
     uint32_t oldAddr = derefHandle(handle);
     uint32_t oldReqSize = getHandleSize(handle);
@@ -746,6 +838,10 @@ bool Memory::setHandleSize(uint32_t handle, uint32_t newSize) {
         }
         // Try growing in place into an immediately following free block
         uint32_t need = alignedNew - blocks_[idx].size;
+        if (memProfile_.heapCapBytes > 0u && (usedMem() + need) > memProfile_.heapCapBytes) {
+            setMemErr(-108);
+            return false;
+        }
         if (idx + 1 < blocks_.size() && blocks_[idx + 1].free &&
             blocks_[idx].addr + blocks_[idx].size == blocks_[idx + 1].addr &&
             blocks_[idx + 1].size >= need) {
@@ -753,6 +849,10 @@ bool Memory::setHandleSize(uint32_t handle, uint32_t newSize) {
             blocks_[idx].size = alignedNew;
             blocks_[idx].requestedSize = newSize;
             freeMemBytes_ -= need;
+            if (blocks_[idx].addr >= EXT_RAM_BASE) {
+                uint32_t endOff = (blocks_[idx].addr - EXT_RAM_BASE) + alignedNew;
+                if (endOff > extRamHighWater_) extRamHighWater_ = endOff;
+            }
             if (blocks_[idx + 1].size == need) {
                 blocks_.erase(blocks_.begin() + static_cast<ptrdiff_t>(idx + 1));
             } else {
@@ -782,7 +882,7 @@ bool Memory::setHandleSize(uint32_t handle, uint32_t newSize) {
         }
         freeBlockByAddr(oldAddr);
     }
-    write32(handle, newAddr & 0x00FFFFFFu);
+    write32(handle, maskAddr(newAddr));
     if (handle >= MASTER_PTR_BASE && handle < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4u) {
         masterPtrReqSize_[(handle - MASTER_PTR_BASE) >> 2] = newSize;
     }
@@ -790,7 +890,7 @@ bool Memory::setHandleSize(uint32_t handle, uint32_t newSize) {
 }
 
 void Memory::hLock(uint32_t handle) {
-    handle &= 0x00FFFFFFu;
+    handle = maskAddr(handle);
     if (handle >= MASTER_PTR_BASE && handle < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4u) {
         uint32_t idx = (handle - MASTER_PTR_BASE) >> 2;
         masterPtrFlags_[idx] |= 0x80u;
@@ -799,7 +899,7 @@ void Memory::hLock(uint32_t handle) {
 }
 
 void Memory::hUnlock(uint32_t handle) {
-    handle &= 0x00FFFFFFu;
+    handle = maskAddr(handle);
     if (handle >= MASTER_PTR_BASE && handle < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4u) {
         uint32_t idx = (handle - MASTER_PTR_BASE) >> 2;
         masterPtrFlags_[idx] &= static_cast<uint8_t>(~0x80u);
@@ -808,7 +908,7 @@ void Memory::hUnlock(uint32_t handle) {
 }
 
 void Memory::hPurge(uint32_t handle) {
-    handle &= 0x00FFFFFFu;
+    handle = maskAddr(handle);
     if (handle >= MASTER_PTR_BASE && handle < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4u) {
         uint32_t idx = (handle - MASTER_PTR_BASE) >> 2;
         masterPtrFlags_[idx] |= 0x40u;
@@ -817,7 +917,7 @@ void Memory::hPurge(uint32_t handle) {
 }
 
 void Memory::hNoPurge(uint32_t handle) {
-    handle &= 0x00FFFFFFu;
+    handle = maskAddr(handle);
     if (handle >= MASTER_PTR_BASE && handle < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4u) {
         uint32_t idx = (handle - MASTER_PTR_BASE) >> 2;
         masterPtrFlags_[idx] &= static_cast<uint8_t>(~0x40u);
@@ -826,7 +926,7 @@ void Memory::hNoPurge(uint32_t handle) {
 }
 
 void Memory::emptyHandle(uint32_t handle) {
-    handle &= 0x00FFFFFFu;
+    handle = maskAddr(handle);
     if (handle == 0) return;
     if (handle >= MASTER_PTR_BASE && handle < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4u) {
         uint32_t idx = (handle - MASTER_PTR_BASE) >> 2;
@@ -835,7 +935,7 @@ void Memory::emptyHandle(uint32_t handle) {
             return;
         }
     }
-    uint32_t dataAddr = read32(handle) & 0x00FFFFFFu;
+    uint32_t dataAddr = maskAddr(read32(handle));
     if (dataAddr != 0) {
         freeBlockByAddr(dataAddr);
         write32(handle, 0);
@@ -844,7 +944,7 @@ void Memory::emptyHandle(uint32_t handle) {
 }
 
 void Memory::moveHHi(uint32_t handle) {
-    handle &= 0x00FFFFFFu;
+    handle = maskAddr(handle);
     if (handle < MASTER_PTR_BASE || handle >= MASTER_PTR_BASE + MASTER_PTR_COUNT * 4u) {
         setMemErr(0);
         return;
@@ -854,7 +954,7 @@ void Memory::moveHHi(uint32_t handle) {
         setMemErr(0); // Locked handle cannot move
         return;
     }
-    uint32_t oldAddr = read32(handle) & 0x00FFFFFFu;
+    uint32_t oldAddr = maskAddr(read32(handle));
     if (!oldAddr) { setMemErr(0); return; }
 
     size_t oldIdx = findBlockIndex(oldAddr);
@@ -868,7 +968,7 @@ void Memory::moveHHi(uint32_t handle) {
         if (blocks_[fi].free && blocks_[fi].size >= blkSize && blocks_[fi].addr > oldAddr) {
             uint32_t rem = blocks_[fi].size - blkSize;
             uint32_t newAddr = blocks_[fi].addr + rem; // Place at top end of free block
-            std::memmove(ramPtr_ + newAddr, ramPtr_ + oldAddr, blkSize);
+            blockMove(oldAddr, newAddr, blkSize);
 
             HeapBlock placed;
             placed.addr = newAddr;
@@ -884,7 +984,11 @@ void Memory::moveHHi(uint32_t handle) {
                 blocks_[fi] = placed;
             }
             freeMemBytes_ -= blkSize;
-            write32(handle, newAddr & 0x00FFFFFFu);
+            if (newAddr >= EXT_RAM_BASE) {
+                uint32_t endOff = (newAddr - EXT_RAM_BASE) + blkSize;
+                if (endOff > extRamHighWater_) extRamHighWater_ = endOff;
+            }
+            write32(handle, maskAddr(newAddr));
 
             // Free old block (preserving masterPtrReqSize_)
             size_t curOldIdx = findBlockIndex(oldAddr);
@@ -901,7 +1005,7 @@ void Memory::moveHHi(uint32_t handle) {
 }
 
 uint8_t Memory::hGetState(uint32_t handle) const {
-    handle &= 0x00FFFFFFu;
+    handle = maskAddr(handle);
     if (handle >= MASTER_PTR_BASE && handle < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4u) {
         uint32_t idx = (handle - MASTER_PTR_BASE) >> 2;
         return masterPtrFlags_[idx];
@@ -910,7 +1014,7 @@ uint8_t Memory::hGetState(uint32_t handle) const {
 }
 
 void Memory::hSetState(uint32_t handle, uint8_t state) {
-    handle &= 0x00FFFFFFu;
+    handle = maskAddr(handle);
     if (handle >= MASTER_PTR_BASE && handle < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4u) {
         uint32_t idx = (handle - MASTER_PTR_BASE) >> 2;
         masterPtrFlags_[idx] = state;
@@ -919,6 +1023,11 @@ void Memory::hSetState(uint32_t handle, uint8_t state) {
 }
 
 uint32_t Memory::freeMem() const {
+    if (memProfile_.heapCapBytes > 0u) {
+        uint32_t curUsed = usedMem();
+        uint32_t capRem = (curUsed < memProfile_.heapCapBytes) ? (memProfile_.heapCapBytes - curUsed) : 0u;
+        return std::min(freeMemBytes_, capRem);
+    }
     return freeMemBytes_;
 }
 
@@ -927,47 +1036,25 @@ uint32_t Memory::maxBlock() const {
     for (const auto& b : blocks_) {
         if (b.free && b.size > best) best = b.size;
     }
+    if (memProfile_.heapCapBytes > 0u) {
+        return std::min(best, freeMem());
+    }
     return best;
 }
 
 uint32_t Memory::usedMem() const {
-    return TOTAL_HEAP_BYTES - freeMemBytes_;
+    return totalHeapBytes_ - freeMemBytes_;
 }
 
 void Memory::blockMove(uint32_t src, uint32_t dst, uint32_t count) {
-    src &= 0x00FFFFFFu;
-    dst &= 0x00FFFFFFu;
+    src = maskAddr(src);
+    dst = maskAddr(dst);
     if (count == 0 || src == dst) return;
 
-    // Fast path: RAM/ROM -> RAM
-    if (src <= RAM_SIZE + ROM_SIZE && count <= (RAM_SIZE + ROM_SIZE) - src &&
-        dst <= RAM_SIZE && count <= RAM_SIZE - dst) {
-        std::memmove(ramPtr_ + dst, ramPtr_ + src, count);
-        return;
-    }
-    const uint32_t vramSz = vramMappedSize();
-    // Fast path: RAM -> Color VRAM
-    if (src <= RAM_SIZE + ROM_SIZE && count <= (RAM_SIZE + ROM_SIZE) - src &&
-        dst >= COLOR_VRAM_BASE && dst <= COLOR_VRAM_BASE + vramSz &&
-        count <= (COLOR_VRAM_BASE + vramSz) - dst) {
-        std::memcpy(vramPtr_ + (dst - COLOR_VRAM_BASE), ramPtr_ + src, count);
-        vramDirty_ = true;
-        return;
-    }
-    // Fast path: Color VRAM -> RAM
-    if (src >= COLOR_VRAM_BASE && src <= COLOR_VRAM_BASE + vramSz &&
-        count <= (COLOR_VRAM_BASE + vramSz) - src &&
-        dst <= RAM_SIZE && count <= RAM_SIZE - dst) {
-        std::memcpy(ramPtr_ + dst, vramPtr_ + (src - COLOR_VRAM_BASE), count);
-        return;
-    }
-    // Fast path: Color VRAM -> Color VRAM
-    if (src >= COLOR_VRAM_BASE && src <= COLOR_VRAM_BASE + vramSz &&
-        count <= (COLOR_VRAM_BASE + vramSz) - src &&
-        dst >= COLOR_VRAM_BASE && dst <= COLOR_VRAM_BASE + vramSz &&
-        count <= (COLOR_VRAM_BASE + vramSz) - dst) {
-        std::memmove(vramPtr_ + (dst - COLOR_VRAM_BASE), vramPtr_ + (src - COLOR_VRAM_BASE), count);
-        vramDirty_ = true;
+    const uint8_t* sp = rawReadableSlice(src, count);
+    uint8_t*       dp = rawWritableSlice(dst, count);
+    if (sp && dp) {
+        std::memmove(dp, sp, count);
         return;
     }
 

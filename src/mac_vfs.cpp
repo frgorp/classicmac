@@ -1356,7 +1356,7 @@ void MacVFS::useResFile(int16_t refNum, Memory* mem) {
 }
 
 int16_t MacVFS::homeResFile(uint32_t handle, Memory* mem) {
-    uint32_t h = handle & 0x00FFFFFFu;
+    uint32_t h = mem ? mem->maskAddr(handle) : (handle & 0x00FFFFFFu);
     if (h == 0) {
         setResErr(resNotFound, mem);
         return -1;
@@ -1609,7 +1609,7 @@ uint32_t MacVFS::getIndType(int16_t index1Based, bool oneFileOnly) const {
 }
 
 void MacVFS::addResource(Memory& mem, uint32_t handle, uint32_t type, int16_t id, const std::string& name) {
-    uint32_t h = handle & 0x00FFFFFFu;
+    uint32_t h = mem.maskAddr(handle);
     OpenResFile* rf = findOpenResFile(curResFile_);
     if (!rf || h == 0) {
         setResErr(addResFailed, &mem);
@@ -1633,7 +1633,7 @@ void MacVFS::addResource(Memory& mem, uint32_t handle, uint32_t type, int16_t id
 }
 
 void MacVFS::changedResource(Memory& mem, uint32_t handle) {
-    uint32_t h = handle & 0x00FFFFFFu;
+    uint32_t h = mem.maskAddr(handle);
     if (h == 0) {
         setResErr(resNotFound, &mem);
         return;
@@ -1660,7 +1660,7 @@ void MacVFS::changedResource(Memory& mem, uint32_t handle) {
 }
 
 void MacVFS::writeResource(Memory& mem, uint32_t handle) {
-    uint32_t h = handle & 0x00FFFFFFu;
+    uint32_t h = mem.maskAddr(handle);
     if (h == 0) {
         setResErr(resNotFound, &mem);
         return;
@@ -1695,7 +1695,7 @@ void MacVFS::writeResource(Memory& mem, uint32_t handle) {
 }
 
 void MacVFS::rmveResource(Memory& mem, uint32_t handle) {
-    uint32_t h = handle & 0x00FFFFFFu;
+    uint32_t h = mem.maskAddr(handle);
     if (h == 0) {
         setResErr(rmvResFailed, &mem);
         return;
@@ -1729,7 +1729,7 @@ void MacVFS::rmveResource(Memory& mem, uint32_t handle) {
 }
 
 void MacVFS::detachResource(Memory& mem, uint32_t handle) {
-    uint32_t h = handle & 0x00FFFFFFu;
+    uint32_t h = mem.maskAddr(handle);
     if (h == 0) {
         setResErr(resNotFound, &mem);
         return;
@@ -1751,7 +1751,7 @@ void MacVFS::detachResource(Memory& mem, uint32_t handle) {
 }
 
 void MacVFS::releaseResource(Memory& mem, uint32_t handle) {
-    uint32_t h = handle & 0x00FFFFFFu;
+    uint32_t h = mem.maskAddr(handle);
     if (h == 0) {
         setResErr(resNotFound, &mem);
         return;
@@ -1767,7 +1767,7 @@ void MacVFS::releaseResource(Memory& mem, uint32_t handle) {
 }
 
 void MacVFS::loadResource(Memory& mem, uint32_t handle) {
-    uint32_t h = handle & 0x00FFFFFFu;
+    uint32_t h = mem.maskAddr(handle);
     if (h == 0) {
         setResErr(resNotFound, &mem);
         return;
@@ -1790,7 +1790,7 @@ void MacVFS::loadResource(Memory& mem, uint32_t handle) {
 }
 
 int32_t MacVFS::sizeResource(Memory& mem, uint32_t handle) {
-    uint32_t h = handle & 0x00FFFFFFu;
+    uint32_t h = mem.maskAddr(handle);
     if (h == 0) {
         setResErr(resNotFound, &mem);
         return -1;
@@ -1806,7 +1806,7 @@ int32_t MacVFS::sizeResource(Memory& mem, uint32_t handle) {
 }
 
 uint16_t MacVFS::getResAttrs(uint32_t handle, Memory* mem) {
-    uint32_t h = handle & 0x00FFFFFFu;
+    uint32_t h = mem ? mem->maskAddr(handle) : (handle & 0x00FFFFFFu);
     if (h != 0) {
         for (int i = static_cast<int>(openResFiles_.size()) - 1; i >= 0; --i) {
             if (const ResourceEntry* e = openResFiles_[static_cast<size_t>(i)].fork.findByHandle(h)) {
@@ -1820,7 +1820,7 @@ uint16_t MacVFS::getResAttrs(uint32_t handle, Memory* mem) {
 }
 
 void MacVFS::setResAttrs(uint32_t handle, uint16_t attrs, Memory* mem) {
-    uint32_t h = handle & 0x00FFFFFFu;
+    uint32_t h = mem ? mem->maskAddr(handle) : (handle & 0x00FFFFFFu);
     if (h != 0) {
         for (int i = static_cast<int>(openResFiles_.size()) - 1; i >= 0; --i) {
             auto& rf = openResFiles_[static_cast<size_t>(i)];
@@ -1842,7 +1842,7 @@ void MacVFS::setResAttrs(uint32_t handle, uint16_t attrs, Memory* mem) {
 }
 
 bool MacVFS::getResInfo(uint32_t handle, int16_t& outId, uint32_t& outType, std::string& outName, Memory* mem) {
-    uint32_t h = handle & 0x00FFFFFFu;
+    uint32_t h = mem ? mem->maskAddr(handle) : (handle & 0x00FFFFFFu);
     if (h != 0) {
         for (int i = static_cast<int>(openResFiles_.size()) - 1; i >= 0; --i) {
             if (const ResourceEntry* e = openResFiles_[static_cast<size_t>(i)].fork.findByHandle(h)) {
@@ -1859,7 +1859,7 @@ bool MacVFS::getResInfo(uint32_t handle, int16_t& outId, uint32_t& outType, std:
 }
 
 void MacVFS::setResInfo(uint32_t handle, int16_t newId, const std::string& newName, Memory* mem) {
-    uint32_t h = handle & 0x00FFFFFFu;
+    uint32_t h = mem ? mem->maskAddr(handle) : (handle & 0x00FFFFFFu);
     if (h != 0) {
         for (int i = static_cast<int>(openResFiles_.size()) - 1; i >= 0; --i) {
             auto& rf = openResFiles_[static_cast<size_t>(i)];
@@ -2136,7 +2136,7 @@ int16_t MacVFS::pbOpenWD(uint32_t pb, Memory& mem) {
     int16_t vRefNum = static_cast<int16_t>(mem.read16(pb + 22));
     uint32_t procID = mem.read32(pb + 28);
     int32_t dirID   = static_cast<int32_t>(mem.read32(pb + 48));
-    uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+    uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
     if (namePtr) {
         std::string path = mem.readPString(namePtr);
         if (!path.empty()) {
@@ -2163,7 +2163,7 @@ int16_t MacVFS::pbCloseWD(uint32_t pb, Memory& mem) {
 }
 
 int16_t MacVFS::pbGetWDInfo(uint32_t pb, Memory& mem) {
-    uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+    uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
     int16_t vRefNum  = static_cast<int16_t>(mem.read16(pb + 22));
     int16_t wdIndex  = static_cast<int16_t>(mem.read16(pb + 26));
     uint32_t procID  = mem.read32(pb + 28);
@@ -2202,7 +2202,7 @@ int16_t MacVFS::pbGetWDInfo(uint32_t pb, Memory& mem) {
 }
 
 int16_t MacVFS::pbDirCreate(uint32_t pb, Memory& mem) {
-    uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+    uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
     int16_t vRefNum  = static_cast<int16_t>(mem.read16(pb + 22));
     int32_t dirID    = static_cast<int32_t>(mem.read32(pb + 48));
     std::string path = namePtr ? mem.readPString(namePtr) : "";
@@ -2215,7 +2215,7 @@ int16_t MacVFS::pbDirCreate(uint32_t pb, Memory& mem) {
 }
 
 int16_t MacVFS::pbGetFCBInfo(uint32_t pb, Memory& mem) {
-    uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+    uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
     int16_t refNum   = static_cast<int16_t>(mem.read16(pb + 24));
     int16_t fcbIndx  = static_cast<int16_t>(mem.read16(pb + 28));
 
@@ -2251,7 +2251,7 @@ int16_t MacVFS::pbGetFCBInfo(uint32_t pb, Memory& mem) {
 }
 
 int16_t MacVFS::pbGetCatInfo(uint32_t pb, Memory& mem) {
-    uint32_t namePtr  = mem.read32(pb + 18) & 0x00FFFFFFu;
+    uint32_t namePtr  = mem.maskAddr(mem.read32(pb + 18));
     int16_t vRefNum   = static_cast<int16_t>(mem.read16(pb + 22));
     int16_t dirIndex  = static_cast<int16_t>(mem.read16(pb + 28));
     int32_t dirID     = static_cast<int32_t>(mem.read32(pb + 48));
@@ -2343,7 +2343,7 @@ int16_t MacVFS::pbGetCatInfo(uint32_t pb, Memory& mem) {
 }
 
 int16_t MacVFS::pbSetCatInfo(uint32_t pb, Memory& mem) {
-    uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+    uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
     int16_t vRefNum  = static_cast<int16_t>(mem.read16(pb + 22));
     int32_t dirID    = static_cast<int32_t>(mem.read32(pb + 48));
     std::string path = namePtr ? mem.readPString(namePtr) : "";
@@ -2364,9 +2364,9 @@ int16_t MacVFS::pbSetCatInfo(uint32_t pb, Memory& mem) {
 }
 
 int16_t MacVFS::pbCatMove(uint32_t pb, Memory& mem) {
-    uint32_t namePtr    = mem.read32(pb + 18) & 0x00FFFFFFu;
+    uint32_t namePtr    = mem.maskAddr(mem.read32(pb + 18));
     int16_t vRefNum     = static_cast<int16_t>(mem.read16(pb + 22));
-    uint32_t newNamePtr = mem.read32(pb + 28) & 0x00FFFFFFu;
+    uint32_t newNamePtr = mem.maskAddr(mem.read32(pb + 28));
     int32_t newDirID    = static_cast<int32_t>(mem.read32(pb + 36));
     int32_t dirID       = static_cast<int32_t>(mem.read32(pb + 48));
     return catMove(vRefNum, dirID, namePtr ? mem.readPString(namePtr) : "", newDirID,
@@ -2374,11 +2374,11 @@ int16_t MacVFS::pbCatMove(uint32_t pb, Memory& mem) {
 }
 
 int16_t MacVFS::pbCatSearch(uint32_t pb, Memory& mem) {
-    uint32_t matchPtr    = mem.read32(pb + 24) & 0x00FFFFFFu;
+    uint32_t matchPtr    = mem.maskAddr(mem.read32(pb + 24));
     int32_t  reqMatches  = static_cast<int32_t>(mem.read32(pb + 28));
     uint32_t searchBits  = mem.read32(pb + 36);
-    uint32_t info1       = mem.read32(pb + 40) & 0x00FFFFFFu;
-    uint32_t info2       = mem.read32(pb + 44) & 0x00FFFFFFu;
+    uint32_t info1       = mem.maskAddr(mem.read32(pb + 40));
+    uint32_t info2       = mem.maskAddr(mem.read32(pb + 44));
     uint32_t catInit     = mem.read32(pb + 52);
     uint32_t startIdx    = (catInit != 0) ? mem.read32(pb + 56) : 0u;
 
@@ -2397,7 +2397,7 @@ int16_t MacVFS::pbCatSearch(uint32_t pb, Memory& mem) {
 
     std::string targetName;
     if (searchBits & (1u | 2u)) { // fsSBPartialName | fsSBFullName
-        uint32_t np = mem.read32(info1 + 18) & 0x00FFFFFFu;
+        uint32_t np = mem.maskAddr(mem.read32(info1 + 18));
         targetName = np ? toLowerAscii(mem.readPString(np)) : "";
     }
 
@@ -2487,7 +2487,7 @@ int16_t MacVFS::pbCatSearch(uint32_t pb, Memory& mem) {
         const VfsNode* n = sorted[idx];
         if (!matchesNode(*n)) continue;
         uint32_t dst = matchPtr + actCount * 70u; // sizeof(FSSpec) = 2 + 4 + 64
-        if (dst + 70u > RAM_SIZE) break;
+        if (!mem.rawWritableSlice(dst, 70u)) break;
         mem.write16(dst + 0, static_cast<uint16_t>(DEFAULT_VREFNUM));
         mem.write32(dst + 2, static_cast<uint32_t>(n->parentId));
         mem.writePString(dst + 6, n->name, 63);
@@ -2565,7 +2565,7 @@ int16_t MacVFS::catMove(int16_t vRefNum, int32_t dirID, const std::string& srcPa
 }
 
 int16_t MacVFS::pbOpenFork(uint32_t pb, bool isHFS, bool isResFork, Memory& mem) {
-    uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+    uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
     int16_t vRefNum  = static_cast<int16_t>(mem.read16(pb + 22));
     uint8_t perm     = mem.read8(pb + 27);
     int32_t dirID    = isHFS ? static_cast<int32_t>(mem.read32(pb + 48)) : 0;
@@ -2580,7 +2580,7 @@ int16_t MacVFS::pbOpenFork(uint32_t pb, bool isHFS, bool isResFork, Memory& mem)
 }
 
 int16_t MacVFS::pbGetVolParms(uint32_t pb, Memory& mem) {
-    uint32_t bufPtr = mem.read32(pb + 32) & 0x00FFFFFFu;
+    uint32_t bufPtr = mem.maskAddr(mem.read32(pb + 32));
     uint32_t reqCnt = mem.read32(pb + 36);
     uint32_t act = std::min<uint32_t>(reqCnt, 20u);
     if (bufPtr && act > 0) {
@@ -2595,9 +2595,9 @@ int16_t MacVFS::pbGetVolParms(uint32_t pb, Memory& mem) {
 }
 
 int16_t MacVFS::pbMakeFSSpec(uint32_t pb, Memory& mem) {
-    uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+    uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
     int16_t vRefNum  = static_cast<int16_t>(mem.read16(pb + 22));
-    uint32_t specPtr = mem.read32(pb + 28) & 0x00FFFFFFu; // ioMisc -> FSSpec*
+    uint32_t specPtr = mem.maskAddr(mem.read32(pb + 28)); // ioMisc -> FSSpec*
     int32_t dirID    = static_cast<int32_t>(mem.read32(pb + 48));
     std::string path = namePtr ? mem.readPString(namePtr) : "";
 
@@ -2618,7 +2618,7 @@ int16_t MacVFS::pbMakeFSSpec(uint32_t pb, Memory& mem) {
 }
 
 int16_t MacVFS::pbGetFileInfo(uint32_t pb, bool isHFS, Memory& mem) {
-    uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+    uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
     int16_t vRefNum  = static_cast<int16_t>(mem.read16(pb + 22));
     int16_t dirIndex = static_cast<int16_t>(mem.read16(pb + 28));
     int32_t dirID    = isHFS ? static_cast<int32_t>(mem.read32(pb + 48)) : 0;
@@ -2665,7 +2665,7 @@ int16_t MacVFS::pbGetFileInfo(uint32_t pb, bool isHFS, Memory& mem) {
 }
 
 int16_t MacVFS::pbSetFileInfo(uint32_t pb, bool isHFS, Memory& mem) {
-    uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+    uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
     int16_t vRefNum  = static_cast<int16_t>(mem.read16(pb + 22));
     int32_t dirID    = isHFS ? static_cast<int32_t>(mem.read32(pb + 48)) : 0;
     std::string path = namePtr ? mem.readPString(namePtr) : "";
@@ -2684,7 +2684,7 @@ int16_t MacVFS::pbSetFileInfo(uint32_t pb, bool isHFS, Memory& mem) {
 }
 
 int16_t MacVFS::pbGetVInfo(uint32_t pb, bool isHFS, Memory& mem) {
-    uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+    uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
     int16_t vRefNum  = static_cast<int16_t>(mem.read16(pb + 22));
     int16_t volIdx   = static_cast<int16_t>(mem.read16(pb + 28));
     if (volIdx > 1) return nsvErr;
@@ -2749,7 +2749,7 @@ int16_t MacVFS::pbGetVInfo(uint32_t pb, bool isHFS, Memory& mem) {
 }
 
 int16_t MacVFS::pbGetVol(uint32_t pb, bool isHFS, Memory& mem) {
-    uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+    uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
     if (namePtr) mem.writePString(namePtr, volumeName_, 27);
     mem.write16(pb + 22, static_cast<uint16_t>(curVRefNum_));
     if (isHFS) {
@@ -2760,7 +2760,7 @@ int16_t MacVFS::pbGetVol(uint32_t pb, bool isHFS, Memory& mem) {
 }
 
 int16_t MacVFS::pbSetVol(uint32_t pb, bool isHFS, Memory& mem) {
-    uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+    uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
     int16_t vRefNum  = static_cast<int16_t>(mem.read16(pb + 22));
     int32_t dirID    = isHFS ? static_cast<int32_t>(mem.read32(pb + 48)) : 0;
     std::string path = namePtr ? mem.readPString(namePtr) : "";
@@ -2846,7 +2846,7 @@ bool MacVFS::handleOSTrap(uint16_t op, M68kCPU& cpu, Memory& mem) {
         case 0xA000: { // _Open / _HOpen
             // Pass Device Manager driver opens ('.'-prefixed names like ".Sound") back to Toolbox
             if (!isHFS && pb) {
-                uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+                uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
                 if (namePtr && mem.read8(namePtr) > 0 && mem.read8(namePtr + 1) == '.') {
                     return false;
                 }
@@ -2863,7 +2863,7 @@ bool MacVFS::handleOSTrap(uint16_t op, M68kCPU& cpu, Memory& mem) {
             if (!pb) return finish(paramErr);
             int16_t refNum   = static_cast<int16_t>(mem.read16(pb + 24));
             if (refNum < 0) return false; // Device Manager driver refNum
-            uint32_t bufPtr  = mem.read32(pb + 32) & 0x00FFFFFFu;
+            uint32_t bufPtr  = mem.maskAddr(mem.read32(pb + 32));
             uint32_t reqCnt  = mem.read32(pb + 36);
             uint16_t posMode = mem.read16(pb + 44);
             int32_t  posOff  = static_cast<int32_t>(mem.read32(pb + 46));
@@ -2879,7 +2879,7 @@ bool MacVFS::handleOSTrap(uint16_t op, M68kCPU& cpu, Memory& mem) {
             if (!pb) return finish(paramErr);
             int16_t refNum   = static_cast<int16_t>(mem.read16(pb + 24));
             if (refNum < 0) return false; // Device Manager driver refNum (e.g. -4 = .Sound StartSound)
-            uint32_t bufPtr  = mem.read32(pb + 32) & 0x00FFFFFFu;
+            uint32_t bufPtr  = mem.maskAddr(mem.read32(pb + 32));
             uint32_t reqCnt  = mem.read32(pb + 36);
             uint16_t posMode = mem.read16(pb + 44);
             int32_t  posOff  = static_cast<int32_t>(mem.read32(pb + 46));
@@ -2895,7 +2895,7 @@ bool MacVFS::handleOSTrap(uint16_t op, M68kCPU& cpu, Memory& mem) {
             return finish(pb ? pbGetVInfo(pb, isHFS, mem) : paramErr);
         case 0xA008: { // _Create / _HCreate
             if (!pb) return finish(paramErr);
-            uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+            uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
             int16_t vRefNum  = static_cast<int16_t>(mem.read16(pb + 22));
             int32_t dirID    = isHFS ? static_cast<int32_t>(mem.read32(pb + 48)) : 0;
             std::string path = namePtr ? mem.readPString(namePtr) : "";
@@ -2903,7 +2903,7 @@ bool MacVFS::handleOSTrap(uint16_t op, M68kCPU& cpu, Memory& mem) {
         }
         case 0xA009: { // _Delete / _HDelete
             if (!pb) return finish(paramErr);
-            uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+            uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
             int16_t vRefNum  = static_cast<int16_t>(mem.read16(pb + 22));
             int32_t dirID    = isHFS ? static_cast<int32_t>(mem.read32(pb + 48)) : 0;
             std::string path = namePtr ? mem.readPString(namePtr) : "";
@@ -2913,9 +2913,9 @@ bool MacVFS::handleOSTrap(uint16_t op, M68kCPU& cpu, Memory& mem) {
             return finish(pb ? pbOpenFork(pb, isHFS, true, mem) : paramErr);
         case 0xA00B: { // _Rename / _HRename
             if (!pb) return finish(paramErr);
-            uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+            uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
             int16_t vRefNum  = static_cast<int16_t>(mem.read16(pb + 22));
-            uint32_t newPtr  = mem.read32(pb + 28) & 0x00FFFFFFu; // ioMisc = new name
+            uint32_t newPtr  = mem.maskAddr(mem.read32(pb + 28)); // ioMisc = new name
             int32_t dirID    = isHFS ? static_cast<int32_t>(mem.read32(pb + 48)) : 0;
             std::string oldP = namePtr ? mem.readPString(namePtr) : "";
             std::string newP = newPtr ? mem.readPString(newPtr) : "";
@@ -2964,7 +2964,7 @@ bool MacVFS::handleOSTrap(uint16_t op, M68kCPU& cpu, Memory& mem) {
         case 0xA041: // _SetFilLock / _HSetFilLock
         case 0xA042: { // _RstFilLock / _HRstFilLock
             if (!pb) return finish(paramErr);
-            uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+            uint32_t namePtr = mem.maskAddr(mem.read32(pb + 18));
             int16_t vRefNum  = static_cast<int16_t>(mem.read16(pb + 22));
             int32_t dirID    = isHFS ? static_cast<int32_t>(mem.read32(pb + 48)) : 0;
             int16_t err = noErr;

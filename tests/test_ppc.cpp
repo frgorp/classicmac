@@ -11297,5 +11297,92 @@ TEST(PPCToolboxTest, SpacewardHoParityImportsWindowListAndCallbackSafety) {
     EXPECT_TRUE(tb.missingImports().empty());
 }
 
+TEST(PPCToolboxTest, ConfigurableMemoryProfileAndExtended32BitPPCRam) {
+    Memory mem;
+    QuickDraw qd(mem);
+    PPCCPU cpu(mem);
+    PPCToolbox tb(mem, cpu, qd);
+
+    // 1. Default 24-bit classic profile caps at 8 MB and masks top address byte
+    EXPECT_FALSE(mem.addressing32Bit());
+    EXPECT_EQ(mem.extRamSize(), 0u);
+    EXPECT_EQ(mem.totalLogicalRamBytes(), RAM_SIZE);
+    EXPECT_EQ(mem.maskAddr(0x80020100u), 0x00020100u);
+    EXPECT_EQ(mem.newPtr(8u * 1024u * 1024u, false), 0u);
+    EXPECT_EQ(mem.lastMemErr(), -108);
+
+    // 2. 32-bit clean 64 MB PowerPC profile allocates multi-MB contiguous Ptr & Handle in EXT_RAM
+    MemoryProfile prof{};
+    prof.addressing32Bit = true;
+    prof.extHeapMB = 64u;
+    prof.heapCapBytes = 0u;
+    mem.configureMemoryProfile(prof);
+    EXPECT_TRUE(mem.addressing32Bit());
+    EXPECT_EQ(mem.extRamSize(), 64u * 1024u * 1024u);
+    EXPECT_EQ(mem.totalLogicalRamBytes(), RAM_SIZE + 64u * 1024u * 1024u);
+    EXPECT_GE(mem.maxBlock(), 64u * 1024u * 1024u);
+
+    uint32_t bigPtr = mem.newPtr(16u * 1024u * 1024u, true);
+    ASSERT_GE(bigPtr, EXT_RAM_BASE);
+    EXPECT_EQ(mem.getPtrSize(bigPtr), 16u * 1024u * 1024u);
+    mem.write32(bigPtr + 0x00F00000u, 0xCAFEBABEu);
+    EXPECT_EQ(mem.read32(bigPtr + 0x00F00000u), 0xCAFEBABEu);
+
+    uint32_t bigH = mem.newHandle(12u * 1024u * 1024u, false);
+    ASSERT_NE(bigH, 0u);
+    uint32_t bigHPtr = mem.derefHandle(bigH);
+    ASSERT_GE(bigHPtr, EXT_RAM_BASE);
+    mem.blockMove(bigPtr + 0x00F00000u, bigHPtr + 4096u, 4u);
+    EXPECT_EQ(mem.read32(bigHPtr + 4096u), 0xCAFEBABEu);
+
+    // 3. ColorQD & QuickDraw resolveHostPtr and PPCCPU execute/load/store seamlessly in EXT_RAM
+    EXPECT_NE(mem.rawWritableSlice(bigPtr, 65536u), nullptr);
+    using namespace ppc_asm;
+    uint32_t code = bigPtr + 0x00100000u;
+    uint32_t data = bigPtr + 0x00200000u;
+    mem.write32(data, 0x11223344u);
+    mem.write32(code + 0u, lwz(4, 0, 3));       // r4 = *(uint32_t*)r3
+    mem.write32(code + 4u, addi(4, 4, 1));      // r4 += 1
+    mem.write32(code + 8u, stw(4, 4, 3));       // *(uint32_t*)(r3 + 4) = r4
+    mem.write32(code + 12u, blr());
+    uint32_t tv = mem.newPtr(8u, true);
+    mem.write32(tv + 0u, code);
+    mem.write32(tv + 4u, 0u);
+    uint32_t arg = data;
+    cpu.callTVector(tv, &arg, 1u, 100u);
+    EXPECT_EQ(mem.read32(data + 4u), 0x11223345u);
+
+    // StripAddress / Gestalt('ram ') honor 32-bit clean profile
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) -> uint32_t {
+        uint32_t stubAddr = 0u, tvAddr = 0u;
+        tb.registerImportStub("InterfaceLib", sym, &stubAddr, &tvAddr);
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(tvAddr, v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()), 1000u);
+    };
+    EXPECT_EQ(call("StripAddress", {bigPtr}), bigPtr);
+    uint32_t respPtr = mem.newPtr(4u, true);
+    EXPECT_EQ(call("Gestalt", {fourCC("ram "), respPtr}), 0u);
+    EXPECT_EQ(mem.read32(respPtr), mem.totalLogicalRamBytes());
+
+    // 4. Per-app compatibility heap cap accurately enforces FreeMem/MaxBlock/memFullErr
+    MemoryProfile capped{};
+    capped.addressing32Bit = true;
+    capped.extHeapMB = 32u;
+    capped.heapCapBytes = 10u * 1024u * 1024u;
+    mem.configureMemoryProfile(capped);
+    EXPECT_LE(mem.freeMem(), 10u * 1024u * 1024u);
+    EXPECT_LE(mem.maxBlock(), 10u * 1024u * 1024u);
+    uint32_t okBlk = mem.newPtr(6u * 1024u * 1024u, false);
+    EXPECT_GE(okBlk, EXT_RAM_BASE);
+    EXPECT_EQ(mem.newPtr(6u * 1024u * 1024u, false), 0u);
+    EXPECT_EQ(mem.lastMemErr(), -108);
+
+    // 5. Stopping PPC application cleanly restores 24-bit 8 MB mode
+    tb.stopApplication();
+    EXPECT_FALSE(mem.addressing32Bit());
+    EXPECT_EQ(mem.extRamSize(), 0u);
+    EXPECT_EQ(mem.totalLogicalRamBytes(), RAM_SIZE);
+}
+
 } // namespace
 } // namespace mac
