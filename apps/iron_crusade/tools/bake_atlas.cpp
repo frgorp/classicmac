@@ -1,8 +1,8 @@
 // Clean-room offline sprite & texture atlas baker for Iron Crusade: Sector 40K.
-// Reads clean-room pre-rendered 3D isometric sprite sheets, performs flood-fill
-// chroma-keying with zero-halo despill, premultiplied-alpha Mitchell downscale,
-// k-means-refined 256-color quantization, and emits apps/iron_crusade/src/iron_crusade_atlas.h
-// plus a visual contact-sheet PNG to verify zero chroma fringe before building.
+// Reads clean-room pre-rendered 3D isometric sprite sheets (Iron Crusade, Chitin Swarm,
+// and Solar Guard), performs flood-fill chroma-keying with zero-halo despill,
+// premultiplied-alpha Mitchell downscale, k-means-refined 256-color quantization,
+// and emits apps/iron_crusade/src/iron_crusade_atlas.h plus a contact-sheet PNG.
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -131,12 +131,11 @@ Image extractAndDownscaleSprite(const Image& sheet, int gx, int gy, int cols, in
         }
     }
 
-    // Also catch any enclosed interior pure-key holes (e.g. between legs/arms/arches).
+    // Catch enclosed interior pure-key holes (between legs, crane beams, gun frames).
     for (int y = 1; y < cellH - 1; ++y) {
         for (int x = 1; x < cellW - 1; ++x) {
             size_t idx = static_cast<size_t>(y) * cellW + x;
             if (!bg[idx] && isStrictKey(cell.px[idx], keyMode)) {
-                // Require high purity so real sprite colors are untouched.
                 const RGBA& c = cell.px[idx];
                 bool ultraPure = (keyMode == kKeyGreen)
                                      ? (c.g > 180 && c.r < 95 && c.b < 95)
@@ -183,7 +182,7 @@ Image extractAndDownscaleSprite(const Image& sheet, int gx, int gy, int cols, in
         bg.swap(nextBg);
     }
 
-    // 3. Connected-component filter on foreground to drop tiny stray JPEG artifacts.
+    // 3. Connected-component filter on foreground to drop stray specks.
     std::vector<int> compId(static_cast<size_t>(cellW) * cellH, -1);
     std::vector<int> compSize;
     int maxComp = -1;
@@ -225,7 +224,7 @@ Image extractAndDownscaleSprite(const Image& sheet, int gx, int gy, int cols, in
         }
     }
 
-    // 4. Compute distance to background (0..4) for chroma despill on edge pixels.
+    // 4. Distance to background (0..4) for border chroma despill.
     std::vector<uint8_t> dist(static_cast<size_t>(cellW) * cellH, 255);
     std::queue<std::pair<int, int>> dq;
     for (int y = 0; y < cellH; ++y) {
@@ -265,13 +264,11 @@ Image extractAndDownscaleSprite(const Image& sheet, int gx, int gy, int cols, in
                 maxX = std::max(maxX, x);
                 maxY = std::max(maxY, y);
                 RGBA& c = cell.px[idx];
-                // Despill border pixels (within 4px of key background).
                 if (dist[idx] <= 4) {
                     if (keyMode == kKeyGreen) {
                         uint8_t cap = std::max(c.r, c.b);
                         if (c.g > cap) c.g = cap;
                     } else {
-                        // Magenta despill: tame magenta excess near border.
                         if (c.r > c.g + 24 && c.b > c.g + 24) {
                             int excess = std::min<int>(c.r - c.g, c.b - c.g) - 18;
                             if (excess > 0) {
@@ -281,7 +278,6 @@ Image extractAndDownscaleSprite(const Image& sheet, int gx, int gy, int cols, in
                             }
                         }
                     }
-                    // Subtle 1px silhouette grounding on very outermost ring.
                     if (dist[idx] == 1) {
                         c.r = static_cast<uint8_t>((c.r * 3) / 4);
                         c.g = static_cast<uint8_t>((c.g * 3) / 4);
@@ -298,7 +294,6 @@ Image extractAndDownscaleSprite(const Image& sheet, int gx, int gy, int cols, in
         std::exit(1);
     }
 
-    // Pad tight bounding box slightly so edge pixels don't clip during resampling.
     int pad = 4;
     minX = std::max(0, minX - pad);
     minY = std::max(0, minY - pad);
@@ -309,12 +304,10 @@ Image extractAndDownscaleSprite(const Image& sheet, int gx, int gy, int cols, in
 
     Image tight = cropImage(cell, minX, minY, bw, bh);
 
-    // Compute aspect-preserving target dimensions inside (maxW, maxH).
     double scale = std::min(static_cast<double>(maxW) / bw, static_cast<double>(maxH) / bh);
     int dstW = std::max(8, static_cast<int>(std::lround(bw * scale)));
     int dstH = std::max(8, static_cast<int>(std::lround(bh * scale)));
 
-    // Premultiplied-alpha high-quality downscale via stb_image_resize2.
     std::vector<uint8_t> srcBytes(static_cast<size_t>(bw) * bh * 4);
     for (size_t i = 0; i < tight.px.size(); ++i) {
         const RGBA& p = tight.px[i];
@@ -338,16 +331,13 @@ Image extractAndDownscaleSprite(const Image& sheet, int gx, int gy, int cols, in
         if (a < 115) {
             out.px[i] = {0, 0, 0, 0};
         } else {
-            // Unpremultiply cleanly and slightly boost 1998 contrast.
             int r = std::min(255, (static_cast<int>(dstBytes[i * 4 + 0]) * 255) / a);
             int g = std::min(255, (static_cast<int>(dstBytes[i * 4 + 1]) * 255) / a);
             int b = std::min(255, (static_cast<int>(dstBytes[i * 4 + 2]) * 255) / a);
-            // Final anti-halo clamp on semi-transparent edge pixels.
             if (a < 235) {
                 if (keyMode == kKeyGreen && g > std::max(r, b)) {
                     g = std::max(r, b);
                 }
-                // Darken thin translucent fringe slightly like classic 1998 sprite edge.
                 r = (r * (a + 45)) / 300;
                 g = (g * (a + 45)) / 300;
                 b = (b * (a + 45)) / 300;
@@ -393,7 +383,6 @@ struct WeightedSample {
     int w;
 };
 
-// Median-cut + 10-iteration weighted k-means quantizer.
 std::vector<RGB> buildPalette(const std::vector<WeightedSample>& samples, int numColors) {
     struct Box {
         std::vector<int> idxs;
@@ -480,7 +469,6 @@ std::vector<RGB> buildPalette(const std::vector<WeightedSample>& samples, int nu
     }
     while (static_cast<int>(cents.size()) < numColors) cents.push_back({0, 0, 0});
 
-    // K-means refinement (weighted perceptual RGB distance).
     for (int iter = 0; iter < 10; ++iter) {
         std::vector<std::array<double, 4>> sum(numColors, {0, 0, 0, 0});
         for (const auto& s : samples) {
@@ -564,56 +552,74 @@ void writePaletteArray(FILE* f, const char* name, const std::vector<RGB>& pal) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 11) {
+    if (argc < 15) {
         std::fprintf(stderr,
             "Usage: %s <bldg> <alien_bldg> <infantry> <mechs> <alien_units> "
-            "<portraits> <terrain> <creep> <out_header.h> <out_preview.png>\n",
+            "<portraits> <terrain> <creep> <guard_bldg> <guard_inf> <guard_armor> "
+            "<guard_portraits> <out_header.h> <out_preview.png>\n",
             argv[0]);
         return 1;
     }
 
-    Image imgBldg      = loadImage(argv[1]);
-    Image imgAlienBldg = loadImage(argv[2]);
-    Image imgInfantry  = loadImage(argv[3]);
-    Image imgMechs     = loadImage(argv[4]);
-    Image imgAliens    = loadImage(argv[5]);
-    Image imgPortraits = loadImage(argv[6]);
-    Image imgTerrain   = loadImage(argv[7]);
-    Image imgCreep     = loadImage(argv[8]);
-    const char* outHeaderPath  = argv[9];
-    const char* outPreviewPath = argv[10];
+    Image imgBldg          = loadImage(argv[1]);
+    Image imgAlienBldg     = loadImage(argv[2]);
+    Image imgInfantry      = loadImage(argv[3]);
+    Image imgMechs         = loadImage(argv[4]);
+    Image imgAliens        = loadImage(argv[5]);
+    Image imgPortraits     = loadImage(argv[6]);
+    Image imgTerrain       = loadImage(argv[7]);
+    Image imgCreep         = loadImage(argv[8]);
+    Image imgGuardBldg     = loadImage(argv[9]);
+    Image imgGuardInf      = loadImage(argv[10]);
+    Image imgGuardArmor    = loadImage(argv[11]);
+    Image imgGuardPort     = loadImage(argv[12]);
+    const char* outHeaderPath  = argv[13];
+    const char* outPreviewPath = argv[14];
 
     struct SpriteDef {
         const char* name;
         Image img;
-        int footOffsetBottom; // pixels up from bottom of sprite to ground contact point
+        int footOffsetBottom;
+        uint8_t palGroup; // 0 = kPalSprites (Crusade+Swarm), 1 = kPalGuard (Solar Guard)
     };
 
     std::vector<SpriteDef> sprites;
-    // Buildings & Resource Props
-    sprites.push_back({"kSprBastion",      extractAndDownscaleSprite(imgBldg,      0, 0, 2, 2, kKeyGreen,   96, 82), 16});
-    sprites.push_back({"kSprDropChapel",   extractAndDownscaleSprite(imgBldg,      1, 0, 2, 2, kKeyGreen,   82, 70), 14});
-    sprites.push_back({"kSprAutoTurret",   extractAndDownscaleSprite(imgBldg,      0, 1, 2, 2, kKeyGreen,   50, 48), 9});
-    sprites.push_back({"kSprHiveSpire",    extractAndDownscaleSprite(imgAlienBldg, 0, 0, 2, 2, kKeyMagenta, 96, 82), 16});
-    sprites.push_back({"kSprSporeNest",    extractAndDownscaleSprite(imgAlienBldg, 1, 0, 2, 2, kKeyMagenta, 74, 62), 12});
-    sprites.push_back({"kSprCrystal",      extractAndDownscaleSprite(imgAlienBldg, 0, 1, 2, 2, kKeyMagenta, 48, 44, true), 8});
-    sprites.push_back({"kSprGeyser",       extractAndDownscaleSprite(imgAlienBldg, 1, 1, 2, 2, kKeyMagenta, 54, 42, true), 12});
-    // Iron Crusade Units (SE & NE pairs)
-    sprites.push_back({"kSprTrooperSE",    extractAndDownscaleSprite(imgInfantry,  0, 0, 2, 2, kKeyGreen,   34, 36), 4});
-    sprites.push_back({"kSprTrooperNE",    extractAndDownscaleSprite(imgInfantry,  1, 0, 2, 2, kKeyGreen,   34, 36), 4});
-    sprites.push_back({"kSprVanguardSE",   extractAndDownscaleSprite(imgInfantry,  0, 1, 2, 2, kKeyGreen,   38, 40), 4});
-    sprites.push_back({"kSprVanguardNE",   extractAndDownscaleSprite(imgInfantry,  1, 1, 2, 2, kKeyGreen,   38, 40), 4});
-    sprites.push_back({"kSprDreadMechSE",  extractAndDownscaleSprite(imgMechs,     0, 0, 2, 2, kKeyGreen,   54, 54), 6});
-    sprites.push_back({"kSprDreadMechNE",  extractAndDownscaleSprite(imgMechs,     1, 0, 2, 2, kKeyGreen,   54, 54), 6});
-    sprites.push_back({"kSprServitorSE",   extractAndDownscaleSprite(imgMechs,     0, 1, 2, 2, kKeyGreen,   38, 38), 5});
-    sprites.push_back({"kSprServitorNE",   extractAndDownscaleSprite(imgMechs,     1, 1, 2, 2, kKeyGreen,   38, 38), 5});
-    // Chitin Swarm Units (SE & NE pairs from 2x3 grid)
-    sprites.push_back({"kSprBioRipperSE",    extractAndDownscaleSprite(imgAliens,  0, 0, 2, 3, kKeyGreen,   44, 36), 4});
-    sprites.push_back({"kSprBioRipperNE",    extractAndDownscaleSprite(imgAliens,  1, 0, 2, 3, kKeyGreen,   44, 36), 4});
-    sprites.push_back({"kSprVenomSpitterSE", extractAndDownscaleSprite(imgAliens,  0, 1, 2, 3, kKeyGreen,   42, 44), 5});
-    sprites.push_back({"kSprVenomSpitterNE", extractAndDownscaleSprite(imgAliens,  1, 1, 2, 3, kKeyGreen,   42, 44), 5});
-    sprites.push_back({"kSprBehemothSE",     extractAndDownscaleSprite(imgAliens,  0, 2, 2, 3, kKeyGreen,   64, 58), 8});
-    sprites.push_back({"kSprBehemothNE",     extractAndDownscaleSprite(imgAliens,  1, 2, 2, 3, kKeyGreen,   64, 58), 8});
+    // Iron Crusade & Chitin Swarm Buildings & Resource Props (palGroup 0)
+    sprites.push_back({"kSprBastion",      extractAndDownscaleSprite(imgBldg,      0, 0, 2, 2, kKeyGreen,   96, 82), 16, 0});
+    sprites.push_back({"kSprDropChapel",   extractAndDownscaleSprite(imgBldg,      1, 0, 2, 2, kKeyGreen,   82, 70), 14, 0});
+    sprites.push_back({"kSprAutoTurret",   extractAndDownscaleSprite(imgBldg,      0, 1, 2, 2, kKeyGreen,   50, 48), 9,  0});
+    sprites.push_back({"kSprHiveSpire",    extractAndDownscaleSprite(imgAlienBldg, 0, 0, 2, 2, kKeyMagenta, 96, 82), 16, 0});
+    sprites.push_back({"kSprSporeNest",    extractAndDownscaleSprite(imgAlienBldg, 1, 0, 2, 2, kKeyMagenta, 74, 62), 12, 0});
+    sprites.push_back({"kSprCrystal",      extractAndDownscaleSprite(imgAlienBldg, 0, 1, 2, 2, kKeyMagenta, 48, 44, true), 8,  0});
+    sprites.push_back({"kSprGeyser",       extractAndDownscaleSprite(imgAlienBldg, 1, 1, 2, 2, kKeyMagenta, 54, 42, true), 12, 0});
+    // Iron Crusade Units (SE & NE pairs, palGroup 0)
+    sprites.push_back({"kSprTrooperSE",    extractAndDownscaleSprite(imgInfantry,  0, 0, 2, 2, kKeyGreen,   34, 36), 4,  0});
+    sprites.push_back({"kSprTrooperNE",    extractAndDownscaleSprite(imgInfantry,  1, 0, 2, 2, kKeyGreen,   34, 36), 4,  0});
+    sprites.push_back({"kSprVanguardSE",   extractAndDownscaleSprite(imgInfantry,  0, 1, 2, 2, kKeyGreen,   38, 40), 4,  0});
+    sprites.push_back({"kSprVanguardNE",   extractAndDownscaleSprite(imgInfantry,  1, 1, 2, 2, kKeyGreen,   38, 40), 4,  0});
+    sprites.push_back({"kSprDreadMechSE",  extractAndDownscaleSprite(imgMechs,     0, 0, 2, 2, kKeyGreen,   54, 54), 6,  0});
+    sprites.push_back({"kSprDreadMechNE",  extractAndDownscaleSprite(imgMechs,     1, 0, 2, 2, kKeyGreen,   54, 54), 6,  0});
+    sprites.push_back({"kSprServitorSE",   extractAndDownscaleSprite(imgMechs,     0, 1, 2, 2, kKeyGreen,   38, 38), 5,  0});
+    sprites.push_back({"kSprServitorNE",   extractAndDownscaleSprite(imgMechs,     1, 1, 2, 2, kKeyGreen,   38, 38), 5,  0});
+    // Chitin Swarm Units (SE & NE pairs, palGroup 0)
+    sprites.push_back({"kSprBioRipperSE",    extractAndDownscaleSprite(imgAliens,  0, 0, 2, 3, kKeyGreen,   44, 36), 4,  0});
+    sprites.push_back({"kSprBioRipperNE",    extractAndDownscaleSprite(imgAliens,  1, 0, 2, 3, kKeyGreen,   44, 36), 4,  0});
+    sprites.push_back({"kSprVenomSpitterSE", extractAndDownscaleSprite(imgAliens,  0, 1, 2, 3, kKeyGreen,   42, 44), 5,  0});
+    sprites.push_back({"kSprVenomSpitterNE", extractAndDownscaleSprite(imgAliens,  1, 1, 2, 3, kKeyGreen,   42, 44), 5,  0});
+    sprites.push_back({"kSprBehemothSE",     extractAndDownscaleSprite(imgAliens,  0, 2, 2, 3, kKeyGreen,   64, 58), 8,  0});
+    sprites.push_back({"kSprBehemothNE",     extractAndDownscaleSprite(imgAliens,  1, 2, 2, 3, kKeyGreen,   64, 58), 8,  0});
+    // Solar Guard Buildings & Units (dedicated palGroup 1 -> zero olive/tan color loss!)
+    sprites.push_back({"kSprGuardBunker",    extractAndDownscaleSprite(imgGuardBldg,  0, 0, 2, 2, kKeyGreen, 94, 80), 15, 1});
+    sprites.push_back({"kSprMotorPool",      extractAndDownscaleSprite(imgGuardBldg,  1, 0, 2, 2, kKeyGreen, 92, 76), 14, 1});
+    sprites.push_back({"kSprFieldBunker",    extractAndDownscaleSprite(imgGuardBldg,  0, 1, 2, 2, kKeyGreen, 52, 48), 9,  1});
+    sprites.push_back({"kSprGuardRifleSE",   extractAndDownscaleSprite(imgGuardInf,   0, 0, 2, 2, kKeyGreen, 32, 34), 4,  1});
+    sprites.push_back({"kSprGuardRifleNE",   extractAndDownscaleSprite(imgGuardInf,   1, 0, 2, 2, kKeyGreen, 32, 34), 4,  1});
+    sprites.push_back({"kSprOfficerSE",      extractAndDownscaleSprite(imgGuardInf,   0, 1, 2, 2, kKeyGreen, 36, 38), 4,  1});
+    sprites.push_back({"kSprOfficerNE",      extractAndDownscaleSprite(imgGuardInf,   1, 1, 2, 2, kKeyGreen, 36, 38), 4,  1});
+    sprites.push_back({"kSprBattleTankSE",   extractAndDownscaleSprite(imgGuardArmor, 0, 0, 2, 2, kKeyGreen, 62, 52), 9,  1});
+    sprites.push_back({"kSprBattleTankNE",   extractAndDownscaleSprite(imgGuardArmor, 1, 0, 2, 2, kKeyGreen, 62, 52), 9,  1});
+    sprites.push_back({"kSprArtillerySE",    extractAndDownscaleSprite(imgGuardArmor, 0, 1, 2, 2, kKeyGreen, 64, 56), 9,  1});
+    sprites.push_back({"kSprArtilleryNE",    extractAndDownscaleSprite(imgGuardArmor, 1, 1, 2, 2, kKeyGreen, 64, 56), 9,  1});
 
     // Subtle specular contrast boost on Chitin Swarm units so crimson/bone pops over dark violet creep.
     for (size_t s = 15; s <= 20; ++s) {
@@ -624,28 +630,42 @@ int main(int argc, char** argv) {
             p.b = static_cast<uint8_t>(std::min(255, (static_cast<int>(p.b) * 104) / 100));
         }
     }
+    // Slight warm highlight lift on Solar Guard units so olive/khaki stands out sharply over dark ash.
+    for (size_t s = 24; s < sprites.size(); ++s) {
+        for (auto& p : sprites[s].img.px) {
+            if (!p.a) continue;
+            p.r = static_cast<uint8_t>(std::min(255, (static_cast<int>(p.r) * 112) / 100));
+            p.g = static_cast<uint8_t>(std::min(255, (static_cast<int>(p.g) * 112) / 100));
+            p.b = static_cast<uint8_t>(std::min(255, (static_cast<int>(p.b) * 108) / 100));
+        }
+    }
 
-    // Build shared 255-color sprite palette (index 0 = transparent).
-    // Give smaller unit sprites higher per-pixel weight so vivid accents (cyan blade,
-    // cobalt armor, crimson visor, gold trim, bone claws) get plenty of palette slots.
-    std::vector<WeightedSample> sprSamples;
+    // Build two dedicated 255-color sprite palettes (palGroup 0 = Crusade+Swarm, palGroup 1 = Solar Guard).
+    std::vector<WeightedSample> sprSamples[2];
     for (size_t s = 0; s < sprites.size(); ++s) {
-        int baseW = (s >= 7) ? 4 : 1;
+        int grp = sprites[s].palGroup;
+        int baseW = ((grp == 0 && s >= 7) || (grp == 1 && s >= 24)) ? 4 : 1;
         for (const auto& p : sprites[s].img.px) {
             if (!p.a) continue;
             int sat = std::max({p.r, p.g, p.b}) - std::min({p.r, p.g, p.b});
             int w = baseW + (sat > 90 ? 2 : 0);
-            sprSamples.push_back({p.r, p.g, p.b, w});
+            sprSamples[grp].push_back({p.r, p.g, p.b, w});
         }
     }
-    std::vector<RGB> palSpritesCore = buildPalette(sprSamples, 255);
+    std::vector<RGB> palSpritesCore = buildPalette(sprSamples[0], 255);
+    std::vector<RGB> palGuardCore   = buildPalette(sprSamples[1], 255);
     std::vector<RGB> palSprites(256, {0, 0, 0});
-    for (int i = 0; i < 255; ++i) palSprites[i + 1] = palSpritesCore[i];
+    std::vector<RGB> palGuard(256, {0, 0, 0});
+    for (int i = 0; i < 255; ++i) {
+        palSprites[i + 1] = palSpritesCore[i];
+        palGuard[i + 1]   = palGuardCore[i];
+    }
 
-    // Row-span RLE encode all sprites: [skip, len, pix0..pix_{len-1}]..., 0xFF end-of-row.
+    // Row-span RLE encode all 32 sprites.
     struct EncodedSprite {
         uint16_t w, h, footX, footY;
         uint32_t offset;
+        uint8_t palGroup;
     };
     std::vector<EncodedSprite> sprMeta;
     std::vector<uint8_t> sprRle;
@@ -656,8 +676,10 @@ int main(int argc, char** argv) {
         m.footX = static_cast<uint16_t>(sp.img.w / 2);
         m.footY = static_cast<uint16_t>(std::max(1, sp.img.h - sp.footOffsetBottom));
         m.offset = static_cast<uint32_t>(sprRle.size());
+        m.palGroup = sp.palGroup;
         sprMeta.push_back(m);
 
+        const auto& pal = (sp.palGroup == 1) ? palGuard : palSprites;
         for (int y = 0; y < sp.img.h; ++y) {
             int x = 0;
             while (x < sp.img.w) {
@@ -677,34 +699,46 @@ int main(int argc, char** argv) {
                 sprRle.push_back(static_cast<uint8_t>(len));
                 for (int k = 0; k < len; ++k) {
                     const RGBA& p = sp.img.at(runStart + k, y);
-                    sprRle.push_back(nearestColor(palSprites, 1, 255, p.r, p.g, p.b));
+                    sprRle.push_back(nearestColor(pal, 1, 255, p.r, p.g, p.b));
                 }
             }
             sprRle.push_back(0xFFu);
         }
     }
 
-    // Portraits (4 x 64x58) + dedicated 256-color palette.
+    // Portraits (8 x 64x58): 0..3 Crusade/Swarm (kPalPortraits), 4..7 Solar Guard (kPalPortraitsGuard).
     constexpr int kPortW = 64;
     constexpr int kPortH = 58;
-    Image portImgs[4];
+    Image portImgs[8];
     portImgs[0] = downscaleOpaque(cropImage(imgPortraits, 0,   0,   512, 512), kPortW, kPortH);
     portImgs[1] = downscaleOpaque(cropImage(imgPortraits, 512, 0,   512, 512), kPortW, kPortH);
     portImgs[2] = downscaleOpaque(cropImage(imgPortraits, 0,   512, 512, 512), kPortW, kPortH);
     portImgs[3] = downscaleOpaque(cropImage(imgPortraits, 512, 512, 512, 512), kPortW, kPortH);
+    portImgs[4] = downscaleOpaque(cropImage(imgGuardPort, 0,   0,   512, 512), kPortW, kPortH);
+    portImgs[5] = downscaleOpaque(cropImage(imgGuardPort, 512, 0,   512, 512), kPortW, kPortH);
+    portImgs[6] = downscaleOpaque(cropImage(imgGuardPort, 0,   512, 512, 512), kPortW, kPortH);
+    portImgs[7] = downscaleOpaque(cropImage(imgGuardPort, 512, 512, 512, 512), kPortW, kPortH);
 
-    std::vector<WeightedSample> portSamples;
+    std::vector<WeightedSample> portSamples0, portSamples1;
     for (int i = 0; i < 4; ++i) {
         for (const auto& p : portImgs[i].px) {
             int sat = std::max({p.r, p.g, p.b}) - std::min({p.r, p.g, p.b});
-            portSamples.push_back({p.r, p.g, p.b, 1 + (sat > 80 ? 1 : 0)});
+            portSamples0.push_back({p.r, p.g, p.b, 1 + (sat > 80 ? 1 : 0)});
         }
     }
-    std::vector<RGB> palPortraits = buildPalette(portSamples, 256);
+    for (int i = 4; i < 8; ++i) {
+        for (const auto& p : portImgs[i].px) {
+            int sat = std::max({p.r, p.g, p.b}) - std::min({p.r, p.g, p.b});
+            portSamples1.push_back({p.r, p.g, p.b, 1 + (sat > 80 ? 1 : 0)});
+        }
+    }
+    std::vector<RGB> palPortraits      = buildPalette(portSamples0, 256);
+    std::vector<RGB> palPortraitsGuard = buildPalette(portSamples1, 256);
     static constexpr int bayer2[2][2] = {{-2, 2}, {3, -1}};
     std::vector<uint8_t> portData;
-    portData.reserve(4 * kPortW * kPortH);
-    for (int i = 0; i < 4; ++i) {
+    portData.reserve(8 * kPortW * kPortH);
+    for (int i = 0; i < 8; ++i) {
+        const auto& pal = (i >= 4) ? palPortraitsGuard : palPortraits;
         for (int y = 0; y < kPortH; ++y) {
             for (int x = 0; x < kPortW; ++x) {
                 const RGBA& p = portImgs[i].at(x, y);
@@ -712,18 +746,17 @@ int main(int argc, char** argv) {
                 int r = std::clamp(static_cast<int>(p.r) + d, 0, 255);
                 int g = std::clamp(static_cast<int>(p.g) + d, 0, 255);
                 int b = std::clamp(static_cast<int>(p.b) + d, 0, 255);
-                portData.push_back(nearestColor(palPortraits, 0, 256, r, g, b));
+                portData.push_back(nearestColor(pal, 0, 256, r, g, b));
             }
         }
     }
 
-    // Terrain textures: 128x128 Badlands Ash + 96x96 Bio-Creep (split 128 + 128 palette).
+    // Terrain textures: 128x128 Badlands Ash + 96x96 Bio-Creep.
     constexpr int kAshSz = 128;
     constexpr int kCreepSz = 96;
     Image ashTile = downscaleOpaque(imgTerrain, kAshSz, kAshSz, true);
     Image creepTile = downscaleOpaque(imgCreep, kCreepSz, kCreepSz, true);
 
-    // Subtle darkening of Ash & Bio-Creep ground so units pop cleanly just like StarCraft Badlands/Creep.
     for (auto& p : ashTile.px) {
         p.r = static_cast<uint8_t>((p.r * 86) / 100);
         p.g = static_cast<uint8_t>((p.g * 84) / 100);
@@ -778,7 +811,7 @@ int main(int argc, char** argv) {
     std::fprintf(hf, "#pragma once\n");
     std::fprintf(hf, "// Auto-generated by apps/iron_crusade/tools/bake_atlas.cpp -- DO NOT EDIT BY HAND.\n");
     std::fprintf(hf, "// Clean-room 1998 pre-rendered 3D isometric sprite, terrain & HUD portrait atlas\n");
-    std::fprintf(hf, "// for Iron Crusade: Sector 40K (PowerPC PEF + Native x64/Win64, zero external deps).\n\n");
+    std::fprintf(hf, "// for Iron Crusade: Sector 40K (Iron Crusade + Solar Guard + Chitin Swarm).\n\n");
     std::fprintf(hf, "#include <stdint.h>\n\n");
     std::fprintf(hf, "namespace iron_crusade {\nnamespace atlas {\n\n");
     std::fprintf(hf, "enum SpriteId : uint8_t {\n");
@@ -789,7 +822,10 @@ int main(int argc, char** argv) {
 
     std::fprintf(hf, "enum PortraitId : uint8_t {\n");
     std::fprintf(hf, "    kPortTrooper = 0,\n    kPortDreadMech = 1,\n");
-    std::fprintf(hf, "    kPortServitor = 2,\n    kPortSwarm = 3,\n    kPortCount = 4\n};\n\n");
+    std::fprintf(hf, "    kPortServitor = 2,\n    kPortSwarm = 3,\n");
+    std::fprintf(hf, "    kPortGuardSgt = 4,\n    kPortOfficer = 5,\n");
+    std::fprintf(hf, "    kPortTankCmdr = 6,\n    kPortArtillery = 7,\n");
+    std::fprintf(hf, "    kPortCount = 8\n};\n\n");
 
     std::fprintf(hf, "inline constexpr int kPortW = %d;\n", kPortW);
     std::fprintf(hf, "inline constexpr int kPortH = %d;\n", kPortH);
@@ -799,18 +835,21 @@ int main(int argc, char** argv) {
     std::fprintf(hf, "struct SpriteMeta {\n");
     std::fprintf(hf, "    uint16_t w;\n    uint16_t h;\n");
     std::fprintf(hf, "    uint16_t footX;\n    uint16_t footY;\n");
-    std::fprintf(hf, "    uint32_t rleOffset;\n};\n\n");
+    std::fprintf(hf, "    uint32_t rleOffset;\n");
+    std::fprintf(hf, "    uint8_t palGroup; // 0=kPalSprites, 1=kPalGuard\n};\n\n");
 
     std::fprintf(hf, "inline constexpr SpriteMeta kSprites[kSprCount] = {\n");
     for (size_t i = 0; i < sprMeta.size(); ++i) {
         const auto& m = sprMeta[i];
-        std::fprintf(hf, "    {%u, %u, %u, %u, %uu}, // %s\n",
-                     m.w, m.h, m.footX, m.footY, m.offset, sprites[i].name);
+        std::fprintf(hf, "    {%u, %u, %u, %u, %uu, %u}, // %s\n",
+                     m.w, m.h, m.footX, m.footY, m.offset, m.palGroup, sprites[i].name);
     }
     std::fprintf(hf, "};\n\n");
 
     writePaletteArray(hf, "kPalSprites", palSprites);
+    writePaletteArray(hf, "kPalGuard", palGuard);
     writePaletteArray(hf, "kPalPortraits", palPortraits);
+    writePaletteArray(hf, "kPalPortraitsGuard", palPortraitsGuard);
     writePaletteArray(hf, "kPalTerrain", palTerrain);
     writeHexArray(hf, "uint8_t", "kSpriteRle", sprRle);
     writeHexArray(hf, "uint8_t", "kPortraits", portData);
@@ -820,7 +859,7 @@ int main(int argc, char** argv) {
     std::fprintf(hf, "} // namespace atlas\n} // namespace iron_crusade\n");
     std::fclose(hf);
 
-    // Emit visual contact sheet PNG rendering directly FROM the RLE quantized atlas!
+    // Emit Solar Guard + Combined visual contact sheet PNG directly from RLE atlas!
     constexpr int pvW = 760, pvH = 440;
     std::vector<uint8_t> pv(pvW * pvH * 3, 0);
     auto setPv = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b) {
@@ -841,22 +880,19 @@ int main(int argc, char** argv) {
             }
         }
     };
-    // Fill left half with Ash, right half with Bio-Creep, bottom strip dark slate.
     for (int y = 0; y < pvH; ++y) {
         for (int x = 0; x < pvW; ++x) {
             if (y >= 340) {
                 setPv(x, y, 22, 26, 32);
-            } else if (x < pvW / 2) {
-                uint8_t idx = ashData[(y % kAshSz) * kAshSz + (x % kAshSz)];
-                setPv(x, y, palTerrain[idx].r, palTerrain[idx].g, palTerrain[idx].b);
             } else {
-                uint8_t idx = creepData[(y % kCreepSz) * kCreepSz + (x % kCreepSz)];
+                uint8_t idx = ashData[(y % kAshSz) * kAshSz + (x % kAshSz)];
                 setPv(x, y, palTerrain[idx].r, palTerrain[idx].g, palTerrain[idx].b);
             }
         }
     }
     auto blitRle = [&](int id, int footX, int footY, bool flipX = false) {
         const auto& m = sprMeta[id];
+        const auto& pal = (m.palGroup == 1) ? palGuard : palSprites;
         blendShadow(footX, footY, m.w * 38 / 100, std::max(5, m.h * 16 / 100));
         int x0 = footX - m.footX;
         int y0 = footY - m.footY;
@@ -869,7 +905,7 @@ int main(int argc, char** argv) {
                 for (int k = 0; k < len; ++k) {
                     uint8_t ci = *p++;
                     int dx = flipX ? (x0 + (m.w - 1 - (col + k))) : (x0 + col + k);
-                    setPv(dx, y0 + row, palSprites[ci].r, palSprites[ci].g, palSprites[ci].b);
+                    setPv(dx, y0 + row, pal[ci].r, pal[ci].g, pal[ci].b);
                 }
                 col += len;
             }
@@ -877,50 +913,45 @@ int main(int argc, char** argv) {
         }
     };
 
-    // Row 1: Buildings & Props
-    blitRle(0, 75,  105); // Bastion
-    blitRle(1, 185, 100); // Chapel
-    blitRle(2, 265, 95);  // Turret
-    blitRle(5, 330, 95);  // Crystal
-    blitRle(3, 450, 105); // Hive Spire
-    blitRle(4, 560, 100); // Spore Nest
-    blitRle(6, 650, 95);  // Geyser
-    // Row 2: Iron Crusade units (SE, NE, SW-flipped) on Ash
-    int ux = 45;
-    for (int s = 7; s <= 14; ++s) {
-        blitRle(s, ux, 210);
-        ux += (s == 11 || s == 12) ? 62 : 42;
-    }
-    // Row 2 right: Chitin Swarm units on Bio-Creep
-    ux = 420;
-    for (int s = 15; s <= 20; ++s) {
-        blitRle(s, ux, 220);
-        ux += (s >= 19) ? 68 : 48;
-    }
-    // Row 3: Flipped mirror showcase (SW/NW facing)
-    blitRle(7,  60,  300, true);
-    blitRle(9,  120, 300, true);
-    blitRle(11, 200, 305, true);
-    blitRle(13, 275, 300, true);
-    blitRle(15, 440, 300, true);
-    blitRle(17, 510, 305, true);
-    blitRle(19, 600, 310, true);
-    // Bottom strip: 4 HUD Portraits
+    // Row 1: Solar Guard Buildings alongside Iron Crusade Bastion for scale check
+    blitRle(21, 90,  110); // Guard Bunker
+    blitRle(22, 210, 110); // Motor Pool
+    blitRle(23, 315, 105); // Field Bunker
+    blitRle(0,  440, 110); // Iron Crusade Bastion (scale compare)
+    blitRle(3,  580, 110); // Hive Spire (scale compare)
+    // Row 2: Solar Guard Units (SE & NE pairs)
+    blitRle(24, 55,  220); // Guard Rifle SE
+    blitRle(25, 105, 220); // Guard Rifle NE
+    blitRle(26, 165, 220); // Officer SE
+    blitRle(27, 220, 220); // Officer NE
+    blitRle(28, 305, 225); // Battle Tank SE
+    blitRle(29, 390, 225); // Battle Tank NE
+    blitRle(30, 480, 225); // Artillery SE
+    blitRle(31, 570, 225); // Artillery NE
+    // Row 3: Flipped SW facing + Iron Trooper/Dread-Mech scale compare
+    blitRle(7,  60,  305);        // Trooper SE
+    blitRle(11, 130, 310);        // Dread-Mech SE
+    blitRle(24, 210, 305, true);  // Guard Rifle SW
+    blitRle(26, 270, 305, true);  // Officer SW
+    blitRle(28, 360, 310, true);  // Battle Tank SW
+    blitRle(30, 455, 310, true);  // Artillery SW
+    blitRle(19, 575, 312, true);  // Siege Behemoth SW
+    // Bottom strip: 4 NEW Solar Guard HUD Portraits
     for (int i = 0; i < 4; ++i) {
         int px0 = 24 + i * 184;
         int py0 = 356;
         for (int y = 0; y < kPortH; ++y) {
             for (int x = 0; x < kPortW; ++x) {
-                uint8_t ci = portData[i * kPortW * kPortH + y * kPortW + x];
-                setPv(px0 + x, py0 + y, palPortraits[ci].r, palPortraits[ci].g, palPortraits[ci].b);
+                uint8_t ci = portData[(4 + i) * kPortW * kPortH + y * kPortW + x];
+                setPv(px0 + x, py0 + y, palPortraitsGuard[ci].r, palPortraitsGuard[ci].g, palPortraitsGuard[ci].b);
             }
         }
     }
 
     stbi_write_png(outPreviewPath, pvW, pvH, 3, pv.data(), pvW * 3);
 
-    size_t totalBytes = sprRle.size() + portData.size() + ashData.size() + creepData.size() + 3 * 256 * 4;
-    std::printf("ATLAS_BAKED_OK: sprites_rle=%zu B, portraits=%zu B, ash=%zu B, creep=%zu B, total=%.1f KB\n",
+    size_t totalBytes = sprRle.size() + portData.size() + ashData.size() + creepData.size() + 5 * 256 * 4;
+    std::printf("ATLAS_BAKED_OK: sprites=32 rle=%zu B, portraits=8 (%zu B), ash=%zu B, creep=%zu B, total=%.1f KB\n",
                 sprRle.size(), portData.size(), ashData.size(), creepData.size(),
                 static_cast<double>(totalBytes) / 1024.0);
     return 0;

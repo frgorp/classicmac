@@ -1,5 +1,6 @@
 // Packages compiled freestanding 32-bit BE PowerPC code (.text bytes) for
 // Iron Crusade: Sector 40K into:
+//   - <outDir>/IronCrusade_40K.pef  (raw Apple 'Joy!peff' PowerPC PEF binary)
 //   - <outDir>/IronCrusade_40K.bin  (MacBinary II PowerPC PEF app)
 //   - <outDir>/IronCrusade_40K.dsk  (1.44 MB mountable HFS volume!)
 // Reuses ClassicMac's clean-room ResourceFork + MacBinary II + HFS writers in tools/macpkg!
@@ -81,7 +82,8 @@ int main(int argc, char** argv) {
     static const char* kImports[] = {
         "InitGraf", "InitWindows", "InitCursor", "NewCWindow", "SetPort",
         "NewPtr", "DisposePtr", "WaitNextEvent", "GetMouse", "Button",
-        "GetKeys", "TickCount", "CopyBits", "ExitToShell"
+        "GetKeys", "TickCount", "CopyBits", "ExitToShell",
+        "NewHandle", "DisposeHandle", "SndNewChannel", "SndPlay"
     };
     constexpr size_t kNumImps = sizeof(kImports) / sizeof(kImports[0]);
 
@@ -230,6 +232,12 @@ int main(int argc, char** argv) {
     app.dataFork = std::move(dataFork);
     app.resourceFork = rf.serialize();
 
+    const std::string pefPath = outDir + "/IronCrusade_40K.pef";
+    if (!writeBinFile(pefPath, app.dataFork)) {
+        std::fprintf(stderr, "Failed writing %s\n", pefPath.c_str());
+        return 1;
+    }
+
     const std::string binPath = outDir + "/IronCrusade_40K.bin";
     if (!writeBinFile(binPath, mac::macpkg::writeMacBinaryII(app))) {
         std::fprintf(stderr, "Failed writing %s\n", binPath.c_str());
@@ -240,14 +248,17 @@ int main(int argc, char** argv) {
         "Iron Crusade: Sector 40K\r"
         "========================\r"
         "Clean-room 1998 grimdark gothic sci-fi RTS compiled natively to\r"
-        "32-bit Big-Endian PowerPC (Apple 'Joy!peff' CFM/PEF).\r"
+        "32-bit Big-Endian PowerPC (Apple 'Joy!peff' CFM/PEF) with\r"
+        "synthesized Sound Manager ('snd ') SFX.\r"
         "\r"
         "Controls:\r"
+        "  1 / 2 / 3         : Allied / Solar Guard / Iron Crusade mode\r"
         "  Left-click / drag : Select unit or squad (up to 12)\r"
         "  Right-click / Opt : Smart Move / Attack\r"
         "  Arrows / WASD     : Pan camera (or click minimap)\r"
         "  M/A/H/S           : Move / Attack-Move / Hold / Stop\r"
-        "  B/T/D/V           : Drop Chapel / Trooper / Dread-Mech / Servitor\r"
+        "  B/T/D/V           : Drop Chapel or Motor Pool / Trooper / Dread / Servitor\r"
+        "  R/C/K/E           : Solar Guard Rifle / Officer / Battle Tank / Artillery\r"
         "  O                 : Orbital Strike\r";
     mac::macpkg::PackagedFile readme;
     readme.name = "ReadMe.txt";
@@ -269,7 +280,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::printf("Packaged %s (%zu B PEF) -> %s & %s (%zu B HFS)\n",
-                app.name.c_str(), app.dataFork.size(), binPath.c_str(), dskPath.c_str(), hfsImg.size());
+    std::printf("Packaged %s (%zu B PEF) -> %s, %s & %s (%zu B HFS)\n",
+                app.name.c_str(), app.dataFork.size(), pefPath.c_str(),
+                binPath.c_str(), dskPath.c_str(), hfsImg.size());
     return 0;
 }

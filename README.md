@@ -8,9 +8,9 @@ Just build and run `./classicmac` (Linux) or `classicmac.exe` (Windows x64) to b
 
 ## Screenshots
 
-| Native PowerPC RTS `Iron Crusade: Sector 40K` (Live inside ClassicMac PPC) | `Iron Crusade: Sector 40K` — Dread-Mech RLE Wireframe, 3D Portrait & Clash |
+| `Iron Crusade: Sector 40K` — Combined Arms (Crusade + Solar Guard) Live in ClassicMac PPC | `Iron Crusade: Sector 40K` — Solar Guard Regiment (Tanks, Artillery, Officer Aura & SFX) |
 | :---: | :---: |
-| ![Iron Crusade 40K Native PowerPC](docs/screenshots/iron_crusade_40k_ppc.png) | ![Iron Crusade 40K Dread-Mech HUD](docs/screenshots/iron_crusade_40k_dread.png) |
+| ![Iron Crusade 40K Combined Arms PPC](docs/screenshots/iron_crusade_40k_ppc.png) | ![Iron Crusade 40K Solar Guard](docs/screenshots/iron_crusade_40k_guard.png) |
 
 | Intel Mac UEFI Bare-Metal OS (`BOOTX64.EFI` on OVMF GOP) | Raspberry Pi 3B AArch64 Bare-Metal OS (`kernel8.img` VideoCore FB) |
 | :---: | :---: |

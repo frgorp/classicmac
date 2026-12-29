@@ -1,7 +1,8 @@
 #pragma once
 // Iron Crusade: Sector 40K -- 100% Clean-Room 1998 Grimdark Gothic RTS Engine
-// Pre-rendered 3D isometric sprite, seamless terrain & 3D HUD portrait edition
-// targeting PowerPC (native Joy!peff PEF/HFS + Real Mac OS) and Native Host (Linux x64 / Win64).
+// Pre-rendered 3D isometric sprites (Iron Crusade + Solar Guard + Chitin Swarm),
+// seamless volcanic ash & Bio-Creep terrain, 3D HUD portraits & synthesized SFX.
+// Targets PowerPC (native Joy!peff PEF/HFS + Real Mac OS PPC) & Native Host (Linux/Win64).
 
 #include <stdint.h>
 
@@ -9,8 +10,8 @@ namespace iron_crusade {
 
 constexpr int kScreenW = 640;
 constexpr int kScreenH = 480;
-constexpr int kTopBarH = 0;        // Full-height StarCraft-style battlefield; floating HUD counters
-constexpr int kConsoleTop = 364;   // 116 px riveted 4-zone steel command console (364..480)
+constexpr int kTopBarH = 0;
+constexpr int kConsoleTop = 364;
 constexpr int kViewH = kConsoleTop - kTopBarH; // 364 px battlefield viewport
 constexpr int kMapCols = 44;
 constexpr int kMapRows = 32;
@@ -18,16 +19,22 @@ constexpr int kTileSz = 32;
 constexpr int kMapW = kMapCols * kTileSz; // 1408
 constexpr int kMapH = kMapRows * kTileSz; // 1024
 
-constexpr int kMaxUnits = 96;
+constexpr int kMaxUnits = 112;
 constexpr int kMaxResources = 28;
-constexpr int kMaxProjectiles = 64;
-constexpr int kMaxParticles = 128;
-constexpr int kMaxScorches = 48;
+constexpr int kMaxProjectiles = 80;
+constexpr int kMaxParticles = 144;
+constexpr int kMaxScorches = 56;
 constexpr int kMaxSelection = 12;
+
+enum ArmyMode : uint8_t {
+    kArmyAllied = 0,  // Combined Arms: Iron Crusade + Solar Guard vs Chitin Swarm
+    kArmyGuard = 1,   // Pure Solar Guard Regiment vs Chitin Swarm
+    kArmyCrusade = 2  // Pure Iron Crusade vs Chitin Swarm
+};
 
 enum UnitKind : uint8_t {
     kUnitNone = 0,
-    // Iron Crusade (Player, Faction 0)
+    // Iron Crusade (Faction 0 -- Cobalt & Gold)
     kBastion,
     kDropChapel,
     kAutoTurret,
@@ -35,7 +42,15 @@ enum UnitKind : uint8_t {
     kIronTrooper,
     kVanguard,
     kDreadMech,
-    // Chitin Swarm (Enemy AI, Faction 1)
+    // Solar Guard Regiment (Faction 0 -- Olive Drab & Khaki)
+    kGuardBunker,
+    kMotorPool,
+    kFieldBunker,
+    kGuardRifle,
+    kOfficer,
+    kBattleTank,
+    kArtillery,
+    // Chitin Swarm (Faction 1 -- Crimson & Bone AI)
     kHiveSpire,
     kSporeNest,
     kBioRipper,
@@ -58,12 +73,13 @@ enum CommandMode : uint8_t {
     kCmdAttackMove,
     kCmdMove,
     kCmdOrbital,
-    kCmdBuildChapel
+    kCmdBuildChapel,
+    kCmdBuildPool
 };
 
 struct Unit {
     uint8_t active;
-    uint8_t faction; // 0 = Iron Crusade, 1 = Chitin Swarm
+    uint8_t faction; // 0 = Player (Crusade / Solar Guard), 1 = Chitin Swarm
     uint8_t kind;
     uint8_t order;
     uint8_t selected;
@@ -100,7 +116,7 @@ struct ResourceNode {
 
 struct Projectile {
     uint8_t active;
-    uint8_t kind; // 0=bolter, 1=plasma, 2=acid, 3=turret
+    uint8_t kind; // 0=bolter, 1=plasma, 2=acid, 3=turret, 4=lasgun, 5=cannon, 6=artillery
     uint8_t faction;
     uint8_t life;
     int16_t dmg;
@@ -147,6 +163,7 @@ struct InputState {
 struct GameState {
     uint32_t tick;
     uint32_t rng;
+    uint32_t sfxFlags;    // Cleared each stepGame(); set by combat/orders/UI for host/PPC audio
     int32_t camX;
     int32_t camY;
     int32_t ore;
@@ -157,8 +174,9 @@ struct GameState {
     int16_t orbitalX;
     int16_t orbitalY;
     int16_t orbitalTimer;
+    uint8_t armyMode;     // kArmyAllied / kArmyGuard / kArmyCrusade
     uint8_t autoCmd;
-    uint8_t outcome; // 0=playing, 1=victory, 2=defeat
+    uint8_t outcome;      // 0=playing, 1=victory, 2=defeat
     uint8_t cmdMode;
     uint8_t dragging;
     uint8_t prevMouseDown;
@@ -170,13 +188,13 @@ struct GameState {
     int16_t markerX;
     int16_t markerY;
     uint8_t markerTimer;
-    uint8_t markerColor; // 0=green, 1=red, 2=gold
+    uint8_t markerColor;  // 0=green, 1=red, 2=gold
     int16_t alertTimer;
     int16_t selectedCount;
     int16_t primarySel;
     int16_t enemyKills;
-    uint8_t fog[kMapRows * kMapCols];   // 0=unseen, 1=explored, 2=visible
-    uint8_t creep[kMapRows * kMapCols]; // 0=ash, 1=bio-creep
+    uint8_t fog[kMapRows * kMapCols];
+    uint8_t creep[kMapRows * kMapCols];
     Unit units[kMaxUnits];
     ResourceNode resources[kMaxResources];
     Projectile projectiles[kMaxProjectiles];
@@ -185,7 +203,7 @@ struct GameState {
     uint32_t framebuffer[kScreenW * kScreenH]; // 0x00RRGGBB
 };
 
-void initGame(GameState* st, uint32_t seed, bool startInClash = true);
+void initGame(GameState* st, uint32_t seed, bool startInClash = true, uint8_t armyMode = kArmyAllied);
 void stepGame(GameState* st, const InputState& in);
 void renderGame(GameState* st);
 int16_t supplyUsed(const GameState* st, uint8_t faction);

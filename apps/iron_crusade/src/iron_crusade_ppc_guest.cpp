@@ -5,6 +5,7 @@
 // Zero libc, zero libstdc++, zero global mutable state, zero absolute .text relocs!
 
 #include "iron_crusade_core.h"
+#include "iron_crusade_sfx.h"
 
 namespace {
 
@@ -60,6 +61,10 @@ struct ImportSlotTable {
     uint32_t TickCount;      // 11: r2 + 52
     uint32_t CopyBits;       // 12: r2 + 56
     uint32_t ExitToShell;    // 13: r2 + 60
+    uint32_t NewHandle;      // 14: r2 + 64
+    uint32_t DisposeHandle;  // 15: r2 + 68
+    uint32_t SndNewChannel;  // 16: r2 + 72
+    uint32_t SndPlay;        // 17: r2 + 76
 };
 
 // PowerPC CFM TVector indirect call helpers (saves/restores caller r2!).
@@ -94,6 +99,25 @@ inline uint32_t cfmCall1(uint32_t tv, uint32_t a0) {
         :
         : "ctr", "lr", "cr0", "cr1", "cr5", "cr6", "cr7",
           "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "memory");
+    return r3;
+}
+
+inline uint32_t cfmCall3(uint32_t tv, uint32_t a0, uint32_t a1, uint32_t a2) {
+    register uint32_t r3 __asm__("r3") = a0;
+    register uint32_t r4 __asm__("r4") = a1;
+    register uint32_t r5 __asm__("r5") = a2;
+    register uint32_t r0_code __asm__("r0") = *reinterpret_cast<const uint32_t*>(tv);
+    register uint32_t r12_tv  __asm__("r12") = tv;
+    __asm__ volatile(
+        "mtctr 0\n\t"
+        "stw 2, 20(1)\n\t"
+        "lwz 2, 4(12)\n\t"
+        "bctrl\n\t"
+        "lwz 2, 20(1)"
+        : "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r12_tv), "+r"(r0_code)
+        :
+        : "ctr", "lr", "cr0", "cr1", "cr5", "cr6", "cr7",
+          "r6", "r7", "r8", "r9", "r10", "r11", "memory");
     return r3;
 }
 
@@ -212,7 +236,31 @@ extern "C" __attribute__((section(".text.entry"))) void _iron_crusade_ppc_start(
         return;
     }
     auto* st = reinterpret_cast<iron_crusade::GameState*>(statePtr);
-    iron_crusade::initGame(st, 0x40C01998u, true);
+    iron_crusade::initGame(st, 0x40C01998u, true, iron_crusade::kArmyAllied);
+
+    // Initialize 4 polyphonic Sound Manager channels and 9 Format 1 'snd ' handles.
+    uint32_t sndChans[4] = {0u, 0u, 0u, 0u};
+    for (uint32_t c = 0; c < 4u; ++c) {
+        cfmCall4(api->SndNewChannel, reinterpret_cast<uint32_t>(&sndChans[c]), 0u, 0u, 0u);
+    }
+    uint32_t sndHandles[iron_crusade::kSfxCount];
+    uint8_t sfxCd[iron_crusade::kSfxCount];
+    for (uint8_t i = 0; i < iron_crusade::kSfxCount; ++i) {
+        sndHandles[i] = 0u;
+        sfxCd[i] = 0u;
+        uint32_t pcmLen = iron_crusade::sfxClipLen(i);
+        uint32_t h = cfmCall1(api->NewHandle, 42u + pcmLen);
+        if (h) {
+            uint32_t dataPtr = *reinterpret_cast<const uint32_t*>(h);
+            if (dataPtr) {
+                iron_crusade::writeMacSndFormat1(i, reinterpret_cast<uint8_t*>(dataPtr));
+                sndHandles[i] = h;
+            } else {
+                cfmCall1(api->DisposeHandle, h);
+            }
+        }
+    }
+    uint32_t nextSndChan = 0u;
 
     // Set up 32-bit direct RGB PixMap pointing straight at st->framebuffer (big-endian 0x00RRGGBB!)
     MacPixMapBE pm{};
@@ -243,6 +291,8 @@ extern "C" __attribute__((section(".text.entry"))) void _iron_crusade_ppc_start(
                     in.keyPressed = static_cast<uint8_t>(ch - 'a' + 'A');
                 } else if (ch >= 'A' && ch <= 'Z') {
                     in.keyPressed = static_cast<uint8_t>(ch);
+                } else if (ch >= '1' && ch <= '3') {
+                    in.keyPressed = static_cast<uint8_t>(ch);
                 }
             } else if (ev.what == 1u /* mouseDown */ && ev.where.v < 20) {
                 // Click on menu bar closes cleanly only via Cmd+Q; ignore title clicks
@@ -263,6 +313,17 @@ extern "C" __attribute__((section(".text.entry"))) void _iron_crusade_ppc_start(
         in.keyUp     = kmDown(km, 126) ? 1 : 0;
 
         iron_crusade::stepGame(st, in);
+        for (uint8_t i = 0; i < iron_crusade::kSfxCount; ++i) {
+            if (sfxCd[i] > 0u) --sfxCd[i];
+            if ((st->sfxFlags & (1u << i)) != 0u && sfxCd[i] == 0u && sndHandles[i] != 0u) {
+                uint32_t ch = sndChans[nextSndChan & 3u];
+                ++nextSndChan;
+                if (ch != 0u) {
+                    cfmCall3(api->SndPlay, ch, sndHandles[i], 1u);
+                }
+                sfxCd[i] = iron_crusade::sfxCooldownTicks(i);
+            }
+        }
         iron_crusade::renderGame(st);
 
         cfmCall6(api->CopyBits,
@@ -273,6 +334,9 @@ extern "C" __attribute__((section(".text.entry"))) void _iron_crusade_ppc_start(
                  0u /* srcCopy */, 0u);
     }
 
+    for (uint8_t i = 0; i < iron_crusade::kSfxCount; ++i) {
+        if (sndHandles[i] != 0u) cfmCall1(api->DisposeHandle, sndHandles[i]);
+    }
     cfmCall1(api->DisposePtr, statePtr);
     cfmCall0(api->ExitToShell);
 }
