@@ -8439,5 +8439,337 @@ TEST_F(DesktopOS755Fixture, ExternalAppsExtAppActionLaunchesRawPEF) {
     fs::remove_all(dir, ec);
 }
 
+TEST_F(DesktopOS755Fixture, MultiApplAutoLaunchPrefersVolumeMatchAndSkipsHelpers) {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "classicmac_s41_multi_appl_score";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    // Helper: build a minimal 68k CODE 0 + CODE 1 resource fork wrapped in a valid HFS image
+    auto makeMinimal68kRF = [](uint16_t marker) {
+        ResourceFork rf;
+        std::vector<uint8_t> c0(24, 0);
+        c0[19] = 8; // jump table len
+        c0[23] = 32;
+        std::vector<uint8_t> c1 = {
+            0x00, 0x00, 0x00, 0x00,
+            static_cast<uint8_t>(marker >> 8), static_cast<uint8_t>(marker & 0xFF),
+            0xA9, 0xF4 // _ExitToShell
+        };
+        rf.addResource(fourCC("CODE"), 0, c0);
+        rf.addResource(fourCC("CODE"), 1, c1);
+        return rf.serialize();
+    };
+    auto wr16 = [](std::vector<uint8_t>& b, size_t o, uint16_t v) {
+        b[o] = static_cast<uint8_t>(v >> 8);
+        b[o + 1] = static_cast<uint8_t>(v & 0xFF);
+    };
+    auto wr32 = [&](std::vector<uint8_t>& b, size_t o, uint32_t v) {
+        wr16(b, o, static_cast<uint16_t>(v >> 16));
+        wr16(b, o + 2, static_cast<uint16_t>(v & 0xFFFF));
+    };
+
+    // Build a valid HFS image named "SpaceRocks" containing:
+    //  1. "SpaceRocks Registration" (larger rsrc fork! Must be deprioritized!)
+    //  2. "SpaceRocks Editor"       (must be deprioritized!)
+    //  3. "SpaceRocks"              (matches volume name! Must win auto-launch!)
+    //  4. "SimpleText"              (must be deprioritized!)
+    auto rfReg  = makeMinimal68kRF(0x1111);
+    auto rfEdit = makeMinimal68kRF(0x2222);
+    auto rfMain = makeMinimal68kRF(0x3333);
+    auto rfTxt  = makeMinimal68kRF(0x4444);
+    rfReg.resize(rfReg.size() + 2048, 0); // Make Registration deliberately larger than main app!
+
+    auto buildHFSMulti = [&](const std::string& volName,
+                             const std::vector<std::pair<std::string, std::vector<uint8_t>>>& apps) {
+        constexpr uint32_t kBlkSize = 512;
+        constexpr uint16_t kAlBlSt = 4;
+        std::vector<uint8_t> img(64 * 1024, 0);
+        auto blkOff = [&](uint16_t b) -> size_t { return static_cast<size_t>(kAlBlSt) * 512u + b * kBlkSize; };
+
+        wr16(img, 1024 + 0, 0x4244u);
+        wr16(img, 1024 + 18, 100);
+        wr32(img, 1024 + 20, kBlkSize);
+        wr16(img, 1024 + 28, kAlBlSt);
+        img[1024 + 36] = static_cast<uint8_t>(volName.size());
+        std::memcpy(&img[1024 + 37], volName.data(), volName.size());
+        wr32(img, 1024 + 146, 1024);
+        wr16(img, 1024 + 150, 0);
+        wr16(img, 1024 + 152, 2);
+
+        size_t ct0 = blkOff(0);
+        img[ct0 + 8] = 0x01; // ndHdrNode
+        wr32(img, ct0 + 14 + 10, 1);
+        wr16(img, ct0 + 14 + 18, 512);
+
+        size_t ct1 = blkOff(1);
+        img[ct1 + 8] = 0xFF; // leaf node
+        wr16(img, ct1 + 10, static_cast<uint16_t>(apps.size()));
+
+        uint16_t nextBlk = 4;
+        size_t recPos = ct1 + 14;
+        for (size_t i = 0; i < apps.size(); ++i) {
+            const auto& [name, rsrc] = apps[i];
+            uint16_t blks = static_cast<uint16_t>((rsrc.size() + 511u) / 512u);
+            std::memcpy(&img[blkOff(nextBlk)], rsrc.data(), rsrc.size());
+
+            wr16(img, ct1 + 510 - i * 2, static_cast<uint16_t>(recPos - ct1));
+            img[recPos + 0] = static_cast<uint8_t>(6 + name.size());
+            wr32(img, recPos + 2, 2); // root dir
+            img[recPos + 6] = static_cast<uint8_t>(name.size());
+            std::memcpy(&img[recPos + 7], name.data(), name.size());
+            size_t dp = recPos + 1 + img[recPos];
+            if (dp & 1u) dp++;
+            img[dp + 0] = 2; // CdrFilRec
+            wr32(img, dp + 4, fourCC("APPL"));
+            wr32(img, dp + 8, fourCC("TEST"));
+            wr32(img, dp + 20, static_cast<uint32_t>(10 + i));
+            wr32(img, dp + 36, static_cast<uint32_t>(rsrc.size()));
+            wr16(img, dp + 86, nextBlk);
+            wr16(img, dp + 88, blks);
+            recPos = dp + 102;
+            nextBlk = static_cast<uint16_t>(nextBlk + blks);
+        }
+        return img;
+    };
+
+    auto hfsMulti = buildHFSMulti("SpaceRocks", {
+        {"SpaceRocks Registration", rfReg},
+        {"SpaceRocks Editor", rfEdit},
+        {"SpaceRocks", rfMain},
+        {"SimpleText", rfTxt},
+    });
+    fs::path imgPath = dir / "SpaceRocks.img";
+    {
+        std::FILE* fp = std::fopen(imgPath.string().c_str(), "wb");
+        ASSERT_NE(fp, nullptr);
+        ASSERT_EQ(std::fwrite(hfsMulti.data(), 1, hfsMulti.size(), fp), hfsMulti.size());
+        std::fclose(fp);
+    }
+
+    std::string status;
+    ASSERT_TRUE(desktop.mountExternalFile(imgPath.string(), status, /*autoLaunchApp=*/true));
+    EXPECT_NE(status.find("SpaceRocks"), std::string::npos);
+    EXPECT_EQ(status.find("Registration"), std::string::npos);
+    EXPECT_EQ(status.find("Editor"), std::string::npos);
+    EXPECT_EQ(status.find("SimpleText"), std::string::npos);
+
+    // Sole-APPL disk behavior preserved even if named "MyHelper"
+    auto hfsSole = buildHFSMulti("UtilityDisk", {{"MyHelper", rfTxt}});
+    fs::path solePath = dir / "UtilityDisk.img";
+    {
+        std::FILE* fp = std::fopen(solePath.string().c_str(), "wb");
+        ASSERT_NE(fp, nullptr);
+        ASSERT_EQ(std::fwrite(hfsSole.data(), 1, hfsSole.size(), fp), hfsSole.size());
+        std::fclose(fp);
+    }
+    status.clear();
+    ASSERT_TRUE(desktop.mountExternalFile(solePath.string(), status, /*autoLaunchApp=*/true));
+    EXPECT_NE(status.find("MyHelper"), std::string::npos);
+
+    fs::remove_all(dir, ec);
+}
+
+TEST_F(DesktopOS755Fixture, FinderDesktopDragAndDropMoveLaunchPutAwayTrashAndEject) {
+    desktop.setHiResMode(true);
+    desktop.reset(true);
+
+    // 1. Drag "SimpleText" out of Macintosh HD onto the open Desktop (right of centered FinderHD: x=860, y=220)
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+    int stIdx = -1;
+    for (int i = 0; i < 40; ++i) {
+        std::string nm = desktop.finderItemNameAt(*hd, i);
+        if (nm.empty()) break;
+        if (nm == "SimpleText") { stIdx = i; break; }
+    }
+    ASSERT_GE(stIdx, 0);
+    int cols = std::max(1, (hd->rect.width() - 24) / 92);
+    int ix = hd->rect.left + 32 + (stIdx % cols) * 92;
+    int iy = hd->rect.top + 30 + (stIdx / cols) * 64 + 12 - hd->scrollY;
+    ASSERT_LT(iy, hd->rect.bottom - 20);
+
+    int dropX = std::min(qd.screenWidth() - 120, static_cast<int>(hd->rect.right) + 70);
+    int dropY = 220;
+    desktop.onMouseDown(ix, iy, false, false, false);
+    desktop.onMouseMove(dropX, dropY, true);
+    desktop.onMouseUp(dropX, dropY);
+
+    // Verify "SimpleText" left Macintosh HD and now sits on the Desktop as iconKind == 4
+    bool stillInHD = false;
+    for (int i = 0; i < 40; ++i) {
+        std::string nm = desktop.finderItemNameAt(*hd, i);
+        if (nm.empty()) break;
+        if (nm == "SimpleText") { stillInHD = true; break; }
+    }
+    EXPECT_FALSE(stillInHD);
+
+    auto findDeskIcon = [&](const std::string& label) -> int {
+        const auto& icons = desktop.desktopIcons();
+        for (size_t i = 0; i < icons.size(); ++i) {
+            if (icons[i].label == label) return static_cast<int>(i);
+        }
+        return -1;
+    };
+    int dIdx = findDeskIcon("SimpleText");
+    ASSERT_GE(dIdx, 0);
+    EXPECT_EQ(desktop.desktopIcons()[static_cast<size_t>(dIdx)].iconKind, 4);
+
+    // 2. Reposition the Desktop icon by dragging it to (dropX, 320)
+    int sx = desktop.desktopIcons()[static_cast<size_t>(dIdx)].x + 16;
+    int sy = desktop.desktopIcons()[static_cast<size_t>(dIdx)].y + 16;
+    desktop.onMouseDown(sx, sy, false, false, false);
+    desktop.onMouseMove(dropX, 340, true);
+    desktop.onMouseUp(dropX, 340);
+    dIdx = findDeskIcon("SimpleText");
+    ASSERT_GE(dIdx, 0);
+    EXPECT_GT(desktop.desktopIcons()[static_cast<size_t>(dIdx)].y, 260);
+
+    // 3. Double-click the Desktop "SimpleText" icon -> opens SimpleText window!
+    sx = desktop.desktopIcons()[static_cast<size_t>(dIdx)].x + 16;
+    sy = desktop.desktopIcons()[static_cast<size_t>(dIdx)].y + 16;
+    desktop.onMouseDown(sx, sy, false, false, true);
+    desktop.onMouseUp(sx, sy);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::TeachText);
+
+    // 4. Close SimpleText, select Desktop icon, and press Cmd+Y (Put Away) -> returns to Macintosh HD!
+    desktop.onKeyDown('w', 0x0D, false, true);
+    dIdx = findDeskIcon("SimpleText");
+    ASSERT_GE(dIdx, 0);
+    sx = desktop.desktopIcons()[static_cast<size_t>(dIdx)].x + 16;
+    sy = desktop.desktopIcons()[static_cast<size_t>(dIdx)].y + 16;
+    desktop.onMouseDown(sx, sy, false, false, false);
+    desktop.onMouseUp(sx, sy);
+    desktop.onKeyDown('y', 0x10, false, true);
+    EXPECT_EQ(findDeskIcon("SimpleText"), -1);
+    hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    bool backInHD = false;
+    for (int i = 0; i < 40; ++i) {
+        std::string nm = desktop.finderItemNameAt(*hd, i);
+        if (nm.empty()) break;
+        if (nm == "SimpleText") { backInHD = true; break; }
+    }
+    EXPECT_TRUE(backInHD);
+
+    // 5. Drag "SimpleText" to Desktop again, then drag onto Trash icon -> moved to Trash!
+    int stIdx2 = -1;
+    for (int i = 0; i < 40; ++i) {
+        std::string nm = desktop.finderItemNameAt(*hd, i);
+        if (nm.empty()) break;
+        if (nm == "SimpleText") { stIdx2 = i; break; }
+    }
+    ASSERT_GE(stIdx2, 0);
+    int r2 = stIdx2 / cols;
+    int c2 = stIdx2 % cols;
+    int y2 = hd->rect.top + 30 + r2 * 64 + 12 - hd->scrollY;
+    MacRect vsb = desktop.windowVScrollRect(*hd);
+    for (int s = 0; s < 32 && y2 > hd->rect.bottom - 24; ++s) {
+        int prev = hd->scrollY;
+        desktop.onMouseDown(vsb.left + 8, vsb.bottom - 8, false, false, false);
+        desktop.onMouseUp(vsb.left + 8, vsb.bottom - 8);
+        if (hd->scrollY == prev) break;
+        y2 = hd->rect.top + 30 + r2 * 64 + 12 - hd->scrollY;
+    }
+    int x2 = hd->rect.left + 32 + c2 * 92;
+    desktop.onMouseDown(x2, y2, false, false, false);
+    desktop.onMouseMove(dropX, dropY, true);
+    desktop.onMouseUp(dropX, dropY);
+
+    dIdx = findDeskIcon("SimpleText");
+    ASSERT_GE(dIdx, 0);
+    int trashIdx = findDeskIcon("Trash");
+    ASSERT_GE(trashIdx, 0);
+    int tx = desktop.desktopIcons()[static_cast<size_t>(trashIdx)].x + 16;
+    int ty = desktop.desktopIcons()[static_cast<size_t>(trashIdx)].y + 16;
+    sx = desktop.desktopIcons()[static_cast<size_t>(dIdx)].x + 16;
+    sy = desktop.desktopIcons()[static_cast<size_t>(dIdx)].y + 16;
+    desktop.onMouseDown(sx, sy, false, false, false);
+    desktop.onMouseMove(tx, ty, true);
+    desktop.onMouseUp(tx, ty);
+    EXPECT_EQ(findDeskIcon("SimpleText"), -1);
+    EXPECT_GE(desktop.trashItemCount(), 1u);
+
+    // 6. Mount a disk volume, drag its file onto Macintosh HD icon (copies!), then drag volume onto Trash (ejects!)
+    namespace fs = std::filesystem;
+    fs::path tmpDir = fs::temp_directory_path() / "classicmac_s41_dnd_vol";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+    {
+        std::vector<uint8_t> disk(64 * 1024, 0);
+        auto wr16 = [&](size_t o, uint16_t v) { disk[o] = v >> 8; disk[o + 1] = v & 0xFF; };
+        auto wr32 = [&](size_t o, uint32_t v) { wr16(o, v >> 16); wr16(o + 2, v & 0xFFFF); };
+        wr16(1024, 0x4244u); wr16(1024 + 18, 100); wr32(1024 + 20, 512); wr16(1024 + 28, 4);
+        disk[1024 + 36] = 7; std::memcpy(&disk[1024 + 37], "DropDsk", 7);
+        wr32(1024 + 146, 1024); wr16(1024 + 150, 0); wr16(1024 + 152, 2);
+        disk[2048 + 8] = 1; wr32(2048 + 14 + 10, 1); wr16(2048 + 14 + 18, 512);
+        size_t ct1 = 2560;
+        disk[ct1 + 8] = 0xFF; wr16(ct1 + 10, 1);
+        size_t r0 = ct1 + 14;
+        std::string fn = "Notes.txt";
+        disk[r0] = static_cast<uint8_t>(6 + fn.size()); wr32(r0 + 2, 2);
+        disk[r0 + 6] = static_cast<uint8_t>(fn.size());
+        std::memcpy(&disk[r0 + 7], fn.data(), fn.size());
+        size_t dp = r0 + 1 + disk[r0]; if (dp & 1u) dp++;
+        disk[dp] = 2; wr32(dp + 4, fourCC("TEXT")); wr32(dp + 8, fourCC("ttxt"));
+        wr32(dp + 20, 10); wr32(dp + 26, 5); wr16(dp + 74, 4); wr16(dp + 76, 1);
+        std::memcpy(&disk[4096], "hello", 5);
+        wr16(ct1 + 510, 14);
+        std::FILE* fp = std::fopen((tmpDir / "DropDsk.img").string().c_str(), "wb");
+        ASSERT_NE(fp, nullptr);
+        ASSERT_EQ(std::fwrite(disk.data(), 1, disk.size(), fp), disk.size());
+        std::fclose(fp);
+    }
+    std::string stMsg;
+    ASSERT_TRUE(desktop.mountExternalFile((tmpDir / "DropDsk.img").string(), stMsg, false));
+    ASSERT_EQ(desktop.mountedVolumes().size(), 1u);
+    const DeskWindow* vw = desktop.activeWindow();
+    ASSERT_NE(vw, nullptr);
+    ASSERT_EQ(vw->kind, DeskWinKind::FinderVolume);
+
+    int hdIconIdx = findDeskIcon("Macintosh HD");
+    ASSERT_GE(hdIconIdx, 0);
+    int hdx = desktop.desktopIcons()[static_cast<size_t>(hdIconIdx)].x + 16;
+    int hdy = desktop.desktopIcons()[static_cast<size_t>(hdIconIdx)].y + 16;
+    desktop.onMouseDown(vw->rect.left + 32, vw->rect.top + 42, false, false, false);
+    desktop.onMouseMove(hdx, hdy, true);
+    desktop.onMouseUp(hdx, hdy);
+
+    // Original stays on volume, copy appears on Macintosh HD!
+    EXPECT_EQ(desktop.mountedVolumes()[0].files.size(), 1u);
+    // Re-focus HD and check "Notes.txt" exists
+    desktop.onMouseDown(hdx, hdy, false, false, true);
+    desktop.onMouseUp(hdx, hdy);
+    const DeskWindow* hdAfter = desktop.activeWindow();
+    ASSERT_NE(hdAfter, nullptr);
+    bool copiedToHD = false;
+    for (int i = 0; i < 60; ++i) {
+        std::string nm = desktop.finderItemNameAt(*hdAfter, i);
+        if (nm.empty()) break;
+        if (nm == "Notes.txt") { copiedToHD = true; break; }
+    }
+    EXPECT_TRUE(copiedToHD);
+
+    // Drag mounted volume Desktop icon onto Trash -> ejects volume!
+    int volIconIdx = findDeskIcon("DropDsk");
+    ASSERT_GE(volIconIdx, 0);
+    int vx = desktop.desktopIcons()[static_cast<size_t>(volIconIdx)].x + 16;
+    int vy = desktop.desktopIcons()[static_cast<size_t>(volIconIdx)].y + 16;
+    trashIdx = findDeskIcon("Trash");
+    ASSERT_GE(trashIdx, 0);
+    tx = desktop.desktopIcons()[static_cast<size_t>(trashIdx)].x + 16;
+    ty = desktop.desktopIcons()[static_cast<size_t>(trashIdx)].y + 16;
+    desktop.onMouseDown(vx, vy, false, false, false);
+    desktop.onMouseMove(tx, ty, true);
+    desktop.onMouseUp(tx, ty);
+    EXPECT_TRUE(desktop.mountedVolumes().empty());
+
+    fs::remove_all(tmpDir, ec);
+}
+
 } // namespace
 } // namespace mac

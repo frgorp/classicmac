@@ -237,14 +237,38 @@ struct DeskWindow {
     int scrollX = 0;      // Horizontal scroll offset (px) for resizable Finder/document windows
 };
 
+struct HDItem {
+    std::string name;
+    int iconType = 0; // 0=App, 1=Paint, 2=Doc, 3=68kApp, 4=DA, 5=Folder
+    std::string actionId;
+    uint32_t fileType = 0;
+    uint32_t creator = 0;
+    uint32_t sizeBytes = 0;
+    bool isFolder = false;
+    bool isAlias = false;
+    bool userCreated = false; // New Folder / Duplicate / Make Alias (renamable)
+    int folderId = 0;         // > 0 for user folders (key into folderContents_)
+    std::string clippingText; // Text Clippings filed inside user folders
+    std::string aliasTargetName{};
+    std::string aliasTargetActionId{};
+    int aliasTargetVolIdx = -1;
+    std::string aliasTargetVolFile{};
+    bool hasCopiedFile = false;
+    MacFileRecord copiedFile{};
+};
+
 struct DesktopIcon {
     std::string label;
     int x = 0;
     int y = 0;
-    int iconKind = 0; // 0=HD, 1=Trash, 2=Floppy/Mounted Volume, 3=Desktop Text Clipping
+    int iconKind = 0; // 0=HD, 1=Trash, 2=Floppy/Mounted Volume, 3=Desktop Text Clipping, 4=Desktop Finder Item
     int volumeIndex = -1;
     int clippingId = -1;
     bool selected = false;
+    HDItem finderItem{};
+    int origFolderId = 0; // 0=Macintosh HD, >0=user folderId, -2=copied from mounted volume
+    int origVolIdx = -1;
+    std::string origWhere = "Macintosh HD";
 };
 
 enum class PaintTool {
@@ -1235,23 +1259,7 @@ private:
     std::vector<MountedVolume> mountedVolumes_;
 
     // Built-in HD items
-    struct HDItem {
-        std::string name;
-        int iconType = 0; // 0=App, 1=Paint, 2=Doc, 3=68kApp, 4=DA, 5=Folder
-        std::string actionId;
-        uint32_t fileType = 0;
-        uint32_t creator = 0;
-        uint32_t sizeBytes = 0;
-        bool isFolder = false;
-        bool isAlias = false;
-        bool userCreated = false; // New Folder / Duplicate / Make Alias (renamable)
-        int folderId = 0;         // > 0 for user folders (key into folderContents_)
-        std::string clippingText; // Text Clippings filed inside user folders
-        std::string aliasTargetName{};
-        std::string aliasTargetActionId{};
-        int aliasTargetVolIdx = -1;
-        std::string aliasTargetVolFile{};
-    };
+    using HDItem = ::mac::HDItem;
     std::vector<HDItem> hdItems_;
 
     // Expanded subfolder keys in Finder List View (e.g. "V:0:DinoPark", "HD:untitled folder")
@@ -2100,6 +2108,15 @@ private:
     void confirmEmptyTrash();
     bool moveFinderItemToTrash(DeskWindow& w, int itemIdx);
     bool isPointOverTrash(int x, int y) const;
+    bool isPointOverHDIcon(int x, int y) const;
+    MacPoint clampDesktopDropPos(int x, int y) const;
+    HDItem makeHDItemFromVolumeFile(const MacFileRecord& f) const;
+    void placeItemOnDesktop(HDItem item, int x, int y, int origFolderId, const std::string& origWhere,
+                            int origVolIdx = -1);
+    bool moveDesktopItemToTrash(int iconIdx);
+    bool moveDesktopItemToHD(int iconIdx, int destFolderId);
+    bool copyVolumeFileToHD(int volIdx, int fileIdx, int destFolderId = 0);
+    bool putAwaySelectedDesktopIcon();
     void openFindResult(int resIdx);
     void openSelectedInFinderOrDesktop();
     void setFinderWindowsVisible(bool visible);

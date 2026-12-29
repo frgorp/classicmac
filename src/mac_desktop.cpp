@@ -1947,6 +1947,34 @@ bool MacDesktop::mountExternalFile(const std::string& path, std::string& statusM
             else if (archPref_ == ArchPref::Auto && hasPPC) score += 200;
 
             std::string low = toLowerCopy(f.name);
+            auto leafOf = [](const std::string& p) -> std::string {
+                size_t sl = p.find_last_of("/:");
+                return (sl == std::string::npos) ? p : p.substr(sl + 1);
+            };
+            auto normAlnum = [](const std::string& s) -> std::string {
+                std::string out;
+                out.reserve(s.size());
+                for (unsigned char ch : s) {
+                    if (std::isalnum(ch)) out.push_back(static_cast<char>(std::tolower(ch)));
+                }
+                return out;
+            };
+            auto stripKnownExt = [](const std::string& s) -> std::string {
+                static const char* const kExts[] = {
+                    ".sit.bin", ".img.bin", ".dsk.img", ".sit.hqx",
+                    ".sit", ".hqx", ".sea", ".bin", ".img", ".dsk",
+                    ".hfv", ".dc42", ".moof", ".image", ".pef", ".elf", ".rsrc"
+                };
+                std::string ls = toLowerCopy(s);
+                for (const char* ext : kExts) {
+                    size_t el = std::strlen(ext);
+                    if (ls.size() > el && ls.compare(ls.size() - el, el, ext) == 0) {
+                        return s.substr(0, s.size() - el);
+                    }
+                }
+                return s;
+            };
+            std::string leafLow = toLowerCopy(leafOf(f.name));
             if (low.find("system folder/") != std::string::npos ||
                 low.find("system folder:") != std::string::npos) {
                 score -= 900;
@@ -1958,9 +1986,23 @@ bool MacDesktop::mountExternalFile(const std::string& path, std::string& statusM
             if (low.find("read me") != std::string::npos || low.find("readme") != std::string::npos ||
                 low.find("helper") != std::string::npos || low.find("installer") != std::string::npos ||
                 low.find("uninstaller") != std::string::npos || low.find("updater") != std::string::npos ||
-                low.find("setup") != std::string::npos || low.find("register") != std::string::npos ||
-                low.find("manual") != std::string::npos) {
+                low.find("setup") != std::string::npos || low.find("registration") != std::string::npos ||
+                low.find("register") != std::string::npos || low.find("editor") != std::string::npos ||
+                low.find("manual") != std::string::npos || low.find("help") != std::string::npos ||
+                low.find("patch") != std::string::npos || low.find("simpletext") != std::string::npos ||
+                low.find("teach") != std::string::npos) {
                 score -= 600;
+            }
+            std::string volKey = normAlnum(stripKnownExt(mv.name));
+            std::string appKey = normAlnum(leafLow);
+            if (!volKey.empty() && !appKey.empty()) {
+                if (appKey == volKey) {
+                    score += 800;
+                } else if (appKey.size() >= 4 && volKey.size() >= 4 &&
+                           (appKey.find(volKey) != std::string::npos ||
+                            volKey.find(appKey) != std::string::npos)) {
+                    score += 500;
+                }
             }
             uint64_t totalSz = static_cast<uint64_t>(f.dataFork.size()) + static_cast<uint64_t>(f.resourceFork.size());
             if (!bestApp || score > bestScore || (score == bestScore && totalSz > bestSize)) {
@@ -3858,24 +3900,58 @@ void MacDesktop::renderContextMenu() {
 
 void MacDesktop::renderDesktopIcons() {
     qd_.state().txFont = FONT_GENEVA;
-    bool trashHover = (dragFinderActive_ || (dragIconIdx_ >= 0 && dragIconIdx_ < static_cast<int>(desktopIcons_.size()) &&
-                       (desktopIcons_[dragIconIdx_].iconKind == 2 || desktopIcons_[dragIconIdx_].iconKind == 3))) &&
-                      isPointOverTrash(mousePos_.h, mousePos_.v);
+    bool draggingDesktopMovable = (dragIconIdx_ >= 0 && dragIconIdx_ < static_cast<int>(desktopIcons_.size()) &&
+                                   (desktopIcons_[dragIconIdx_].iconKind == 2 ||
+                                    desktopIcons_[dragIconIdx_].iconKind == 3 ||
+                                    desktopIcons_[dragIconIdx_].iconKind == 4));
+    bool draggingAnyItem = dragFinderActive_ || folderDragActive_ || draggingDesktopMovable;
+    bool trashHover = draggingAnyItem && isPointOverTrash(mousePos_.h, mousePos_.v);
+    bool hdHover = (folderDragActive_ ||
+                    (dragFinderActive_ && dragFinderWinId_ >= 0 && [&]() {
+                        const auto* sw = findWindowById(dragFinderWinId_);
+                        return sw && sw->kind == DeskWinKind::FinderVolume;
+                    }()) ||
+                    (dragIconIdx_ >= 0 && dragIconIdx_ < static_cast<int>(desktopIcons_.size()) &&
+                     (desktopIcons_[dragIconIdx_].iconKind == 3 ||
+                      desktopIcons_[dragIconIdx_].iconKind == 4))) &&
+                   isPointOverHDIcon(mousePos_.h, mousePos_.v);
     for (size_t i = 0; i < desktopIcons_.size(); ++i) {
         const auto& ic = desktopIcons_[i];
+        bool isHD = (ic.iconKind == 0);
         bool isTrash = (ic.iconKind == 1);
         bool isClip = (ic.iconKind == 3);
+        bool isFinderDesk = (ic.iconKind == 4);
         bool fullTrash = isTrash && !trashItems_.empty();
-        bool hi = ic.selected || (isTrash && trashHover);
+        bool folderDropHover = isFinderDesk && ic.finderItem.folderId > 0 &&
+                               draggingAnyItem && dragIconIdx_ != static_cast<int>(i) &&
+                               mousePos_.h >= ic.x - 10 && mousePos_.h <= ic.x + 42 &&
+                               mousePos_.v >= ic.y && mousePos_.v <= ic.y + 46;
+        bool hi = ic.selected || (isTrash && trashHover) || (isHD && hdHover) || folderDropHover;
         uint8_t lbl = itemLabel(metaKeyForDesktopIcon(static_cast<int>(i)));
 
-        const char* const* art = (ic.iconKind == 0) ? colorArtHardDisk()
-                               : (isTrash ? (fullTrash ? colorArtTrashFull() : colorArtTrash())
-                                          : (isClip ? colorArtTextClipping() : colorArtFloppy()));
-        const Icon32& bmp = (ic.iconKind == 0) ? iconHardDisk()
-                          : (isTrash ? (fullTrash ? iconTrashFull() : iconTrash())
-                                     : (isClip ? iconTextClipping() : iconFloppy()));
-        drawTintedColorIcon32(qd_, art, bmp, ic.x, ic.y, hi, lbl);
+        const char* const* art = nullptr;
+        const Icon32* bmpPtr = nullptr;
+        if (isFinderDesk) {
+            int itype = ic.finderItem.isFolder ? 5 : ic.finderItem.iconType;
+            art = (itype == 5) ? colorArtFolder()
+                : (itype == 1) ? colorArtPaintApp()
+                : (itype == 2) ? colorArtDocument()
+                : (itype == 3) ? colorArt68kChip()
+                               : colorArtAppDiamond();
+            bmpPtr = (itype == 5) ? &iconFolder()
+                   : (itype == 1) ? &iconPaintApp()
+                   : (itype == 2) ? &iconDocument()
+                   : (itype == 3) ? &icon68kChip()
+                                  : &iconAppDiamond();
+        } else {
+            art = isHD ? colorArtHardDisk()
+                : (isTrash ? (fullTrash ? colorArtTrashFull() : colorArtTrash())
+                           : (isClip ? colorArtTextClipping() : colorArtFloppy()));
+            bmpPtr = isHD ? &iconHardDisk()
+                   : (isTrash ? (fullTrash ? &iconTrashFull() : &iconTrash())
+                              : (isClip ? &iconTextClipping() : &iconFloppy()));
+        }
+        drawTintedColorIcon32(qd_, art, *bmpPtr, ic.x, ic.y, hi, lbl);
 
         int lw = BitmapFonts::stringWidth(FONT_GENEVA, ic.label);
         int lx = ic.x + 16 - lw / 2;
@@ -5665,7 +5741,7 @@ void MacDesktop::renderGetInfo(const DeskWindow& w) {
     bool locked = itemLocked(t.metaKey);
 
     // Top header: 32x32 icon + bold Chicago item name
-    if (t.isDesktopIcon) {
+    if (t.isDesktopIcon && t.desktopIconKind != 4) {
         const char* const* art = (t.desktopIconKind == 0) ? colorArtHardDisk()
                                : (t.desktopIconKind == 1 ? (trashItems_.empty() ? colorArtTrash() : colorArtTrashFull())
                                                          : (t.desktopIconKind == 3 ? colorArtTextClipping() : colorArtFloppy()));
@@ -6290,7 +6366,7 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
         } else if (itemIdx == 17) {
             openPrintDialog();
         } else if (itemIdx == 18) {
-            putAwaySelectedTrash();
+            if (!putAwaySelectedDesktopIcon()) putAwaySelectedTrash();
         } else if (itemIdx == 0) {
             textDocTitle_ = "Untitled";
             textDoc_.clear();
@@ -6602,6 +6678,17 @@ void MacDesktop::launchHDItem(const HDItem& item) {
             showToast(status.empty() ? ("Could not launch " + item.name) : status);
         }
         recordRecentApp({item.name, "hd", item.actionId, -1, -1, -1});
+    } else if (item.actionId == "volcopy" && item.hasCopiedFile) {
+        launchVolumeFile(item.copiedFile, nullptr);
+    } else if (item.actionId.rfind("clipping:", 0) == 0) {
+        textDocTitle_ = item.name;
+        textDoc_ = item.clippingText;
+        textDocHostPath_.clear();
+        textDocVolumeIdx_ = -1;
+        textCursor_ = textSelAnchor_ = 0;
+        openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - " + item.name, defaultRectForKind(DeskWinKind::TeachText));
+    } else if (item.isFolder && item.folderId > 0) {
+        openUserFolderById(item.folderId, item.name);
     }
 }
 
@@ -7039,6 +7126,14 @@ void MacDesktop::onRightClick(int x, int y) {
             }
             contextMenu_.items.push_back({"Open Volume", "open_vol", true, false});
             contextMenu_.items.push_back({"Eject", "eject_vol", true, false});
+        } else if (hitIcon >= 0 && desktopIcons_[hitIcon].iconKind == 4) {
+            for (auto& ic : desktopIcons_) ic.selected = false;
+            desktopIcons_[hitIcon].selected = true;
+            contextMenu_.targetFileIdx = hitIcon;
+            contextMenu_.items.push_back({"Open", "open_desk_item", true, false});
+            contextMenu_.items.push_back({"Put Away", "put_away_desk", true, true});
+            contextMenu_.items.push_back({"Move to Trash", "trash_desk_item", true, true});
+            contextMenu_.items.push_back({"Get Info", "get_info_desktop", true, false});
         } else {
             bool hiDesktop = (qd_.screenWidth() > static_cast<int>(SCREEN_WIDTH) ||
                               qd_.screenHeight() > static_cast<int>(SCREEN_HEIGHT));
@@ -7205,6 +7300,21 @@ void MacDesktop::executeContextMenuAction(const ContextMenuItem& item) {
         }
     } else if (item.action == "eject_vol") {
         ejectVolume(vIdx);
+    } else if (item.action == "open_desk_item") {
+        if (contextMenu_.targetFileIdx >= 0 &&
+            contextMenu_.targetFileIdx < static_cast<int>(desktopIcons_.size()) &&
+            desktopIcons_[static_cast<size_t>(contextMenu_.targetFileIdx)].iconKind == 4) {
+            launchHDItem(desktopIcons_[static_cast<size_t>(contextMenu_.targetFileIdx)].finderItem);
+        }
+    } else if (item.action == "put_away_desk") {
+        if (contextMenu_.targetFileIdx >= 0 &&
+            contextMenu_.targetFileIdx < static_cast<int>(desktopIcons_.size())) {
+            for (auto& ic : desktopIcons_) ic.selected = false;
+            desktopIcons_[static_cast<size_t>(contextMenu_.targetFileIdx)].selected = true;
+            putAwaySelectedDesktopIcon();
+        }
+    } else if (item.action == "trash_desk_item") {
+        moveDesktopItemToTrash(contextMenu_.targetFileIdx);
     } else if (item.action == "extract_host") {
         if (onRequestExtractArchive) onRequestExtractArchive();
     } else if (item.action == "mount_host_dir") {
@@ -7797,6 +7907,14 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
                     }
                     openOrFocusWindow(DeskWinKind::FinderVolume, ic.label,
                                       defaultRectForKind(DeskWinKind::FinderVolume), ic.volumeIndex);
+                } else if (ic.iconKind == 4) {
+                    if (ic.finderItem.isFolder && ic.finderItem.folderId > 0) {
+                        openUserFolderById(ic.finderItem.folderId, ic.finderItem.name);
+                    } else if (ic.finderItem.isFolder && ic.finderItem.actionId.empty()) {
+                        showToast("Folder '" + ic.finderItem.name + "' is empty.");
+                    } else {
+                        launchHDItem(ic.finderItem);
+                    }
                 } else if (ic.iconKind == 3 && ic.clippingId > 0) {
                     if (const auto* clip = findDesktopClipping(ic.clippingId)) {
                         DeskWindow* existing = nullptr;
@@ -8309,34 +8427,114 @@ void MacDesktop::onMouseUp(int x, int y) {
     }
 
     if (dragFinderActive_ && dragFinderWinId_ >= 0 && dragFinderItemIdx_ >= 0) {
-        // Drop onto an open user folder window, or onto a closed user folder icon in Macintosh HD
-        bool filed = false;
-        if (auto* src = findWindowById(dragFinderWinId_); src && src->kind == DeskWinKind::FinderHD) {
-            const DeskWindow* target = nullptr;
-            for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
-                const auto& cw = windows_[static_cast<size_t>(i)];
-                MacRect full = {static_cast<int16_t>(cw.rect.top - 19), cw.rect.left, cw.rect.bottom, cw.rect.right};
-                if (cw.visible && !cw.shaded && full.contains(x, y)) { target = &cw; break; }
+        auto* src = findWindowById(dragFinderWinId_);
+        const DeskWindow* target = nullptr;
+        for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+            const auto& cw = windows_[static_cast<size_t>(i)];
+            MacRect full = {static_cast<int16_t>(cw.rect.top - 19), cw.rect.left, cw.rect.bottom, cw.rect.right};
+            if (cw.visible && !cw.shaded && full.contains(x, y)) { target = &cw; break; }
+        }
+        bool overTrash = isPointOverTrash(x, y);
+        bool overHDIcon = isPointOverHDIcon(x, y);
+        bool handled = false;
+        if (overTrash && src) {
+            if (selectedFinderItemCount(*src) > 1 && isFinderItemSelected(*src, dragFinderItemIdx_)) {
+                moveSelectedFinderItemsToTrash(*src);
+            } else {
+                moveFinderItemToTrash(*src, dragFinderItemIdx_);
             }
+            handled = true;
+        } else if (src && src->kind == DeskWinKind::FinderHD) {
             if (target && target->kind == DeskWinKind::FinderFolder) {
-                filed = moveHDItemIntoFolder(dragFinderItemIdx_, target->volumeIndex);
+                handled = moveHDItemIntoFolder(dragFinderItemIdx_, target->volumeIndex);
             } else if (target && target->kind == DeskWinKind::FinderHD && target->id == src->id) {
                 int hit = hitTestFinderItem(*src, x - src->rect.left, y - src->rect.top);
                 if (hit >= 0 && hit != dragFinderItemIdx_ && hit < static_cast<int>(hdItems_.size()) &&
                     hdItems_[static_cast<size_t>(hit)].folderId > 0) {
-                    filed = moveHDItemIntoFolder(dragFinderItemIdx_, hdItems_[static_cast<size_t>(hit)].folderId);
+                    handled = moveHDItemIntoFolder(dragFinderItemIdx_, hdItems_[static_cast<size_t>(hit)].folderId);
+                }
+            } else if (!target) {
+                for (size_t di = 0; di < desktopIcons_.size(); ++di) {
+                    const auto& dic = desktopIcons_[di];
+                    MacRect ir = {static_cast<int16_t>(dic.y), static_cast<int16_t>(dic.x - 10),
+                                  static_cast<int16_t>(dic.y + 46), static_cast<int16_t>(dic.x + 42)};
+                    if (dic.iconKind == 4 && dic.finderItem.folderId > 0 && ir.contains(x, y)) {
+                        handled = moveHDItemIntoFolder(dragFinderItemIdx_, dic.finderItem.folderId);
+                        break;
+                    }
+                }
+                if (!handled && !overHDIcon) {
+                    std::vector<int> indices;
+                    if (selectedFinderItemCount(*src) > 1 && isFinderItemSelected(*src, dragFinderItemIdx_)) {
+                        for (int idx = static_cast<int>(hdItems_.size()) - 1; idx >= 0; --idx) {
+                            if (isFinderItemSelected(*src, idx)) indices.push_back(idx);
+                        }
+                    } else if (dragFinderItemIdx_ >= 0 && dragFinderItemIdx_ < static_cast<int>(hdItems_.size())) {
+                        indices.push_back(dragFinderItemIdx_);
+                    }
+                    std::sort(indices.begin(), indices.end(), std::greater<int>());
+                    int placed = 0;
+                    for (int idx : indices) {
+                        const auto& checkIt = hdItems_[static_cast<size_t>(idx)];
+                        if (protectSystemFolder_ && (checkIt.name == "System Folder" || checkIt.actionId == "sysfolder")) {
+                            showToast("The item 'System Folder' is protected by General Controls.");
+                            if (onBeep) onBeep();
+                            continue;
+                        }
+                        if (protectAppsFolder_ && (checkIt.name == "Applications" || checkIt.name == "Applications Folder")) {
+                            showToast("The item '" + checkIt.name + "' is protected by General Controls.");
+                            if (onBeep) onBeep();
+                            continue;
+                        }
+                        HDItem moved = hdItems_[static_cast<size_t>(idx)];
+                        hdItems_.erase(hdItems_.begin() + idx);
+                        placeItemOnDesktop(std::move(moved), x - 16 + placed * 20, y - 16 + placed * 14,
+                                           0, "Macintosh HD", -1);
+                        placed++;
+                    }
+                    if (placed > 0) {
+                        src->selectedItem = -1;
+                        src->selectedItems.clear();
+                        src->selectedAll = false;
+                        showToast(placed == 1 ? "Moved item to Desktop." : ("Moved " + std::to_string(placed) + " items to Desktop."));
+                        handled = true;
+                    }
+                }
+            }
+        } else if (src && src->kind == DeskWinKind::FinderVolume &&
+                   src->volumeIndex >= 0 && src->volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+            if (overHDIcon) {
+                handled = copyVolumeFileToHD(src->volumeIndex, dragFinderItemIdx_, 0);
+            } else if (target && target->kind == DeskWinKind::FinderHD) {
+                int hit = hitTestFinderItem(*target, x - target->rect.left, y - target->rect.top);
+                int dest = (hit >= 0 && hit < static_cast<int>(hdItems_.size()) && hdItems_[static_cast<size_t>(hit)].folderId > 0)
+                               ? hdItems_[static_cast<size_t>(hit)].folderId : 0;
+                handled = copyVolumeFileToHD(src->volumeIndex, dragFinderItemIdx_, dest);
+            } else if (target && target->kind == DeskWinKind::FinderFolder) {
+                handled = copyVolumeFileToHD(src->volumeIndex, dragFinderItemIdx_, target->volumeIndex);
+            } else if (!target) {
+                for (size_t di = 0; di < desktopIcons_.size(); ++di) {
+                    const auto& dic = desktopIcons_[di];
+                    MacRect ir = {static_cast<int16_t>(dic.y), static_cast<int16_t>(dic.x - 10),
+                                  static_cast<int16_t>(dic.y + 46), static_cast<int16_t>(dic.x + 42)};
+                    if (dic.iconKind == 4 && dic.finderItem.folderId > 0 && ir.contains(x, y)) {
+                        handled = copyVolumeFileToHD(src->volumeIndex, dragFinderItemIdx_, dic.finderItem.folderId);
+                        break;
+                    }
+                }
+                if (!handled) {
+                    const auto& mv = mountedVolumes_[static_cast<size_t>(src->volumeIndex)];
+                    if (dragFinderItemIdx_ >= 0 && dragFinderItemIdx_ < static_cast<int>(mv.files.size())) {
+                        HDItem copied = makeHDItemFromVolumeFile(mv.files[static_cast<size_t>(dragFinderItemIdx_)]);
+                        std::string nm = copied.name;
+                        placeItemOnDesktop(std::move(copied), x - 16, y - 16, -2, mv.name, src->volumeIndex);
+                        showToast("Copied '" + nm + "' to Desktop.");
+                        handled = true;
+                    }
                 }
             }
         }
-        if (!filed && isPointOverTrash(x, y)) {
-            if (auto* w = findWindowById(dragFinderWinId_)) {
-                if (selectedFinderItemCount(*w) > 1 && isFinderItemSelected(*w, dragFinderItemIdx_)) {
-                    moveSelectedFinderItemsToTrash(*w);
-                } else {
-                    moveFinderItemToTrash(*w, dragFinderItemIdx_);
-                }
-            }
-        }
+        (void)handled;
         dragFinderWinId_ = -1;
         dragFinderItemIdx_ = -1;
         dragFinderActive_ = false;
@@ -8347,11 +8545,15 @@ void MacDesktop::onMouseUp(int x, int y) {
         dragFinderActive_ = false;
     }
 
-    // Nested user folder item drag: drop into Trash, Macintosh HD, another folder, or a folder icon
+    // Nested user folder item drag: drop into Trash, Macintosh HD, another folder, folder icon, or Desktop
     if (folderDragWin_ >= 0) {
         if (folderDragActive_) {
             int srcFid = -1;
-            if (auto* sw = findWindowById(folderDragWin_)) srcFid = sw->volumeIndex;
+            std::string srcFolderTitle = "Folder";
+            if (auto* sw = findWindowById(folderDragWin_)) {
+                srcFid = sw->volumeIndex;
+                srcFolderTitle = sw->title;
+            }
             if (srcFid > 0) {
                 const DeskWindow* target = nullptr;
                 for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
@@ -8361,6 +8563,8 @@ void MacDesktop::onMouseUp(int x, int y) {
                 }
                 if (isPointOverTrash(x, y)) {
                     moveFolderItemToTrash(srcFid, folderDragIdx_);
+                } else if (isPointOverHDIcon(x, y)) {
+                    moveFolderItemOut(srcFid, folderDragIdx_, 0);
                 } else if (target && target->kind == DeskWinKind::FinderHD) {
                     int hit = hitTestFinderItem(*target, x - target->rect.left, y - target->rect.top);
                     int dest = (hit >= 0 && hit < static_cast<int>(hdItems_.size()) && hdItems_[static_cast<size_t>(hit)].folderId > 0)
@@ -8374,6 +8578,15 @@ void MacDesktop::onMouseUp(int x, int y) {
                     if (items && hit >= 0 && hit != folderDragIdx_ && hit < static_cast<int>(items->size()) &&
                         (*items)[static_cast<size_t>(hit)].folderId > 0) {
                         moveFolderItemOut(srcFid, folderDragIdx_, (*items)[static_cast<size_t>(hit)].folderId);
+                    }
+                } else if (!target) {
+                    auto* items = folderItems(srcFid);
+                    if (items && folderDragIdx_ >= 0 && folderDragIdx_ < static_cast<int>(items->size())) {
+                        HDItem moved = (*items)[static_cast<size_t>(folderDragIdx_)];
+                        items->erase(items->begin() + folderDragIdx_);
+                        std::string nm = moved.name;
+                        placeItemOnDesktop(std::move(moved), x - 16, y - 16, srcFid, srcFolderTitle, -1);
+                        showToast("Moved '" + nm + "' to Desktop.");
                     }
                 }
             }
@@ -8457,6 +8670,46 @@ void MacDesktop::onMouseUp(int x, int y) {
                         [clipId](const DesktopClipping& c) { return c.id == clipId; }), desktopClippings_.end());
                     desktopIcons_.erase(desktopIcons_.begin() + dragIconIdx_);
                     showToast("Moved '" + clipName + "' to Trash.");
+                }
+                dragIconIdx_ = -1;
+                dragIconOutlineActive_ = false;
+                needRedraw = true;
+            } else if (desktopIcons_[dragIconIdx_].iconKind == 4) {
+                const DeskWindow* target = nullptr;
+                for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+                    const auto& cw = windows_[static_cast<size_t>(i)];
+                    MacRect full = {static_cast<int16_t>(cw.rect.top - 19), cw.rect.left, cw.rect.bottom, cw.rect.right};
+                    if (cw.visible && !cw.shaded && full.contains(x, y)) { target = &cw; break; }
+                }
+                bool consumed = false;
+                if (isPointOverTrash(x, y)) {
+                    consumed = moveDesktopItemToTrash(dragIconIdx_);
+                } else if (isPointOverHDIcon(x, y)) {
+                    consumed = moveDesktopItemToHD(dragIconIdx_, 0);
+                } else if (target && target->kind == DeskWinKind::FinderHD) {
+                    int hit = hitTestFinderItem(*target, x - target->rect.left, y - target->rect.top);
+                    int dest = (hit >= 0 && hit < static_cast<int>(hdItems_.size()) &&
+                                hdItems_[static_cast<size_t>(hit)].folderId > 0)
+                                   ? hdItems_[static_cast<size_t>(hit)].folderId : 0;
+                    consumed = moveDesktopItemToHD(dragIconIdx_, dest);
+                } else if (target && target->kind == DeskWinKind::FinderFolder) {
+                    consumed = moveDesktopItemToHD(dragIconIdx_, target->volumeIndex);
+                } else if (!target) {
+                    for (size_t di = 0; di < desktopIcons_.size(); ++di) {
+                        if (static_cast<int>(di) == dragIconIdx_) continue;
+                        const auto& dic = desktopIcons_[di];
+                        MacRect ir = {static_cast<int16_t>(dic.y), static_cast<int16_t>(dic.x - 10),
+                                      static_cast<int16_t>(dic.y + 46), static_cast<int16_t>(dic.x + 42)};
+                        if (dic.iconKind == 4 && dic.finderItem.folderId > 0 && ir.contains(x, y)) {
+                            consumed = moveDesktopItemToHD(dragIconIdx_, dic.finderItem.folderId);
+                            break;
+                        }
+                    }
+                }
+                if (!consumed) {
+                    MacPoint p = clampDesktopDropPos(dragIconOutlineX_, dragIconOutlineY_);
+                    desktopIcons_[dragIconIdx_].x = p.h;
+                    desktopIcons_[dragIconIdx_].y = p.v;
                 }
                 dragIconIdx_ = -1;
                 dragIconOutlineActive_ = false;
@@ -8689,7 +8942,7 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         }
     }
     if (cmd && (ascii == 'y' || ascii == 'Y')) {
-        putAwaySelectedTrash();
+        if (!putAwaySelectedDesktopIcon()) putAwaySelectedTrash();
         render();
         return;
     }
@@ -11057,6 +11310,17 @@ bool MacDesktop::openGetInfoForSelection() {
                     if (const auto* cl = findDesktopClipping(ic.clippingId)) {
                         t.dataBytes = static_cast<uint32_t>(cl->text.size());
                     }
+                } else if (ic.iconKind == 4) {
+                    const auto& fi = ic.finderItem;
+                    t.isFolder = fi.isFolder;
+                    t.iconType = fi.isFolder ? 5 : fi.iconType;
+                    t.kind = fi.isFolder ? "folder"
+                           : (fi.actionId.rfind("extapp:", 0) == 0 ? "PowerPC Application"
+                           : (fi.iconType == 3 ? "68000 application"
+                           : (fi.iconType == 2 ? "document" : "application")));
+                    t.fileType = fi.fileType;
+                    t.creator = fi.creator;
+                    t.dataBytes = fi.sizeBytes;
                 } else if (ic.volumeIndex >= 0 && ic.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
                     const auto& mv = mountedVolumes_[static_cast<size_t>(ic.volumeIndex)];
                     t.kind = "Volume (" + mv.format + ")";
@@ -11302,6 +11566,158 @@ bool MacDesktop::isPointOverTrash(int x, int y) const {
     return false;
 }
 
+bool MacDesktop::isPointOverHDIcon(int x, int y) const {
+    for (const auto& ic : desktopIcons_) {
+        if (ic.iconKind == 0) {
+            MacRect ir = {static_cast<int16_t>(ic.y - 4), static_cast<int16_t>(ic.x - 12),
+                          static_cast<int16_t>(ic.y + 48), static_cast<int16_t>(ic.x + 44)};
+            if (ir.contains(x, y)) return true;
+        }
+    }
+    return false;
+}
+
+MacPoint MacDesktop::clampDesktopDropPos(int x, int y) const {
+    int px = std::clamp(x, 8, std::max(8, qd_.screenWidth() - 40));
+    int py = std::clamp(y, 26, std::max(26, qd_.screenHeight() - 48));
+    if (viewSnapToGrid_) {
+        px = std::clamp(16 + ((px - 16 + 32) / 64) * 64, 16, std::max(16, qd_.screenWidth() - 48));
+        py = std::clamp(34 + ((py - 34 + 32) / 64) * 64, 34, std::max(34, qd_.screenHeight() - 60));
+    }
+    return {static_cast<int16_t>(py), static_cast<int16_t>(px)};
+}
+
+MacDesktop::HDItem MacDesktop::makeHDItemFromVolumeFile(const MacFileRecord& f) const {
+    HDItem it;
+    size_t sl = f.name.find_last_of("/:");
+    it.name = (sl == std::string::npos) ? f.name : f.name.substr(sl + 1);
+    it.isFolder = f.isFolder;
+    it.fileType = f.fileType;
+    it.creator = f.creator;
+    it.sizeBytes = static_cast<uint32_t>(f.dataFork.size() + f.resourceFork.size());
+    it.iconType = f.isFolder ? 5 : ((f.executable || f.fileType == fourCC("APPL")) ? 3 : 2);
+    it.actionId = "volcopy";
+    it.userCreated = true;
+    it.hasCopiedFile = true;
+    it.copiedFile = f;
+    return it;
+}
+
+void MacDesktop::placeItemOnDesktop(HDItem item, int x, int y, int origFolderId,
+                                    const std::string& origWhere, int origVolIdx) {
+    MacPoint p = clampDesktopDropPos(x, y);
+    for (auto& other : desktopIcons_) other.selected = false;
+    DesktopIcon ic;
+    ic.label = item.name;
+    ic.x = p.h;
+    ic.y = p.v;
+    ic.iconKind = 4;
+    ic.selected = true;
+    ic.finderItem = std::move(item);
+    ic.origFolderId = origFolderId;
+    ic.origVolIdx = origVolIdx;
+    ic.origWhere = origWhere.empty() ? "Macintosh HD" : origWhere;
+    desktopIcons_.push_back(std::move(ic));
+    dirty_ = true;
+}
+
+bool MacDesktop::moveDesktopItemToTrash(int iconIdx) {
+    if (iconIdx < 0 || iconIdx >= static_cast<int>(desktopIcons_.size())) return false;
+    const auto& ic = desktopIcons_[static_cast<size_t>(iconIdx)];
+    if (ic.iconKind != 4) return false;
+    const auto& fi = ic.finderItem;
+    if (protectSystemFolder_ && (fi.name == "System Folder" || fi.actionId == "sysfolder")) {
+        showToast("The item 'System Folder' is protected by General Controls and cannot be moved to the Trash.");
+        if (onBeep) onBeep();
+        return false;
+    }
+    if (protectAppsFolder_ && (fi.name == "Applications" || fi.name == "Applications Folder")) {
+        showToast("The item '" + fi.name + "' is protected by General Controls and cannot be moved to the Trash.");
+        if (onBeep) onBeep();
+        return false;
+    }
+    if (itemLocked(metaKeyForDesktopIcon(iconIdx))) {
+        showToast("Cannot move locked item '" + fi.name + "' to the Trash.");
+        if (onBeep) onBeep();
+        return false;
+    }
+    TrashedItem ti;
+    ti.name = fi.name;
+    ti.iconType = fi.isFolder ? 5 : fi.iconType;
+    ti.actionId = fi.actionId;
+    ti.fileType = fi.fileType;
+    ti.creator = fi.creator;
+    ti.sizeBytes = fi.sizeBytes;
+    ti.isFolder = fi.isFolder;
+    ti.origWhere = "Desktop";
+    ti.origVolIdx = -1;
+    if (fi.hasCopiedFile) ti.fileRecord = fi.copiedFile;
+    trashItems_.push_back(std::move(ti));
+    std::string movedName = fi.name;
+    desktopIcons_.erase(desktopIcons_.begin() + iconIdx);
+    showToast("Moved '" + movedName + "' to the Trash.");
+    dirty_ = true;
+    return true;
+}
+
+bool MacDesktop::moveDesktopItemToHD(int iconIdx, int destFolderId) {
+    if (iconIdx < 0 || iconIdx >= static_cast<int>(desktopIcons_.size())) return false;
+    auto& ic = desktopIcons_[static_cast<size_t>(iconIdx)];
+    if (ic.iconKind != 4) return false;
+    if (destFolderId > 0 && ic.finderItem.folderId == destFolderId) return false;
+    HDItem it = std::move(ic.finderItem);
+    std::string movedName = it.name;
+    desktopIcons_.erase(desktopIcons_.begin() + iconIdx);
+    if (destFolderId > 0) {
+        if (auto* list = folderItems(destFolderId)) {
+            list->push_back(std::move(it));
+            showToast("Moved '" + movedName + "' into folder.");
+            dirty_ = true;
+            return true;
+        }
+    }
+    hdItems_.push_back(std::move(it));
+    showToast("Moved '" + movedName + "' to Macintosh HD.");
+    dirty_ = true;
+    return true;
+}
+
+bool MacDesktop::copyVolumeFileToHD(int volIdx, int fileIdx, int destFolderId) {
+    if (volIdx < 0 || volIdx >= static_cast<int>(mountedVolumes_.size())) return false;
+    const auto& mv = mountedVolumes_[static_cast<size_t>(volIdx)];
+    if (fileIdx < 0 || fileIdx >= static_cast<int>(mv.files.size())) return false;
+    HDItem copied = makeHDItemFromVolumeFile(mv.files[static_cast<size_t>(fileIdx)]);
+    std::string nm = copied.name;
+    if (destFolderId > 0) {
+        if (auto* list = folderItems(destFolderId)) {
+            list->push_back(std::move(copied));
+            showToast("Copied '" + nm + "' into folder.");
+            dirty_ = true;
+            return true;
+        }
+    }
+    hdItems_.push_back(std::move(copied));
+    showToast("Copied '" + nm + "' to Macintosh HD.");
+    dirty_ = true;
+    return true;
+}
+
+bool MacDesktop::putAwaySelectedDesktopIcon() {
+    for (size_t i = 0; i < desktopIcons_.size(); ++i) {
+        if (!desktopIcons_[i].selected) continue;
+        if (desktopIcons_[i].iconKind == 4) {
+            int dest = (desktopIcons_[i].origFolderId > 0 && folderItems(desktopIcons_[i].origFolderId))
+                           ? desktopIcons_[i].origFolderId : 0;
+            std::string nm = desktopIcons_[i].label;
+            std::string where = desktopIcons_[i].origWhere.empty() ? "Macintosh HD" : desktopIcons_[i].origWhere;
+            bool ok = moveDesktopItemToHD(static_cast<int>(i), dest);
+            if (ok) showToast("Put Away '" + nm + "' to " + (dest > 0 ? where : "Macintosh HD") + ".");
+            return ok;
+        }
+    }
+    return false;
+}
+
 bool MacDesktop::moveFinderItemToTrash(DeskWindow& w, int itemIdx) {
     if (w.kind == DeskWinKind::FinderHD && itemIdx >= 0 && itemIdx < static_cast<int>(hdItems_.size())) {
         const auto& checkIt = hdItems_[static_cast<size_t>(itemIdx)];
@@ -11413,6 +11829,12 @@ void MacDesktop::openSelectedInFinderOrDesktop() {
                    ic.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
             openOrFocusWindow(DeskWinKind::FinderVolume, ic.label,
                               defaultRectForKind(DeskWinKind::FinderVolume), ic.volumeIndex);
+        } else if (ic.iconKind == 4) {
+            if (ic.finderItem.isFolder && ic.finderItem.folderId > 0) {
+                openUserFolderById(ic.finderItem.folderId, ic.finderItem.name);
+            } else {
+                launchHDItem(ic.finderItem);
+            }
         } else if (ic.iconKind == 3 && ic.clippingId > 0) {
             if (const auto* cl = findDesktopClipping(ic.clippingId)) {
                 DeskWindow nw;
