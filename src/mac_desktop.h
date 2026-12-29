@@ -939,6 +939,9 @@ public:
     void refreshDiscoveredWallpapers();
     const std::vector<std::string>& discoveredWallpaperPaths() const { return discoveredWallpaperPaths_; }
     const std::vector<std::string>& discoveredWallpaperNames() const { return discoveredWallpaperNames_; }
+    void setExternalAppsDir(const std::string& dir);
+    const std::string& externalAppsDir() const { return externalAppsDir_; }
+    void discoverExternalApps();
 
     // Mac OS 7.5.5 General Controls Folder Protection & Preferences
     bool protectSystemFolder() const { return protectSystemFolder_; }
@@ -1542,6 +1545,7 @@ private:
     int customWallpaperH_ = 0;
     std::string customWallpaperPath_;
     std::string wallpapersDir_;
+    std::string externalAppsDir_;
     std::vector<std::string> discoveredWallpaperPaths_;
     std::vector<std::string> discoveredWallpaperNames_;
     bool wallpapersScanned_ = false;

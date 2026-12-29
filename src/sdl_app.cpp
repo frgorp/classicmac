@@ -749,6 +749,7 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     // [desktop] Classic Mac wallpapers & scaling mode
     if (char* basePath = SDL_GetBasePath()) {
         desktop_.setWallpapersDir(std::string(basePath) + "wallpapers");
+        desktop_.setExternalAppsDir(std::string(basePath) + "mac_apps");
         SDL_free(basePath);
     }
     if (!cfg.wallpaper.empty()) desktop_.setWallpaper(cfg.wallpaper);

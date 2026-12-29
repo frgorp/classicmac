@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <queue>
 
@@ -1368,6 +1369,7 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     hdItems_.push_back(mkHD("Reversi AI (PPC)",       3, "ppc:reversi",   fourCC("APPL"), fourCC("RVRS"), 131072, false));
     hdItems_.push_back(mkHD("Neon Snake (PPC)",       3, "ppc:snake",     fourCC("APPL"), fourCC("SNKE"), 131072, false));
     hdItems_.push_back(mkHD("MoviePlayer",            0, "movieplayer",   fourCC("APPL"), fourCC("TVOD"),  98304, false));
+    discoverExternalApps();
 
     webUrlInput_ = "about:home";
     webUrlCursor_ = webUrlInput_.size();
@@ -1814,6 +1816,13 @@ bool MacDesktop::launchMacAppRecord(const MacFileRecord& f, const MountedVolume*
         }
         std::string launchErr;
         if (ppcTb_.launchApplication(f.name, f.dataFork, rf, launchErr, vol)) {
+            const bool isRawPPC = PEFLoader::isPEF(f.dataFork.data(), f.dataFork.size()) ||
+                                  PEFLoader::isELF32PPC(f.dataFork.data(), f.dataFork.size());
+            if (isRawPPC && !hasRF && (qd_.screenWidth() < 640 || qd_.screenHeight() < 500)) {
+                qd_.setDisplayMode(std::max(640, qd_.screenWidth()),
+                                   std::max(500, qd_.screenHeight()),
+                                   mem_.indexedColorMode() ? 8 : 24);
+            }
             // Wire bidirectional Mixed Mode Manager (PPC <-> 68k) so PPC apps like Wolfenstein 3D
             // can invoke 68k MDRV #11 sound drivers and stream live 68k double-buffered music!
             tb_.prepareForMixedModeBridge(rf, vol);
@@ -6587,6 +6596,118 @@ void MacDesktop::launchHDItem(const HDItem& item) {
         launchBuiltin68kApp(item.actionId.substr(4));
     } else if (item.actionId.rfind("ppc:", 0) == 0) {
         launchBuiltinPPCApp(item.actionId.substr(4));
+    } else if (item.actionId.rfind("extapp:", 0) == 0) {
+        std::string status;
+        if (!mountExternalFile(item.actionId.substr(7), status, /*autoLaunchApp=*/true)) {
+            showToast(status.empty() ? ("Could not launch " + item.name) : status);
+        }
+        recordRecentApp({item.name, "hd", item.actionId, -1, -1, -1});
+    }
+}
+
+void MacDesktop::setExternalAppsDir(const std::string& dir) {
+    externalAppsDir_ = dir;
+    discoverExternalApps();
+}
+
+void MacDesktop::discoverExternalApps() {
+    namespace fs = std::filesystem;
+
+    // Remove any previously discovered external apps so repeated calls are idempotent.
+    hdItems_.erase(std::remove_if(hdItems_.begin(), hdItems_.end(),
+                                  [](const HDItem& it) {
+                                      return it.actionId.rfind("extapp:", 0) == 0;
+                                  }),
+                   hdItems_.end());
+
+    auto extPriority = [](const std::string& extLower) -> int {
+        if (extLower == ".pef") return 0;
+        if (extLower == ".dsk" || extLower == ".img") return 1;
+        return 2;
+    };
+    auto isExternalAppExt = [](const std::string& extLower) -> bool {
+        return extLower == ".pef" || extLower == ".dsk" || extLower == ".img" ||
+               extLower == ".bin" || extLower == ".sit";
+    };
+    auto formatDisplayName = [](const std::string& stem, const std::string& extLower) -> std::string {
+        std::string out;
+        out.reserve(stem.size() + 8);
+        char prev = 0;
+        for (char rawC : stem) {
+            char c = (rawC == '_' || rawC == '-') ? ' ' : rawC;
+            if (c == ' ') {
+                if (!out.empty() && out.back() != ' ') out.push_back(' ');
+                prev = ' ';
+                continue;
+            }
+            if (prev != 0 && prev != ' ' &&
+                std::islower(static_cast<unsigned char>(prev)) &&
+                std::isupper(static_cast<unsigned char>(c))) {
+                out.push_back(' ');
+            }
+            out.push_back(c);
+            prev = c;
+        }
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+        if (out.empty()) out = stem;
+        if (extLower == ".pef" && toLowerCopy(out).find("ppc") == std::string::npos) {
+            out += " (PPC)";
+        }
+        return out;
+    };
+
+    std::vector<std::string> candidates;
+    if (!externalAppsDir_.empty()) candidates.push_back(externalAppsDir_);
+    candidates.push_back("mac_apps");
+    candidates.push_back("../mac_apps");
+    candidates.push_back("apps/iron_crusade/dist");
+    candidates.push_back("../apps/iron_crusade/dist");
+
+    std::unordered_set<std::string> seenStems;
+    std::vector<HDItem> discovered;
+    for (const auto& dir : candidates) {
+        std::error_code ec;
+        if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) continue;
+        std::vector<fs::directory_entry> entries;
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file(ec)) continue;
+            std::string extLower = toLowerCopy(entry.path().extension().string());
+            if (!isExternalAppExt(extLower)) continue;
+            entries.push_back(entry);
+        }
+        std::sort(entries.begin(), entries.end(), [&](const fs::directory_entry& a, const fs::directory_entry& b) {
+            int pa = extPriority(toLowerCopy(a.path().extension().string()));
+            int pb = extPriority(toLowerCopy(b.path().extension().string()));
+            if (pa != pb) return pa < pb;
+            return toLowerCopy(a.path().filename().string()) < toLowerCopy(b.path().filename().string());
+        });
+        for (const auto& entry : entries) {
+            std::string stem = entry.path().stem().string();
+            std::string stemKey = toLowerCopy(stem);
+            if (!seenStems.insert(stemKey).second) continue;
+            std::string extLower = toLowerCopy(entry.path().extension().string());
+            std::error_code szEc;
+            uint64_t fsz = entry.file_size(szEc);
+            if (szEc) fsz = 0;
+
+            HDItem it;
+            it.name = formatDisplayName(stem, extLower);
+            it.iconType = 3;
+            it.actionId = "extapp:" + entry.path().string();
+            it.fileType = fourCC("APPL");
+            it.creator = fourCC("APPL");
+            it.sizeBytes = static_cast<uint32_t>(std::min<uint64_t>(fsz, 0xFFFFFFFFu));
+            it.isFolder = false;
+            discovered.push_back(std::move(it));
+        }
+    }
+
+    if (!discovered.empty()) {
+        size_t insertPos = std::min<size_t>(3, hdItems_.size());
+        hdItems_.insert(hdItems_.begin() + static_cast<ptrdiff_t>(insertPos),
+                        std::make_move_iterator(discovered.begin()),
+                        std::make_move_iterator(discovered.end()));
     }
 }
 
@@ -10843,9 +10964,15 @@ bool MacDesktop::openGetInfoForSelection() {
             t.itemIndex = tw->selectedItem;
             t.metaKey = metaKeyForHDItem(tw->selectedItem);
             t.name = it.name;
+            auto extAppKind = [&](const std::string& aid) -> const char* {
+                std::string low = toLowerCopy(aid);
+                return (low.size() >= 4 && low.compare(low.size() - 4, 4, ".pef") == 0)
+                    ? "PowerPC Application" : "Classic Mac Package";
+            };
             t.kind = it.isAlias ? ("alias (" + it.aliasTargetName + ")")
                    : it.isFolder ? "Folder"
                    : (it.actionId.rfind("ppc:", 0) == 0) ? "PowerPC Application"
+                   : (it.actionId.rfind("extapp:", 0) == 0) ? extAppKind(it.actionId)
                    : (it.iconType == 3) ? "68000 Application"
                    : (it.iconType == 2) ? "SimpleText document" : "Application program";
             t.where = "Macintosh HD";
@@ -11897,9 +12024,15 @@ std::vector<FinderListRow> MacDesktop::finderListRows(const DeskWindow& w) const
             }
             r.isAlias = it.isAlias;
             r.sizeBytes = it.sizeBytes;
+            auto extAppKind = [&](const std::string& aid) -> const char* {
+                std::string low = toLowerCopy(aid);
+                return (low.size() >= 4 && low.compare(low.size() - 4, 4, ".pef") == 0)
+                    ? "PowerPC Application" : "Classic Mac Package";
+            };
             r.kindLabel = it.isAlias ? "alias"
                         : it.isFolder ? "Folder"
                         : (it.actionId.rfind("ppc:", 0) == 0) ? "PowerPC Application"
+                        : (it.actionId.rfind("extapp:", 0) == 0) ? extAppKind(it.actionId)
                         : (it.iconType == 3) ? "68000 Application"
                         : (it.iconType == 2) ? "SimpleText document" : "Application";
             std::string mkey = metaKeyForHDItem(idx);

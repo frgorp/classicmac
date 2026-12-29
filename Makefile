@@ -26,6 +26,7 @@ BUILD_PROF_LINUX       ?= build-system-profiler-linux
 BUILD_PROF_WIN64       ?= build-system-profiler-win64
 BUILD_IR40_LINUX       ?= build-iron-crusade-linux
 BUILD_IR40_WIN64       ?= build-iron-crusade-win64
+BUILD_IR40_PPC         ?= build-iron-crusade-ppc
 MACWEB_PROXY_URL   ?= http://127.0.0.1:8080
 MACWEB_MODE        ?= STANDALONE
 MACWEB_WIDGETS     ?= TOOLBOX_EMU
@@ -37,7 +38,7 @@ JOBS               ?= $(shell nproc 2>/dev/null || echo 4)
         simpletext-linux simpletext-win64 calculator-linux calculator-win64 \
         movieplayer-linux movieplayer-win64 script-editor-linux script-editor-win64 \
         disk-first-aid-linux disk-first-aid-win64 system-profiler-linux system-profiler-win64 \
-        iron-crusade-linux iron-crusade-win64 \
+        iron-crusade-linux iron-crusade-win64 iron-crusade-ppc \
         baremetal baremetal-qemu baremetal-ppc baremetal-ppc-qemu \
         baremetal-uefi baremetal-uefi-qemu baremetal-rpi baremetal-rpi-qemu \
         mac-packages apps test check-all clean
@@ -195,6 +196,35 @@ iron-crusade-win64:
 	$(CMAKE) --build $(BUILD_IR40_WIN64) -j$(JOBS)
 	@ls -lh $(BUILD_IR40_WIN64)/ironcrusade.exe
 
+iron-crusade-ppc:
+	@mkdir -p $(BUILD_IR40_PPC) apps/iron_crusade/dist
+	powerpc-linux-gnu-g++ -std=c++17 -O2 -mcpu=603e -ffreestanding \
+		-fno-exceptions -fno-rtti -fno-jump-tables -fno-stack-protector \
+		-fno-asynchronous-unwind-tables -Wall -Wextra -Wno-unused-parameter -Werror \
+		-Iapps/iron_crusade/src -c apps/iron_crusade/src/iron_crusade_ppc_guest.cpp \
+		-o $(BUILD_IR40_PPC)/guest.o
+	powerpc-linux-gnu-g++ -std=c++17 -O2 -mcpu=603e -ffreestanding \
+		-fno-exceptions -fno-rtti -fno-jump-tables -fno-stack-protector \
+		-fno-asynchronous-unwind-tables -Wall -Wextra -Wno-unused-parameter -Werror \
+		-Iapps/iron_crusade/src -c apps/iron_crusade/src/iron_crusade_core.cpp \
+		-o $(BUILD_IR40_PPC)/core.o
+	powerpc-linux-gnu-ld -T apps/iron_crusade/ppc_guest.ld --no-warn-rwx-segments \
+		$(BUILD_IR40_PPC)/guest.o $(BUILD_IR40_PPC)/core.o \
+		-o $(BUILD_IR40_PPC)/iron_crusade_guest.elf
+	python3 -c "import struct; d=open('$(BUILD_IR40_PPC)/iron_crusade_guest.elf','rb').read(); e_phoff,=struct.unpack('>I',d[28:32]); e_phentsize,e_phnum=struct.unpack('>HH',d[42:46]); segs=[struct.unpack('>IIIIIIII',d[e_phoff+i*e_phentsize:e_phoff+i*e_phentsize+32]) for i in range(e_phnum)]; loads=[s for s in segs if s[0]==1 and s[4]>0]; base=min(s[2] for s in loads); end=max(s[2]+s[4] for s in loads); buf=bytearray((end-base+3)&~3); [buf.__setitem__(slice(s[2]-base,s[2]-base+s[4]),d[s[1]:s[1]+s[4]]) for s in loads]; open('$(BUILD_IR40_PPC)/guest_text.bin','wb').write(buf)"
+	g++ -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Werror \
+		-Itools/macpkg -Isrc \
+		apps/iron_crusade/tools/mk_iron_crusade_pkg.cpp \
+		tools/macpkg/macpkg.cpp src/resource_mgr.cpp \
+		-o $(BUILD_IR40_PPC)/mk_iron_crusade_pkg
+	@GOT2_START=$$(powerpc-linux-gnu-nm $(BUILD_IR40_PPC)/iron_crusade_guest.elf | awk '$$3=="__got2_start"{print "0x"$$1}'); \
+	GOT2_END=$$(powerpc-linux-gnu-nm $(BUILD_IR40_PPC)/iron_crusade_guest.elf | awk '$$3=="__got2_end"{print "0x"$$1}'); \
+	GOT2_OFF=$$(python3 -c "print(int('$$GOT2_START',16)-0x00100000)"); \
+	GOT2_WORDS=$$(python3 -c "print((int('$$GOT2_END',16)-int('$$GOT2_START',16))//4)"); \
+	$(BUILD_IR40_PPC)/mk_iron_crusade_pkg $(BUILD_IR40_PPC)/guest_text.bin $(BUILD_IR40_PPC) $$GOT2_OFF $$GOT2_WORDS
+	cp $(BUILD_IR40_PPC)/IronCrusade_40K.pef apps/iron_crusade/dist/IronCrusade_40K.pef
+	@ls -lh apps/iron_crusade/dist/IronCrusade_40K.pef $(BUILD_IR40_PPC)/IronCrusade_40K.dsk
+
 # Portable bare-metal ClassicMac OS (Platform-Agnostic Kernel + HAL + BSPs)
 baremetal:
 	$(MAKE) -C baremetal PLATFORM=$(BAREMETAL_PLATFORM) all
@@ -249,5 +279,5 @@ clean:
 		$(BUILD_MACPAINT_LINUX) $(BUILD_MACPAINT_WIN64) $(BUILD_SIMPLETEXT_LINUX) $(BUILD_SIMPLETEXT_WIN64) \
 		$(BUILD_CALC_LINUX) $(BUILD_CALC_WIN64) $(BUILD_MOVIE_LINUX) $(BUILD_MOVIE_WIN64) \
 		$(BUILD_SCRIPT_LINUX) $(BUILD_SCRIPT_WIN64) $(BUILD_DFA_LINUX) $(BUILD_DFA_WIN64) \
-		$(BUILD_PROF_LINUX) $(BUILD_PROF_WIN64) $(BUILD_IR40_LINUX) $(BUILD_IR40_WIN64) build
+		$(BUILD_PROF_LINUX) $(BUILD_PROF_WIN64) $(BUILD_IR40_LINUX) $(BUILD_IR40_WIN64) $(BUILD_IR40_PPC) build
 	$(MAKE) -C baremetal clean

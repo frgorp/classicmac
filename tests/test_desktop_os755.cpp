@@ -2137,12 +2137,27 @@ TEST_F(DesktopOS755Fixture, ExtensionsManagerTogglesPresetsPersistenceAndSystemF
     const DeskWindow* hd = desktop.activeWindow();
     ASSERT_NE(hd, nullptr);
     ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
-    // Double-click System Folder (index 11 in HD icon view -> cols = (516-24)/92 = 5, row=2, col=1)
+    // Double-click System Folder (locate dynamically so external mac_apps/ items don't shift it!)
+    int sfIdx = -1;
+    for (int i = 0; i < 40; ++i) {
+        std::string nm = desktop.finderItemNameAt(*hd, i);
+        if (nm.empty()) break;
+        if (nm == "System Folder") { sfIdx = i; break; }
+    }
+    ASSERT_GE(sfIdx, 0);
     int cols = std::max(1, (hd->rect.width() - 24) / 92);
-    int sfCol = 11 % cols;
-    int sfRow = 11 / cols;
+    int sfCol = sfIdx % cols;
+    int sfRow = sfIdx / cols;
     int sfX = hd->rect.left + 18 + sfCol * 92 + 30;
-    int sfY = hd->rect.top + 28 + sfRow * 64 + 16;
+    int sfY = hd->rect.top + 28 + sfRow * 64 + 16 - hd->scrollY;
+    MacRect vsb = desktop.windowVScrollRect(*hd);
+    for (int step = 0; step < 32 && sfY > hd->rect.bottom - 24; ++step) {
+        int prevScroll = hd->scrollY;
+        desktop.onMouseDown(vsb.left + 8, vsb.bottom - 8, false, false, false);
+        desktop.onMouseUp(vsb.left + 8, vsb.bottom - 8);
+        if (hd->scrollY == prevScroll) break;
+        sfY = hd->rect.top + 28 + sfRow * 64 + 16 - hd->scrollY;
+    }
     desktop.onMouseDown(sfX, sfY, false, false, true);
     desktop.onMouseUp(sfX, sfY);
     const DeskWindow* sf = desktop.activeWindow();
@@ -8304,6 +8319,124 @@ TEST_F(DesktopOS755Fixture, MacVFSSetVolWithGetVolVolumeNameAndWorkingDir) {
 
     mem.disposePtr(pb);
     mem.disposePtr(nameAddr);
+}
+
+TEST_F(DesktopOS755Fixture, ExternalAppsDiscoveryFormattingDedupeAndKindLabels) {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "classicmac_s39_ext_apps";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    // Create sample external apps: raw PEF + duplicate stem .dsk + standalone .sit
+    std::vector<uint8_t> pef(80, 0);
+    std::memcpy(pef.data(), "Joy!peff", 8);
+    std::memcpy(pef.data() + 8, "pwpc", 4);
+    pef[15] = 1;
+    auto writeBytes = [](const fs::path& p, const std::vector<uint8_t>& b) {
+        std::FILE* fp = std::fopen(p.string().c_str(), "wb");
+        if (!fp) return false;
+        size_t wr = std::fwrite(b.data(), 1, b.size(), fp);
+        std::fclose(fp);
+        return wr == b.size();
+    };
+    ASSERT_TRUE(writeBytes(dir / "IronCrusade_40K.pef", pef));
+    ASSERT_TRUE(writeBytes(dir / "ironcrusade_40k.dsk", {1, 2, 3, 4}));
+    ASSERT_TRUE(writeBytes(dir / "Bonus_Pack.sit", {5, 6, 7, 8}));
+    ASSERT_TRUE(writeBytes(dir / "ignored.txt", {9, 10}));
+
+    desktop.setExternalAppsDir(dir.string());
+    EXPECT_EQ(desktop.externalAppsDir(), dir.string());
+
+    // Calling twice must be idempotent (no duplicate HD entries)
+    desktop.discoverExternalApps();
+
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+
+    int ironCount = 0;
+    int bonusIdx = -1;
+    int ironIdx = -1;
+    for (int i = 0; i < 40; ++i) {
+        std::string nm = desktop.finderItemNameAt(*hd, i);
+        if (nm.empty()) break;
+        if (nm == "Iron Crusade 40K (PPC)") {
+            ironCount++;
+            ironIdx = i;
+        }
+        if (nm == "Bonus Pack") {
+            bonusIdx = i;
+        }
+    }
+    EXPECT_EQ(ironCount, 1); // deduplicated by lowercase stem
+    EXPECT_GE(ironIdx, 0);
+    EXPECT_LE(ironIdx, 6);   // placed right near top of Macintosh HD
+    EXPECT_GE(bonusIdx, 0);
+
+    // Verify Finder List View kind labels: "PowerPC Application" for .pef, "Classic Mac Package" for .sit
+    desktop.onMouseDown(124, 10, false, false, false);
+    desktop.onMouseDown(124, 21 + 2 * 16 + 8, false, false, false); // View -> by Name
+    desktop.onMouseUp(124, 21 + 2 * 16 + 8);
+    ASSERT_TRUE(desktop.listView());
+    hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    auto rows = desktop.finderListRows(*hd);
+    std::string ironKind, bonusKind;
+    for (const auto& r : rows) {
+        if (r.displayName == "Iron Crusade 40K (PPC)") ironKind = r.kindLabel;
+        if (r.displayName == "Bonus Pack") bonusKind = r.kindLabel;
+    }
+    EXPECT_EQ(ironKind, "PowerPC Application");
+    EXPECT_EQ(bonusKind, "Classic Mac Package");
+
+    fs::remove_all(dir, ec);
+}
+
+TEST_F(DesktopOS755Fixture, ExternalAppsExtAppActionLaunchesRawPEF) {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "classicmac_s39_ext_launch";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    std::vector<uint8_t> pef(80, 0);
+    std::memcpy(pef.data(), "Joy!peff", 8);
+    std::memcpy(pef.data() + 8, "pwpc", 4);
+    pef[15] = 1;
+    fs::path pefPath = dir / "SampleApp.pef";
+    {
+        std::FILE* fp = std::fopen(pefPath.string().c_str(), "wb");
+        ASSERT_NE(fp, nullptr);
+        ASSERT_EQ(std::fwrite(pef.data(), 1, pef.size(), fp), pef.size());
+        std::fclose(fp);
+    }
+
+    desktop.setExternalAppsDir(dir.string());
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    int targetIdx = -1;
+    for (int i = 0; i < 40; ++i) {
+        std::string nm = desktop.finderItemNameAt(*hd, i);
+        if (nm.empty()) break;
+        if (nm == "Sample App (PPC)") { targetIdx = i; break; }
+    }
+    ASSERT_GE(targetIdx, 0);
+
+    // Type-to-select "samp" and open via Cmd+O -> invokes launchHDItem("extapp:...") -> mountExternalFile()
+    for (char ch : std::string("samp")) desktop.onKeyDown(static_cast<uint8_t>(ch), 0, false, false);
+    hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    EXPECT_EQ(desktop.finderItemNameAt(*hd, hd->selectedItem), "Sample App (PPC)");
+    desktop.onKeyDown('o', 0x1F, false, true);
+
+    bool sawPefVol = false;
+    for (const auto& v : desktop.mountedVolumes()) {
+        if (v.format == "PowerPC PEF" && v.name == "SampleApp.pef") sawPefVol = true;
+    }
+    EXPECT_TRUE(sawPefVol);
+
+    fs::remove_all(dir, ec);
 }
 
 } // namespace

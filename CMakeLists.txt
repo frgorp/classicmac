@@ -290,6 +290,23 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/wallpapers")
         COMMENT "Copying Classic Macintosh wallpapers/ next to classicmac executable"
     )
 endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/apps/iron_crusade/dist")
+    file(GLOB _CLASSICMAC_EXT_APPS
+        "${CMAKE_CURRENT_SOURCE_DIR}/apps/iron_crusade/dist/*.pef"
+        "${CMAKE_CURRENT_SOURCE_DIR}/apps/iron_crusade/dist/*.dsk"
+    )
+    add_custom_command(TARGET classicmac POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:classicmac>/mac_apps"
+        COMMENT "Ensuring mac_apps/ directory exists next to classicmac executable"
+    )
+    foreach(_ext_app ${_CLASSICMAC_EXT_APPS})
+        add_custom_command(TARGET classicmac POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${_ext_app}"
+                "$<TARGET_FILE_DIR:classicmac>/mac_apps"
+        )
+    endforeach()
+endif()
 if(_CLASSICMAC_IPO_OK)
     set_property(TARGET macweb_engine classicmac_core classicmac PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 endif()
