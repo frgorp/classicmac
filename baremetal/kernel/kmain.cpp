@@ -5,7 +5,9 @@
 #include "bm/sandbox.h"
 #include "../../src/memory.h"
 #include "../../src/m68k.h"
+#ifndef CLASSICMAC_NATIVE_PPC
 #include "../../src/ppc.h"
+#endif
 #include "../../src/quickdraw.h"
 #include "../../src/color_qd.h"
 #include "../../src/fonts.h"
@@ -150,15 +152,43 @@ static void run68kBench(bm::AppSandbox* sb, void* p) {
 }
 
 struct PPCCtx {
+#ifndef CLASSICMAC_NATIVE_PPC
     mac::Memory* mem = nullptr;
     mac::PPCCPU* ppc = nullptr;
+#endif
     uint32_t sumResult = 0;
     uint64_t insns = 0;
     uint64_t perfDelta = 0;
 };
 
+#ifdef CLASSICMAC_NATIVE_PPC
+alignas(32) static uint32_t g_nativePPCBench[12] = {
+    0x38600000u, // li r3, 0
+    0x38800001u, // li r4, 1
+    0x38A04E20u, // li r5, 20000
+    0x7CA903A6u, // mtctr r5
+    0x7CC421D6u, // mullw r6, r4, r4
+    0x38C60003u, // addi r6, r6, 3
+    0x7C633214u, // add r3, r3, r6
+    0x38840001u, // addi r4, r4, 1
+    0x4200FFF0u, // bdnz loop
+    0x4E800020u  // blr
+};
+#endif
+
 static void runPPCBench(bm::AppSandbox* sb, void* p) {
     auto* ctx = static_cast<PPCCtx*>(p);
+#ifdef CLASSICMAC_NATIVE_PPC
+    (void)sb;
+    bm::hal::flushInstructionCache(g_nativePPCBench, sizeof(g_nativePPCBench));
+    using BenchFn = uint32_t (*)();
+    BenchFn fn = reinterpret_cast<BenchFn>(g_nativePPCBench);
+    uint64_t t0 = bm::hal::perfCounter();
+    uint32_t sum = fn();
+    ctx->perfDelta = bm::hal::perfCounter() - t0;
+    ctx->insns = 100005u;
+    ctx->sumResult = sum;
+#else
     auto& m = *ctx->mem;
     auto& cpu = *ctx->ppc;
     cpu.reset();
@@ -185,6 +215,7 @@ static void runPPCBench(bm::AppSandbox* sb, void* p) {
     ctx->perfDelta = bm::hal::perfCounter() - t0;
     ctx->insns = cpu.totalInstructions;
     ctx->sumResult = cpu.gpr[3];
+#endif
 }
 
 struct FreezeCtx {
@@ -258,7 +289,8 @@ extern "C" void kernel_main() {
     bm::kprintf("\n============================================================\n");
     bm::kprintf("  ClassicMac Bare-Metal OS 7.5.5 (%s / %s)\n", info.platformName, info.archName);
     bm::kprintf("  BootMagic=0x%lx  Heap=%lu MB  GuardPage=0x%lx  Timer=%u Hz\n",
-                info.bootMagic, bm::heapTotalBytes() / (1024 * 1024),
+                static_cast<unsigned long>(info.bootMagic),
+                static_cast<unsigned long>(bm::heapTotalBytes() / (1024 * 1024)),
                 static_cast<unsigned long>(info.guardPageAddr), info.timerHz);
     bm::kprintf("============================================================\n");
 
@@ -272,8 +304,10 @@ extern "C" void kernel_main() {
     auto* mem68k = new mac::Memory();
     auto* cpu68k = new mac::M68kCPU(*mem68k);
     auto* qd     = new mac::QuickDraw(*mem68k);
+#ifndef CLASSICMAC_NATIVE_PPC
     auto* memPPC = new mac::Memory();
     auto* cpuPPC = new mac::PPCCPU(*memPPC);
+#endif
 
     bool pass68k = false, passPPC = false, passFreeze = false, passDiv = false, passPage = false;
 
@@ -284,13 +318,30 @@ extern "C" void kernel_main() {
     M68kCtx ctx68k{mem68k, cpu68k};
     bm::sandboxRunIsolated(sb68k, run68kBench, &ctx68k);
     pass68k = (ctx68k.fibResult == 6765u && ctx68k.insns > 100000u);
+#ifdef CLASSICMAC_NATIVE_PPC
+    bm::kprintf("[TEST 1/4] 68020 Fib(20)=%u insns=%lu tbTicks=%lu -> %s\n",
+                ctx68k.fibResult, static_cast<unsigned long>(ctx68k.insns),
+                static_cast<unsigned long>(ctx68k.perfDelta), pass68k ? "PASS" : "FAIL");
+#else
     double mips68k = ctx68k.perfDelta > 0
         ? (static_cast<double>(ctx68k.insns) * 2.0) / static_cast<double>(ctx68k.perfDelta) * 1000.0 : 0.0;
     bm::kprintf("[TEST 1/4] 68020 Fib(20)=%u insns=%lu estMIPS=%.1f -> %s\n",
-                ctx68k.fibResult, ctx68k.insns, mips68k, pass68k ? "PASS" : "FAIL");
+                ctx68k.fibResult, static_cast<unsigned long>(ctx68k.insns), mips68k, pass68k ? "PASS" : "FAIL");
+#endif
 
-    // (b) Real PowerPC G3 guest benchmark
+    // (b) PowerPC G3/G4/G5 benchmark (Native Zero-Emu on PPC hosts, PPCCPU otherwise)
     bm::AppSandbox sbPPC;
+#ifdef CLASSICMAC_NATIVE_PPC
+    sbPPC.name = "PPC Native (Zero-Emu)";
+    sbPPC.arenaBytes = 0;
+    PPCCtx ctxPPC{};
+    bm::sandboxRunIsolated(sbPPC, runPPCBench, &ctxPPC);
+    passPPC = (ctxPPC.sumResult == 0xEDA4E410u && ctxPPC.insns >= 100000u);
+    bm::kprintf("[TEST 2/4] PPC Native (Zero-Emu) sum=0x%x insns=%lu ticks=%lu -> %s\n",
+                ctxPPC.sumResult, static_cast<unsigned long>(ctxPPC.insns),
+                static_cast<unsigned long>(ctxPPC.perfDelta), passPPC ? "PASS" : "FAIL");
+    double mipsPPC = 0.0;
+#else
     sbPPC.name = "PowerPC G3 Bench";
     sbPPC.arenaBytes = static_cast<uint32_t>(mac::RAM_SIZE);
     PPCCtx ctxPPC{memPPC, cpuPPC};
@@ -299,7 +350,8 @@ extern "C" void kernel_main() {
     double mipsPPC = ctxPPC.perfDelta > 0
         ? (static_cast<double>(ctxPPC.insns) * 2.0) / static_cast<double>(ctxPPC.perfDelta) * 1000.0 : 0.0;
     bm::kprintf("[TEST 2/4] PPC G3 sum=0x%x insns=%lu estMIPS=%.1f -> %s\n",
-                ctxPPC.sumResult, ctxPPC.insns, mipsPPC, passPPC ? "PASS" : "FAIL");
+                ctxPPC.sumResult, static_cast<unsigned long>(ctxPPC.insns), mipsPPC, passPPC ? "PASS" : "FAIL");
+#endif
 
     // (c) Deliberate Frozen App -> preemptive timer watchdog + Force Quit reclaim
     size_t heapBeforeFreeze = bm::heapUsedBytes();
@@ -317,7 +369,8 @@ extern "C" void kernel_main() {
     delete frozenMem;
     size_t heapAfterFreeze = bm::heapUsedBytes();
     bm::kprintf("[TEST 3/4] FrozenApp state=%s preempts=%lu reclaimed=%uB heapDelta=%ld -> %s\n",
-                bm::sandboxStateName(sbFreeze.state), sbFreeze.preemptCount, reclaimedFreeze,
+                bm::sandboxStateName(sbFreeze.state),
+                static_cast<unsigned long>(sbFreeze.preemptCount), reclaimedFreeze,
                 static_cast<long>(heapAfterFreeze) - static_cast<long>(heapBeforeFreeze),
                 passFreeze ? "PASS" : "FAIL");
 
@@ -328,7 +381,9 @@ extern "C" void kernel_main() {
     passDiv = (sbDiv.state == bm::SandboxState::Faulted &&
                sbDiv.fault.kind == bm::hal::FaultKind::DivideByZero);
     bm::kprintf("[TEST 4a/4] %s fault caught code=%lu pc=0x%lx -> %s\n",
-                bm::hal::faultKindName(sbDiv.fault.kind), sbDiv.fault.code, sbDiv.fault.pc,
+                bm::hal::faultKindName(sbDiv.fault.kind),
+                static_cast<unsigned long>(sbDiv.fault.code),
+                static_cast<unsigned long>(sbDiv.fault.pc),
                 passDiv ? "PASS" : "FAIL");
 
     bm::AppSandbox sbPage;
@@ -338,14 +393,16 @@ extern "C" void kernel_main() {
                 sbPage.fault.kind == bm::hal::FaultKind::PageFault &&
                 sbPage.fault.faultAddr == info.guardPageAddr);
     bm::kprintf("[TEST 4b/4] %s fault caught addr=0x%lx pc=0x%lx -> %s\n",
-                bm::hal::faultKindName(sbPage.fault.kind), sbPage.fault.faultAddr, sbPage.fault.pc,
+                bm::hal::faultKindName(sbPage.fault.kind),
+                static_cast<unsigned long>(sbPage.fault.faultAddr),
+                static_cast<unsigned long>(sbPage.fault.pc),
                 passPage ? "PASS" : "FAIL");
 
     bool allPass = pass68k && passPPC && passFreeze && passDiv && passPage;
     bm::kprintf("[BAREMETAL-%s] Platform=%s Arch=%s 68020=%d PPC=%d FreezeTimer=%d FaultDiv=%d FaultPage=%d HeapUsed=%luKB\n",
                 allPass ? "PASS" : "FAIL", info.platformName, info.archName,
                 pass68k, passPPC, passFreeze, passDiv, passPage,
-                bm::heapUsedBytes() / 1024);
+                static_cast<unsigned long>(bm::heapUsedBytes() / 1024));
 
     // Tear-free double-buffered desktop presentation
     bm::hal::Framebuffer back;
@@ -379,18 +436,31 @@ extern "C" void kernel_main() {
             char statusTop[96];
             snprintf(statusTop, sizeof(statusTop), "Timer: %uHz  RAM: %lu/%luMB",
                      bm::hal::timerHz(),
-                     bm::heapUsedBytes() / (1024 * 1024),
-                     bm::heapTotalBytes() / (1024 * 1024));
+                     static_cast<unsigned long>(bm::heapUsedBytes() / (1024 * 1024)),
+                     static_cast<unsigned long>(bm::heapTotalBytes() / (1024 * 1024)));
             blitText(back, back.width - 230, 4, statusTop, rgb(30, 50, 96));
 
             // Window 1: Live Sandboxed 68020 + PowerPC QuickDraw Demo
+#ifdef CLASSICMAC_NATIVE_PPC
+            drawWindowChrome(back, 38, 48, 520, 310, "Sandboxed 68020 + Native PowerPC (Zero-Emu)");
+#else
             drawWindowChrome(back, 38, 48, 520, 310, "Sandboxed 68020 + PowerPC G3 (Live QuickDraw)");
+#endif
             renderLiveQDSandboxDemo(*qd, back, 54, 82, 488, 186, frame);
             char l1[128], l2[128], l3[128];
+#ifdef CLASSICMAC_NATIVE_PPC
+            snprintf(l1, sizeof(l1), "68020: Fib(20)=%u  insns=%lu  tbTicks=%lu  [%s]",
+                     ctx68k.fibResult, static_cast<unsigned long>(ctx68k.insns),
+                     static_cast<unsigned long>(ctx68k.perfDelta), pass68k ? "PASS" : "FAIL");
+            (void)mipsPPC;
+            snprintf(l2, sizeof(l2), "PPC Native (Zero-Emu): sum=0x%X  [%s]",
+                     ctxPPC.sumResult, passPPC ? "PASS" : "FAIL");
+#else
             snprintf(l1, sizeof(l1), "68020: Fib(20)=%u  insns=%lu  est %.1f MIPS  [%s]",
-                     ctx68k.fibResult, ctx68k.insns, mips68k, pass68k ? "PASS" : "FAIL");
+                     ctx68k.fibResult, static_cast<unsigned long>(ctx68k.insns), mips68k, pass68k ? "PASS" : "FAIL");
             snprintf(l2, sizeof(l2), "PPC G3: sum=0x%X  insns=%lu  est %.1f MIPS  [%s]",
-                     ctxPPC.sumResult, ctxPPC.insns, mipsPPC, passPPC ? "PASS" : "FAIL");
+                     ctxPPC.sumResult, static_cast<unsigned long>(ctxPPC.insns), mipsPPC, passPPC ? "PASS" : "FAIL");
+#endif
             snprintf(l3, sizeof(l3), "Platform: %s  |  Display: %s %dx%dx32",
                      info.platformName, info.displayDriver, fb.width, fb.height);
             blitText(back, 54, 280, l1, rgb(22, 108, 44));
@@ -408,7 +478,7 @@ extern "C" void kernel_main() {
             snprintf(b1, sizeof(b1), "Freeze (bra.s *): Timer Preempt -> Force Quit [%s]", passFreeze ? "OK" : "FAIL");
             snprintf(b2, sizeof(b2), "DivideByZero: Caught & Unwound cleanly [%s]", passDiv ? "OK" : "FAIL");
             snprintf(b3, sizeof(b3), "Guard PageFault: addr=0x%lX Recovered [%s]",
-                     sbPage.fault.faultAddr, passPage ? "OK" : "FAIL");
+                     static_cast<unsigned long>(sbPage.fault.faultAddr), passPage ? "OK" : "FAIL");
             snprintf(b4, sizeof(b4), "%s: Hardware Force Quit ARMED", info.forceQuitHint);
             drawBadge(604, 86, b1, passFreeze);
             drawBadge(604, 140, b2, passDiv);
@@ -449,14 +519,15 @@ extern "C" void kernel_main() {
             snprintf(foot, sizeof(foot),
                      "[BAREMETAL-%s] %s (%s)  Frame=%d  Ticks=%lu  Heap=%luKB/%luMB",
                      allPass ? "PASS" : "FAIL", info.platformName, info.archName,
-                     frame, bm::hal::ticks(),
-                     bm::heapUsedBytes() / 1024, bm::heapTotalBytes() / (1024 * 1024));
+                     frame, static_cast<unsigned long>(bm::hal::ticks()),
+                     static_cast<unsigned long>(bm::heapUsedBytes() / 1024),
+                     static_cast<unsigned long>(bm::heapTotalBytes() / (1024 * 1024)));
             fillRect(back, 54, 526, 918, 48, rgb(232, 240, 254));
             frameRect(back, 54, 526, 918, 48, rgb(54, 88, 168));
             blitText(back, 74, 542, foot, rgb(24, 58, 144));
 
             blitText(back, 40, 636,
-                     "Portable Bare-Metal Kernel + HAL (BSPs: pc_x86_64 live; rpi_aarch64 & uefi_mac_x86_64 ready)",
+                     "Portable Bare-Metal Kernel + HAL (BSPs: pc_x86_64, ofw_ppc G3/G4/G5 live; rpi_aarch64 & uefi_mac ready)",
                      rgb(255, 255, 255));
 
             int mx = 512, my = 342;

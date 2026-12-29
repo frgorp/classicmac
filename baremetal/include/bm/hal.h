@@ -33,7 +33,7 @@ struct FaultInfo {
 
 // Sized to hold callee-saved state across x86_64, AArch64, and PowerPC ABIs.
 struct SavedContext {
-    uint64_t regs[16] = {};
+    uint64_t regs[24] = {};
 };
 
 struct PlatformInfo {
@@ -73,6 +73,7 @@ void getMouseState(int& x, int& y, uint8_t& buttons);
 bool consumeForceQuitHotkey();
 
 void presentFramebuffer(const Framebuffer& fb, const uint32_t* backbuffer);
+void flushInstructionCache(const void* addr, size_t len);
 
 void setTimerHook(TimerHook hook);
 void setFaultHook(FaultHook hook, SavedContext* recoveryCtx);

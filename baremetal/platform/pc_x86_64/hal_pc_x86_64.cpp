@@ -268,6 +268,8 @@ void presentFramebuffer(const Framebuffer& fb, const uint32_t* backbuffer) {
     memcpy(fb.pixels, backbuffer, static_cast<size_t>(fb.width * fb.height) * 4u);
 }
 
+void flushInstructionCache(const void*, size_t) {}
+
 void setTimerHook(TimerHook hook) { g_timerHook = hook; }
 void setFaultHook(FaultHook hook, SavedContext* recoveryCtx) {
     g_faultHook = hook;

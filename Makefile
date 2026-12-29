@@ -35,7 +35,7 @@ JOBS               ?= $(shell nproc 2>/dev/null || echo 4)
         simpletext-linux simpletext-win64 calculator-linux calculator-win64 \
         movieplayer-linux movieplayer-win64 script-editor-linux script-editor-win64 \
         disk-first-aid-linux disk-first-aid-win64 system-profiler-linux system-profiler-win64 \
-        baremetal baremetal-qemu apps test check-all clean
+        baremetal baremetal-qemu baremetal-ppc baremetal-ppc-qemu apps test check-all clean
 
 all: linux win64
 
@@ -186,6 +186,14 @@ baremetal:
 
 baremetal-qemu: baremetal
 	$(MAKE) -C baremetal PLATFORM=pc_x86_64 run-qemu
+
+# Native PowerPC G3/G4/G5 Open Firmware bare-metal OS (ZERO PowerPC emulation!)
+baremetal-ppc:
+	$(MAKE) -C baremetal PLATFORM=ofw_ppc all
+	@ls -lh baremetal/build/ofw_ppc/classicmac-os.elf
+
+baremetal-ppc-qemu: baremetal-ppc
+	$(MAKE) -C baremetal PLATFORM=ofw_ppc run-qemu-g4
 
 apps: macpaint-linux macpaint-win64 simpletext-linux simpletext-win64 \
       calculator-linux calculator-win64 movieplayer-linux movieplayer-win64 \

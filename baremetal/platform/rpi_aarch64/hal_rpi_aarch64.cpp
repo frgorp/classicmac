@@ -31,6 +31,7 @@ void setMouseBounds(int, int) {}
 void getMouseState(int& x, int& y, uint8_t& buttons) { x = 0; y = 0; buttons = 0; }
 bool consumeForceQuitHotkey() { return false; }
 void presentFramebuffer(const Framebuffer&, const uint32_t*) {}
+void flushInstructionCache(const void*, size_t) {}
 void setTimerHook(TimerHook) {}
 void setFaultHook(FaultHook, SavedContext*) {}
 int saveContext(SavedContext*) { return 0; }

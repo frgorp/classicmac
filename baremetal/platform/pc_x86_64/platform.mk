@@ -5,6 +5,7 @@ PLAT_OBJCOPY := objcopy
 
 PLAT_FLAGS := -mno-red-zone -fno-pic -fno-pie
 PLAT_LINKER := $(PLAT_DIR)/linker.ld
+PLAT_LINK_TARGET := $(PLAT_BUILD)/classicmac-os64.elf
 
 PLAT_OBJS := $(PLAT_BUILD)/boot.o \
              $(PLAT_BUILD)/hal_pc_x86_64.o

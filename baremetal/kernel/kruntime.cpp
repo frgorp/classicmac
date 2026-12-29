@@ -278,26 +278,40 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
             while (*p >= '0' && *p <= '9') { prec = prec * 10 + (*p - '0'); ++p; }
         }
         int isLong = 0;
-        while (*p == 'l' || *p == 'z') { ++isLong; ++p; }
+        bool isSize = false;
+        while (*p == 'l' || *p == 'z') {
+            if (*p == 'z') isSize = true;
+            else ++isLong;
+            ++p;
+        }
         if (*p == '\0') break;
         switch (*p) {
             case '%': outChar(buf, cap, pos, '%'); break;
             case 'c': outChar(buf, cap, pos, static_cast<char>(va_arg(ap, int))); break;
             case 's': outStr(buf, cap, pos, va_arg(ap, const char*), width, left, ' '); break;
             case 'd': case 'i': {
-                int64_t v = isLong ? va_arg(ap, int64_t) : va_arg(ap, int);
+                int64_t v = (isLong >= 2) ? va_arg(ap, long long)
+                          : (isLong == 1) ? static_cast<int64_t>(va_arg(ap, long))
+                          : isSize        ? static_cast<int64_t>(va_arg(ap, ptrdiff_t))
+                                          : static_cast<int64_t>(va_arg(ap, int));
                 bool neg = v < 0;
                 uint64_t u = neg ? static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
                 outUInt(buf, cap, pos, u, 10, false, width, left, pad, neg);
                 break;
             }
             case 'u': {
-                uint64_t v = isLong ? va_arg(ap, uint64_t) : va_arg(ap, unsigned);
+                uint64_t v = (isLong >= 2) ? va_arg(ap, unsigned long long)
+                           : (isLong == 1) ? static_cast<uint64_t>(va_arg(ap, unsigned long))
+                           : isSize        ? static_cast<uint64_t>(va_arg(ap, size_t))
+                                           : static_cast<uint64_t>(va_arg(ap, unsigned));
                 outUInt(buf, cap, pos, v, 10, false, width, left, pad, false);
                 break;
             }
             case 'x': case 'X': {
-                uint64_t v = isLong ? va_arg(ap, uint64_t) : va_arg(ap, unsigned);
+                uint64_t v = (isLong >= 2) ? va_arg(ap, unsigned long long)
+                           : (isLong == 1) ? static_cast<uint64_t>(va_arg(ap, unsigned long))
+                           : isSize        ? static_cast<uint64_t>(va_arg(ap, size_t))
+                                           : static_cast<uint64_t>(va_arg(ap, unsigned));
                 outUInt(buf, cap, pos, v, 16, *p == 'X', width, left, pad, false);
                 break;
             }
@@ -438,6 +452,7 @@ double frexp(double x, int* exp) {
 int __isnan(double x) { return x != x; }
 int __isinf(double x) { return fabs(x) == __builtin_huge_val(); }
 long time(long* t) { if (t) *t = 0; return 0; }
+int64_t __time64(int64_t* t) { if (t) *t = 0; return 0; }
 void* __cxa_pure_virtual() { abort(); return nullptr; }
 int __cxa_atexit(void (*)(void*), void*, void*) { return 0; }
 int toupper(int c) { return (c >= 'a' && c <= 'z') ? c - 32 : c; }

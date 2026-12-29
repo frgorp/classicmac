@@ -1,5 +1,5 @@
 // Minimal freestanding libstdc++ ABI runtime backing header-only STL containers
-// (std::string, std::unordered_map, std::vector) across any 64-bit bare-metal target.
+// (std::string, std::unordered_map, std::vector) across 64-bit & 32-bit targets.
 #include "bm/kruntime.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -38,20 +38,14 @@ static size_t growCap(size_t curCap, size_t need) {
     return next;
 }
 
-} // namespace
-
-extern "C" {
-
-char* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_createERmm(
-    RawString*, size_t* capacity, size_t oldCap) {
+static char* strCreateImpl(RawString*, size_t* capacity, size_t oldCap) {
     size_t cap = *capacity;
     if (cap > oldCap && cap < 2u * oldCap) cap = 2u * oldCap;
     *capacity = cap;
     return static_cast<char*>(malloc(cap + 1u));
 }
 
-void _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE12_M_constructEmc(
-    RawString* s, size_t n, char c) {
+static void strConstructImpl(RawString* s, size_t n, char c) {
     if (n > 15u) {
         s->data = static_cast<char*>(malloc(n + 1u));
         s->allocatedCap = n;
@@ -63,8 +57,7 @@ void _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE12_M_constructEmc(
     s->data[n] = '\0';
 }
 
-RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_mutateEmmPKcm(
-    RawString* s, size_t pos, size_t len1, const char* src, size_t len2) {
+static RawString* strMutateImpl(RawString* s, size_t pos, size_t len1, const char* src, size_t len2) {
     size_t howMuch = s->length - pos - len1;
     size_t newLen = s->length + len2 - len1;
     size_t newCap = growCap(s->capacity(), newLen);
@@ -80,8 +73,7 @@ RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_mutateEmmPKc
     return s;
 }
 
-RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE10_M_replaceEmmPKcm(
-    RawString* s, size_t pos, size_t len1, const char* src, size_t len2) {
+static RawString* strReplaceImpl(RawString* s, size_t pos, size_t len1, const char* src, size_t len2) {
     size_t oldLen = s->length;
     size_t newLen = oldLen - len1 + len2;
     if (newLen <= s->capacity()) {
@@ -101,12 +93,10 @@ RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE10_M_replaceEmmP
         s->data[newLen] = '\0';
         return s;
     }
-    return _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_mutateEmmPKcm(
-        s, pos, len1, src, len2);
+    return strMutateImpl(s, pos, len1, src, len2);
 }
 
-RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_appendEPKcm(
-    RawString* s, const char* src, size_t len) {
+static RawString* strAppendImpl(RawString* s, const char* src, size_t len) {
     size_t newLen = s->length + len;
     if (newLen <= s->capacity()) {
         if (src && len > 0) memcpy(s->data + s->length, src, len);
@@ -114,35 +104,24 @@ RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_appendEPKcm(
         s->data[newLen] = '\0';
         return s;
     }
-    return _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_mutateEmmPKcm(
-        s, s->length, 0, src, len);
+    return strMutateImpl(s, s->length, 0, src, len);
 }
 
-void _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_assignERKS4_(
-    RawString* dst, const RawString* src) {
-    if (dst == src) return;
-    _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE10_M_replaceEmmPKcm(
-        dst, 0, dst->length, src->data, src->length);
-}
-
-void _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE8_M_eraseEmm(
-    RawString* s, size_t pos, size_t n) {
+static void strEraseImpl(RawString* s, size_t pos, size_t n) {
     size_t tail = s->length - pos - n;
     if (tail > 0) memmove(s->data + pos, s->data + pos + n, tail);
     s->length -= n;
     s->data[s->length] = '\0';
 }
 
-size_t _ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEcm(
-    const RawString* s, char c, size_t pos) {
+static size_t strFindCharImpl(const RawString* s, char c, size_t pos) {
     for (size_t i = pos; i < s->length; ++i) {
         if (s->data[i] == c) return i;
     }
     return ~static_cast<size_t>(0);
 }
 
-size_t _ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEPKcmm(
-    const RawString* s, const char* needle, size_t pos, size_t n) {
+static size_t strFindStrImpl(const RawString* s, const char* needle, size_t pos, size_t n) {
     if (n == 0) return pos <= s->length ? pos : ~static_cast<size_t>(0);
     if (pos + n > s->length) return ~static_cast<size_t>(0);
     for (size_t i = pos; i + n <= s->length; ++i) {
@@ -166,8 +145,7 @@ static const size_t kPrimes[] = {
     14033, 28411, 57557, 116731, 236897, 480881, 976369, 1982627
 };
 
-RehashResult _ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm(
-    const PrimePolicy* self, size_t nBkt, size_t nElt, size_t nIns) {
+static RehashResult rehashImpl(const PrimePolicy* self, size_t nBkt, size_t nElt, size_t nIns) {
     size_t total = nElt + nIns;
     if (total <= self->nextResize) return {false, 0};
     float mlf = self->maxLoadFactor > 0.1f ? self->maxLoadFactor : 1.0f;
@@ -181,6 +159,38 @@ RehashResult _ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm(
     const_cast<PrimePolicy*>(self)->nextResize = static_cast<size_t>(static_cast<float>(chosen) * mlf);
     return {true, chosen};
 }
+
+} // namespace
+
+extern "C" {
+
+void _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_assignERKS4_(
+    RawString* dst, const RawString* src) {
+    if (dst == src) return;
+    strReplaceImpl(dst, 0, dst->length, src->data, src->length);
+}
+
+#if defined(__LP64__) || defined(_LP64)
+char* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_createERmm(RawString* s, size_t* c, size_t o) { return strCreateImpl(s, c, o); }
+void _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE12_M_constructEmc(RawString* s, size_t n, char c) { strConstructImpl(s, n, c); }
+RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_mutateEmmPKcm(RawString* s, size_t p, size_t l1, const char* src, size_t l2) { return strMutateImpl(s, p, l1, src, l2); }
+RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE10_M_replaceEmmPKcm(RawString* s, size_t p, size_t l1, const char* src, size_t l2) { return strReplaceImpl(s, p, l1, src, l2); }
+RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_appendEPKcm(RawString* s, const char* src, size_t l) { return strAppendImpl(s, src, l); }
+void _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE8_M_eraseEmm(RawString* s, size_t p, size_t n) { strEraseImpl(s, p, n); }
+size_t _ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEcm(const RawString* s, char c, size_t p) { return strFindCharImpl(s, c, p); }
+size_t _ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEPKcmm(const RawString* s, const char* n, size_t p, size_t l) { return strFindStrImpl(s, n, p, l); }
+RehashResult _ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm(const PrimePolicy* s, size_t nb, size_t ne, size_t ni) { return rehashImpl(s, nb, ne, ni); }
+#else
+char* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_createERjj(RawString* s, size_t* c, size_t o) { return strCreateImpl(s, c, o); }
+void _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE12_M_constructEjc(RawString* s, size_t n, char c) { strConstructImpl(s, n, c); }
+RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_mutateEjjPKcj(RawString* s, size_t p, size_t l1, const char* src, size_t l2) { return strMutateImpl(s, p, l1, src, l2); }
+RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE10_M_replaceEjjPKcj(RawString* s, size_t p, size_t l1, const char* src, size_t l2) { return strReplaceImpl(s, p, l1, src, l2); }
+RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_appendEPKcj(RawString* s, const char* src, size_t l) { return strAppendImpl(s, src, l); }
+void _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE8_M_eraseEjj(RawString* s, size_t p, size_t n) { strEraseImpl(s, p, n); }
+size_t _ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEcj(const RawString* s, char c, size_t p) { return strFindCharImpl(s, c, p); }
+size_t _ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEPKcjj(const RawString* s, const char* n, size_t p, size_t l) { return strFindStrImpl(s, n, p, l); }
+RehashResult _ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEjjj(const PrimePolicy* s, size_t nb, size_t ne, size_t ni) { return rehashImpl(s, nb, ne, ni); }
+#endif
 
 // Dead-code read-only pointers from uncalled PPCCPU formatting helper
 void* _ZTVNSt7__cxx1119basic_ostringstreamIcSt11char_traitsIcESaIcEEE[8] = {};

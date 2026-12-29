@@ -1,8 +1,12 @@
+export PATH := $(HOME)/.local/bin:$(HOME)/.local/cross/bin:$(PATH)
+
 PLATFORM ?= pc_x86_64
+PLAT_NATIVE_PPC ?= 0
 
 BUILD      := build
 PLAT_DIR   := platform/$(PLATFORM)
 PLAT_BUILD := $(BUILD)/$(PLATFORM)
+PLAT_LINK_TARGET ?= $(PLAT_BUILD)/classicmac-os.elf
 CORE_DIR   := ../src
 
 # Portable kernel + ClassicMac core flags (BSP platform.mk supplies PLAT_FLAGS)
@@ -17,16 +21,21 @@ KERNEL_OBJS := $(PLAT_BUILD)/kruntime.o \
                $(PLAT_BUILD)/sandbox.o \
                $(PLAT_BUILD)/kmain.o
 
+.DEFAULT_GOAL := all
+
+include $(PLAT_DIR)/platform.mk
+
 CORE_OBJS := $(PLAT_BUILD)/core_memory.o \
              $(PLAT_BUILD)/core_m68k.o \
-             $(PLAT_BUILD)/core_ppc.o \
              $(PLAT_BUILD)/core_quickdraw.o \
              $(PLAT_BUILD)/core_color_qd.o \
              $(PLAT_BUILD)/core_fonts.o
 
-.DEFAULT_GOAL := all
+ifneq ($(PLAT_NATIVE_PPC),1)
+CORE_OBJS += $(PLAT_BUILD)/core_ppc.o
+endif
 
-include $(PLAT_DIR)/platform.mk
+$(PLAT_LINK_TARGET): $(CORE_OBJS)
 
 CXXFLAGS := $(BASE_CXXFLAGS) $(PLAT_FLAGS)
 

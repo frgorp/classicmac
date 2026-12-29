@@ -17,19 +17,25 @@ baremetal/
 │   └── klibcxx.cpp             # Minimal freestanding C++17 string/hash runtime
 └── platform/
     ├── pc_x86_64/              # LIVE: Multiboot1 x86_64 PC (QEMU, Bochs, VirtualBox, GRUB2)
+    ├── ofw_ppc/                # LIVE: Apple PowerPC G3/G4/G5 Open Firmware (ZERO PPC emulation!)
     ├── rpi_aarch64/            # Porting skeleton: Raspberry Pi 4/5 (AArch64)
     └── uefi_mac_x86_64/        # Porting skeleton: Intel Mac / MacBook (UEFI GOP)
 ```
 
-## Build & Run (`pc_x86_64`)
+## Build & Run
 ```bash
+# Generic x86_64 PC (Multiboot1 + Bochs VBE)
 make -C baremetal PLATFORM=pc_x86_64
-~/.local/bin/qemu-system-x86_64 -kernel baremetal/build/classicmac-os.elf -m 256M -vga std -serial stdio
+make -C baremetal PLATFORM=pc_x86_64 run-qemu
+
+# Apple PowerPC G3 / G4 / G5 (Open Firmware IEEE-1275, ZERO PPC emulation!)
+make -C baremetal PLATFORM=ofw_ppc
+make -C baremetal PLATFORM=ofw_ppc run-qemu-g4   # or run-qemu-g3
 ```
 
-## Adding a New Platform (Raspberry Pi, Intel Mac, PowerPC Mac)
+## Adding a New Platform (Raspberry Pi, Intel Mac, etc.)
 1. Create `platform/<board>/` with `platform.mk`, boot stub, and `hal_<board>.cpp`.
-2. Implement the functions in `include/bm/hal.h` (display framebuffer, timer hook, fault hook + `saveContext`/`restoreContext`, debug output, input, guard page).
+2. Implement the functions in `include/bm/hal.h` (display framebuffer, timer hook, fault hook + `saveContext`/`restoreContext`, debug output, input, guard page, `flushInstructionCache`).
 3. Build with `make -C baremetal PLATFORM=<board>` — **zero edits to `kernel/` or `include/` required**.
 
-See `platform/rpi_aarch64/README.md` and `platform/uefi_mac_x86_64/README.md` (which also outlines a PowerPC Open Firmware BSP).
+See `platform/ofw_ppc/README.md`, `platform/rpi_aarch64/README.md`, and `platform/uefi_mac_x86_64/README.md`.
