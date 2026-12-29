@@ -1360,7 +1360,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
         writeMem64(mem_, ram, ea, val);
     };
 
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(PPC_FORCE_SWITCH_LOOP)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(PPC_FORCE_SWITCH_LOOP) && !defined(__EMSCRIPTEN__)
 #define PPC_THREADED 1
     __extension__ static const void* const kOpTable[64] = {
         &&op_ill, &&op_ill, &&op_ill, &&op_3,   &&op_ill, &&op_ill, &&op_ill, &&op_7,

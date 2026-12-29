@@ -1,11 +1,13 @@
 #include "mac_audio.h"
+#if !defined(__EMSCRIPTEN__)
 #include <SDL.h>
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstring>
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <dlfcn.h>
 #endif
 
@@ -78,6 +80,11 @@ void MacAudio::setVolume(float vol) {
 bool MacAudio::init() {
     if (initialized_) return true;
 
+#if defined(__EMSCRIPTEN__)
+    driverName_ = "webaudio";
+    initialized_ = true;
+    return true;
+#else
     if (SDL_WasInit(SDL_INIT_AUDIO) == 0) {
         SDL_InitSubSystem(SDL_INIT_AUDIO);
     }
@@ -112,9 +119,11 @@ bool MacAudio::init() {
 
     driverName_ = "unavailable";
     return false;
+#endif
 }
 
 void MacAudio::shutdown() {
+#if !defined(__EMSCRIPTEN__)
     if (pulseRunning_.exchange(false)) {
         if (pulseThread_.joinable()) pulseThread_.join();
     }
@@ -122,11 +131,12 @@ void MacAudio::shutdown() {
         SDL_CloseAudioDevice(sdlDeviceId_);
         sdlDeviceId_ = 0;
     }
+#endif
     initialized_ = false;
 }
 
 bool MacAudio::tryStartLinuxPulseFallback() {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
     return false;
 #else
     void* lib = dlopen("libpulse-simple.so.0", RTLD_LAZY);

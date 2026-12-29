@@ -1,6 +1,8 @@
 build/
 build-linux/
 build-win64/
+build-wasm/
+web/dist/
 build-macweb-*/
 .deps/
 *.ppm

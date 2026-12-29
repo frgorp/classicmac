@@ -2,11 +2,15 @@
 
 An immediately launchable **Classic Macintosh (Mac OS 7.5.5 / Motorola 68000–68020 & PowerPC G3)** emulator written in **C++17** with a self-contained **SDL2 + OpenGL + Dear ImGui** frontend — **no proprietary Apple ROM dump or System boot disk required**.
 
-Just build and run `./classicmac` (Linux) or `classicmac.exe` (Windows x64) to boot straight into a working Color or Monochrome Mac OS 7.5.5 desktop — or pass `--open <app.sit/.dsk/.bin>` to directly unpack and launch vintage 68k, PowerPC, and Fat-binary Macintosh software with real Color QuickDraw, live streaming sound/music, and persistent saves.
+Just build and run `./classicmac` (Linux) or `classicmac.exe` (Windows x64) to boot straight into a working Color or Monochrome Mac OS 7.5.5 desktop — run it directly in any browser via **WebAssembly** ([`web/`](web/README.md), auto-deployed to GitHub Pages via [`.github/workflows/pages.yml`](.github/workflows/pages.yml)) — or pass `--open <app.sit/.dsk/.bin>` to directly unpack and launch vintage 68k, PowerPC, and Fat-binary Macintosh software with real Color QuickDraw, live streaming sound/music, and persistent saves.
 
 ---
 
 ## Screenshots
+
+| ClassicMac WebAssembly — Mac OS 7.5.5 Desktop in the Browser (Platinum Shell + IDBFS) | ClassicMac WebAssembly — Live PowerPC App (`72 MB` 32-Bit `EXT_RAM` + Web Audio) |
+| :---: | :---: |
+| ![ClassicMac WebAssembly Desktop](docs/screenshots/wasm_browser_desktop.png) | ![ClassicMac WebAssembly PowerPC](docs/screenshots/wasm_browser_iron_crusade.png) |
 
 | `Iron Crusade: Sector 40K` — Combined Arms (Crusade + Solar Guard) Live in ClassicMac PPC | `Iron Crusade: Sector 40K` — Solar Guard Regiment (Tanks, Artillery, Officer Aura & SFX) |
 | :---: | :---: |

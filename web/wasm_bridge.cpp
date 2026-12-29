@@ -1,0 +1,548 @@
+#include "memory.h"
+#include "m68k.h"
+#include "quickdraw.h"
+#include "toolbox.h"
+#include "mac_desktop.h"
+#include "mac_audio.h"
+#include "sdl_app.h"
+
+#include <emscripten/emscripten.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace mac {
+namespace {
+
+void getWasmPhosphorColors(PhosphorMode m, uint8_t& wr, uint8_t& wg, uint8_t& wb,
+                           uint8_t& br, uint8_t& bg, uint8_t& bb) {
+    switch (m) {
+        case PhosphorMode::PureBW:
+            wr = 255; wg = 255; wb = 255; br = 0; bg = 0; bb = 0; break;
+        case PhosphorMode::WarmPaper:
+            wr = 247; wg = 243; wb = 230; br = 24; bg = 22; bb = 18; break;
+        case PhosphorMode::ClassicCRT:
+        default:
+            wr = 236; wg = 242; wb = 248; br = 18; bg = 22; bb = 28; break;
+    }
+}
+
+const MacCursor* resolveWasmCursor(const MacDesktop& desktop, const Toolbox& tb,
+                                   const PPCColorCursor** outColorCursor) {
+    if (outColorCursor) *outColorCursor = nullptr;
+    if (desktop.isBooting() || desktop.isCursorHidden()) return nullptr;
+    if (desktop.isRunningPPCApp()) {
+        if (const PPCColorCursor* cc = desktop.ppcToolbox().activeColorCursor()) {
+            if (outColorCursor) *outColorCursor = cc;
+        }
+        if (const MacCursor* custom = desktop.ppcToolbox().activeCustomCursor()) return custom;
+        if (const MacCursor* custom = desktop.activeCustomCursor()) return custom;
+        if (desktop.ppcToolbox().isOverSelectableText()) {
+            return &QuickDraw::standardCursor(CURSOR_IBEAM);
+        }
+        return &QuickDraw::standardCursor(CURSOR_ARROW);
+    }
+    if (const MacCursor* custom = desktop.activeCustomCursor()) return custom;
+    CursorType ct = desktop.activeCursor();
+    if (ct == CURSOR_ARROW) {
+        bool webContext = tb.isAppRunning();
+        if (!webContext) {
+            if (const DeskWindow* aw = desktop.activeWindow()) {
+                webContext = (!aw->shaded && aw->kind == DeskWinKind::WebBrowser);
+            }
+        }
+        if (webContext && tb.webEngine().isOverSelectableText()) {
+            return &QuickDraw::standardCursor(CURSOR_IBEAM);
+        }
+    }
+    return &QuickDraw::standardCursor(ct);
+}
+
+void buildWasmRGBAFramebuffer(const Memory& mem, const QuickDraw& qd, PhosphorMode phosphor,
+                              const MacCursor* cursor, MacPoint cursorPos,
+                              std::vector<uint32_t>& outRGBA,
+                              const PPCColorCursor* colorCursor) {
+    const int sw = static_cast<int>(mem.screenWidth());
+    const int sh = static_cast<int>(mem.screenHeight());
+    const int rowBytes = static_cast<int>(mem.screenRowBytes());
+    outRGBA.resize(static_cast<size_t>(sw) * static_cast<size_t>(sh));
+
+    if (mem.indexedColorMode()) {
+        qd.renderIndexedToRGBA(outRGBA.data());
+    } else if (qd.colorMode()) {
+        const uint8_t* cfb = qd.colorFramebuffer();
+        if (cfb) {
+            const size_t n = static_cast<size_t>(sw) * static_cast<size_t>(sh);
+            uint32_t* dst = outRGBA.data();
+            for (size_t i = 0; i < n; ++i) {
+                dst[i] = detail::packRGBA(cfb[0], cfb[1], cfb[2]);
+                cfb += 3;
+            }
+        } else {
+            std::fill(outRGBA.begin(), outRGBA.end(), detail::packRGBA(255, 255, 255));
+        }
+    } else {
+        uint8_t wr, wg, wb, br, bg, bb;
+        getWasmPhosphorColors(phosphor, wr, wg, wb, br, bg, bb);
+        const uint32_t whitePx = detail::packRGBA(wr, wg, wb);
+        const uint32_t blackPx = detail::packRGBA(br, bg, bb);
+        const uint8_t* fb = mem.framebuffer();
+        const int fullBytes = sw >> 3;
+        for (int y = 0; y < sh; ++y) {
+            const uint8_t* srcRow = fb + static_cast<size_t>(y) * static_cast<size_t>(rowBytes);
+            uint32_t* dstRow = outRGBA.data() + static_cast<size_t>(y) * static_cast<size_t>(sw);
+            for (int bx = 0; bx < fullBytes; ++bx) {
+                const uint8_t b = srcRow[bx];
+                uint32_t* p = dstRow + (bx << 3);
+                p[0] = (b & 0x80u) ? blackPx : whitePx;
+                p[1] = (b & 0x40u) ? blackPx : whitePx;
+                p[2] = (b & 0x20u) ? blackPx : whitePx;
+                p[3] = (b & 0x10u) ? blackPx : whitePx;
+                p[4] = (b & 0x08u) ? blackPx : whitePx;
+                p[5] = (b & 0x04u) ? blackPx : whitePx;
+                p[6] = (b & 0x02u) ? blackPx : whitePx;
+                p[7] = (b & 0x01u) ? blackPx : whitePx;
+            }
+            for (int x = fullBytes << 3; x < sw; ++x) {
+                const bool black = (srcRow[x >> 3] & (0x80u >> (x & 7))) != 0;
+                dstRow[x] = black ? blackPx : whitePx;
+            }
+        }
+    }
+
+    if (colorCursor) {
+        const int baseX = cursorPos.h - colorCursor->hotH;
+        const int baseY = cursorPos.v - colorCursor->hotV;
+        for (int r = 0; r < 16; ++r) {
+            const int gy = baseY + r;
+            if (gy < 0 || gy >= sh) continue;
+            uint32_t* dstRow = outRGBA.data() + static_cast<size_t>(gy) * static_cast<size_t>(sw);
+            for (int c = 0; c < 16; ++c) {
+                const int gx = baseX + c;
+                if (gx < 0 || gx >= sw) continue;
+                const uint32_t px = colorCursor->rgba[static_cast<size_t>(r * 16 + c)];
+                if ((px & 0xFF000000u) == 0u) continue;
+                dstRow[gx] = detail::packRGBA(
+                    static_cast<uint8_t>((px >> 16) & 0xFFu),
+                    static_cast<uint8_t>((px >> 8) & 0xFFu),
+                    static_cast<uint8_t>(px & 0xFFu));
+            }
+        }
+    } else if (cursor) {
+        const uint32_t blackPx = detail::packRGBA(0, 0, 0);
+        const uint32_t whitePx = detail::packRGBA(255, 255, 255);
+        const int baseX = cursorPos.h - cursor->hotH;
+        const int baseY = cursorPos.v - cursor->hotV;
+        for (int r = 0; r < 16; ++r) {
+            const int gy = baseY + r;
+            if (gy < 0 || gy >= sh) continue;
+            const uint16_t dRow = cursor->data[r];
+            const uint16_t mRow = cursor->mask[r];
+            uint32_t* dstRow = outRGBA.data() + static_cast<size_t>(gy) * static_cast<size_t>(sw);
+            for (int c = 0; c < 16; ++c) {
+                const int gx = baseX + c;
+                if (gx < 0 || gx >= sw) continue;
+                const uint16_t bit = static_cast<uint16_t>(0x8000u >> c);
+                const bool d = (dRow & bit) != 0;
+                const bool m = (mRow & bit) != 0;
+                if (!m && !d) continue;
+                dstRow[gx] = d ? blackPx : whitePx;
+            }
+        }
+    }
+}
+
+struct WasmClassicMac {
+    Memory mem;
+    M68kCPU cpu;
+    QuickDraw qd;
+    Toolbox tb;
+    MacDesktop desktop;
+    MacAudio audio;
+    CursorFlickerGuard cursorGuard;
+    PhosphorMode phosphor = PhosphorMode::ClassicCRT;
+    std::vector<uint32_t> rgbaBuf;
+    std::string clipboardText;
+    std::string lastStatus;
+    std::string lastActiveApp;
+    int lastAlertVolume = 5;
+    double mipsWindowStartSec = 0.0;
+    uint64_t mipsWindowInsns = 0;
+    double liveMips = 0.0;
+
+    WasmClassicMac()
+        : cpu(mem), qd(mem), tb(mem, cpu, qd), desktop(mem, cpu, qd, tb) {
+        audio.init();
+        tb.setAudio(&audio);
+        desktop.ppcToolbox().setAudio(&audio);
+        desktop.ppcToolbox().setWebEngine(&tb.webEngine());
+        desktop.onBeep = [this]() { audio.playBeep(); };
+        tb.onGetClipboard = [this]() -> std::string { return clipboardText; };
+        tb.onSetClipboard = [this](const std::string& text) { clipboardText = text; };
+        desktop.ppcToolbox().onGetClipboard = tb.onGetClipboard;
+        desktop.ppcToolbox().onSetClipboard = tb.onSetClipboard;
+        desktop.setTurboSpeed(true);
+        desktop.setWallpapersDir("/wallpapers");
+        desktop.setExternalAppsDir("/mac_apps");
+        desktop.onRequestResolution = [this](int w, int h) {
+            int cw = std::clamp(w & ~1, 512, static_cast<int>(MAX_DISPLAY_WIDTH));
+            int ch = std::clamp(h, 342, static_cast<int>(MAX_DISPLAY_HEIGHT));
+            desktop.applyDisplayResolution(cw, ch);
+        };
+    }
+
+    void init(int width, int height, bool colorMode, bool fastBoot) {
+        qd.setColorMode(colorMode);
+        qd.setHiResMode(width > static_cast<int>(SCREEN_WIDTH) || height > static_cast<int>(SCREEN_HEIGHT));
+        desktop.reset(fastBoot);
+        if (width >= 512 && height >= 342) {
+            int cw = std::clamp(width & ~1, 512, static_cast<int>(MAX_DISPLAY_WIDTH));
+            int ch = std::clamp(height, 342, static_cast<int>(MAX_DISPLAY_HEIGHT));
+            desktop.applyDisplayResolution(cw, ch);
+        }
+        lastAlertVolume = desktop.alertVolume();
+        if (!fastBoot && desktop.playBootChimeEnabled()) {
+            audio.playStartupChime();
+        }
+        renderNow();
+    }
+
+    void renderNow() {
+        desktop.render();
+        const PPCColorCursor* rawColorCur = nullptr;
+        const MacCursor* rawCur = resolveWasmCursor(desktop, tb, &rawColorCur);
+        const PPCColorCursor* colorCur = nullptr;
+        const MacCursor* cur = cursorGuard.filter(desktop.isBooting(), desktop.isCursorHidden(),
+                                                  rawCur, rawColorCur, &colorCur);
+        buildWasmRGBAFramebuffer(mem, qd, phosphor, cur, desktop.cursorPos(), rgbaBuf, colorCur);
+        mem.clearDisplayDirty();
+    }
+
+    void tick() {
+        desktop.tick();
+        if (desktop.alertVolume() != lastAlertVolume) {
+            lastAlertVolume = desktop.alertVolume();
+            audio.setVolume(std::clamp(static_cast<float>(lastAlertVolume) / 7.0f, 0.0f, 1.0f));
+        }
+        renderNow();
+
+        const double nowSec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const uint64_t totalInsns = cpu.totalInstructions + desktop.ppcCpu().totalInstructions;
+        if (mipsWindowStartSec <= 0.0 || totalInsns < mipsWindowInsns) {
+            mipsWindowStartSec = nowSec;
+            mipsWindowInsns = totalInsns;
+            liveMips = 0.0;
+        } else if (nowSec - mipsWindowStartSec >= 0.35) {
+            const double dt = nowSec - mipsWindowStartSec;
+            liveMips = static_cast<double>(totalInsns - mipsWindowInsns) / (dt * 1e6);
+            mipsWindowStartSec = nowSec;
+            mipsWindowInsns = totalInsns;
+        }
+        lastStatus = desktop.statusText();
+        lastActiveApp = desktop.activeAppName();
+    }
+};
+
+std::unique_ptr<WasmClassicMac> gApp;
+
+WasmClassicMac* app() {
+    if (!gApp) {
+        gApp = std::make_unique<WasmClassicMac>();
+    }
+    return gApp.get();
+}
+
+} // namespace
+} // namespace mac
+
+extern "C" {
+
+EMSCRIPTEN_KEEPALIVE
+int cm_init(int width, int height, int colorMode, int fastBoot) {
+    mac::app()->init(width, height, colorMode != 0, fastBoot != 0);
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_tick() {
+    mac::app()->tick();
+}
+
+EMSCRIPTEN_KEEPALIVE
+const uint8_t* cm_fb_ptr() {
+    auto* a = mac::app();
+    return a->rgbaBuf.empty() ? nullptr : reinterpret_cast<const uint8_t*>(a->rgbaBuf.data());
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_fb_width() {
+    return static_cast<int>(mac::app()->mem.screenWidth());
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_fb_height() {
+    return static_cast<int>(mac::app()->mem.screenHeight());
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_audio_mix(float* out, int numSamples) {
+    if (!out || numSamples <= 0) return;
+    mac::app()->audio.mixSamples(out, numSamples);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_audio_set_muted(int muted) {
+    mac::app()->audio.setMuted(muted != 0);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_audio_set_volume(float vol) {
+    mac::app()->audio.setVolume(vol);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_play_chime() {
+    mac::app()->audio.playStartupChime();
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_mouse_down(int x, int y, int shift, int cmd, int dblClick) {
+    mac::app()->desktop.onMouseDown(x, y, shift != 0, cmd != 0, dblClick != 0);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_mouse_right_click(int x, int y) {
+    mac::app()->desktop.onRightClick(x, y);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_mouse_move(int x, int y, int buttonDown) {
+    mac::app()->desktop.onMouseMove(x, y, buttonDown != 0);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_mouse_up(int x, int y) {
+    mac::app()->desktop.onMouseUp(x, y);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_mouse_wheel(int deltaY) {
+    mac::app()->desktop.onMouseWheel(deltaY);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_key_down(int ascii, int macVk, int shift, int cmd) {
+    mac::app()->desktop.onKeyDown(static_cast<uint8_t>(ascii & 0xFF),
+                                  static_cast<uint8_t>(macVk & 0xFF),
+                                  shift != 0, cmd != 0);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_key_up(int ascii, int macVk) {
+    mac::app()->desktop.onKeyUp(static_cast<uint8_t>(ascii & 0xFF),
+                                static_cast<uint8_t>(macVk & 0xFF));
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_set_key_map_bit(int macVk, int down) {
+    if (macVk < 0 || macVk > 127) return;
+    mac::app()->desktop.setKeyMapBit(static_cast<uint8_t>(macVk), down != 0);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_mount_file(const char* path, int autoLaunch) {
+    if (!path || !*path) return 0;
+    auto* a = mac::app();
+    std::string p(path);
+    std::error_code ec;
+    bool isDir = std::filesystem::is_directory(p, ec);
+    mac::DropAction act = mac::classifyDropAction(p, isDir);
+    if (act == mac::DropAction::SetWallpaper) {
+        if (a->desktop.setWallpaper(p)) {
+            a->lastStatus = "Applied wallpaper: " + std::filesystem::path(p).filename().string();
+            return 1;
+        }
+        a->lastStatus = "Failed to load wallpaper image.";
+        return 0;
+    }
+    if (act == mac::DropAction::MountDirectory) {
+        std::string msg;
+        std::string name = std::filesystem::path(p).filename().string();
+        bool ok = a->desktop.mountHostDirectory(p, name.empty() ? "Dropped Folder" : name, msg, true);
+        a->lastStatus = msg;
+        return ok ? 1 : 0;
+    }
+    std::string msg;
+    bool ok = a->desktop.mountExternalFile(p, msg, autoLaunch != 0);
+    a->lastStatus = msg;
+    return ok ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_launch_ppc_demo(const char* name) {
+    if (!name || !*name) return 0;
+    auto* a = mac::app();
+    if (a->desktop.isRunningPPCApp()) a->desktop.ppcToolbox().stopApplication();
+    if (a->tb.isAppRunning()) a->tb.stopApplication();
+    a->cursorGuard.reset();
+    std::string demo(name);
+    if (demo == "browser-ppc" || demo == "macweb-ppc") {
+        bool ok = a->desktop.launchBuiltinPPCApp("browser-ppc");
+        a->lastStatus = ok ? "Launched MacWeb (PPC)" : "Failed to launch MacWeb (PPC)";
+        return ok ? 1 : 0;
+    }
+    a->desktop.ppcToolbox().setAudio(&a->audio);
+    a->desktop.ppcToolbox().setWebEngine(&a->tb.webEngine());
+    std::string err;
+    bool ok = a->desktop.ppcToolbox().launchDemo(demo, err);
+    a->lastStatus = ok ? ("Launched " + demo) : ("Launch failed: " + err);
+    return ok ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_launch_68k_app(const char* name) {
+    if (!name || !*name) return 0;
+    auto* a = mac::app();
+    if (a->desktop.isRunningPPCApp()) a->desktop.ppcToolbox().stopApplication();
+    if (a->tb.isAppRunning()) a->tb.stopApplication();
+    a->cursorGuard.reset();
+    bool ok = a->desktop.launchBuiltin68kApp(name);
+    a->lastStatus = ok ? (std::string("Launched ") + name) : "Failed to launch 68k app";
+    return ok ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_stop_app() {
+    auto* a = mac::app();
+    if (a->desktop.isRunningPPCApp()) {
+        a->desktop.ppcToolbox().stopApplication();
+    }
+    if (a->tb.isAppRunning()) {
+        a->tb.stopApplication();
+    }
+    a->cursorGuard.reset();
+    a->lastStatus = "Returned to Mac OS 7.5.5 Finder";
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_reset(int fastBoot, int extensionsOff) {
+    auto* a = mac::app();
+    a->cursorGuard.reset();
+    a->desktop.reset(fastBoot != 0, extensionsOff != 0);
+    if (!fastBoot && a->desktop.playBootChimeEnabled()) {
+        a->audio.playStartupChime();
+    }
+    a->renderNow();
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_set_resolution(int w, int h) {
+    auto* a = mac::app();
+    int cw = std::clamp(w & ~1, 512, static_cast<int>(mac::MAX_DISPLAY_WIDTH));
+    int ch = std::clamp(h, 342, static_cast<int>(mac::MAX_DISPLAY_HEIGHT));
+    a->desktop.applyDisplayResolution(cw, ch);
+    a->renderNow();
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_set_color_mode(int color) {
+    auto* a = mac::app();
+    a->desktop.setColorMode(color != 0);
+    a->renderNow();
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_set_phosphor(int mode) {
+    auto* a = mac::app();
+    if (mode == 1) a->phosphor = mac::PhosphorMode::PureBW;
+    else if (mode == 2) a->phosphor = mac::PhosphorMode::WarmPaper;
+    else a->phosphor = mac::PhosphorMode::ClassicCRT;
+    a->renderNow();
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_set_turbo(int turbo) {
+    mac::app()->desktop.setTurboSpeed(turbo != 0);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_set_arch_pref(int pref) {
+    auto* a = mac::app();
+    if (pref == 1) a->desktop.setArchPref(mac::ArchPref::PPC);
+    else if (pref == 2) a->desktop.setArchPref(mac::ArchPref::M68k);
+    else a->desktop.setArchPref(mac::ArchPref::Auto);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_set_vfs_persist_dir(const char* dir) {
+    if (!dir) return;
+    mac::app()->desktop.setVfsPersistDir(dir);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_rediscover_apps() {
+    auto* a = mac::app();
+    a->desktop.setWallpapersDir("/wallpapers");
+    a->desktop.setExternalAppsDir("/mac_apps");
+    if (!a->desktop.isRunningPPCApp() && !a->tb.isAppRunning()) {
+        a->desktop.discoverExternalApps();
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_clipboard_set(const char* text) {
+    mac::app()->clipboardText = text ? text : "";
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* cm_clipboard_get() {
+    return mac::app()->clipboardText.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_is_app_running() {
+    auto* a = mac::app();
+    if (a->desktop.isRunningPPCApp()) return 2;
+    if (a->tb.isAppRunning()) return 1;
+    return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_is_indexed_color() {
+    return mac::app()->mem.indexedColorMode() ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_is_cursor_hidden() {
+    auto* a = mac::app();
+    return (a->desktop.isBooting() || a->desktop.isCursorHidden()) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* cm_get_status() {
+    return mac::app()->lastStatus.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* cm_get_active_app() {
+    return mac::app()->lastActiveApp.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE
+double cm_get_mips() {
+    return mac::app()->liveMips;
+}
+
+EMSCRIPTEN_KEEPALIVE
+uint32_t cm_get_ram_mb() {
+    return mac::app()->mem.totalLogicalRamBytes() / (1024u * 1024u);
+}
+
+} // extern "C"

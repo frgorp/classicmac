@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#if !defined(__EMSCRIPTEN__)
 #include <thread>
+#endif
 #include <unordered_map>
 #include <vector>
 
@@ -162,7 +164,9 @@ private:
     static constexpr int SAMPLE_RATE = 44100;
 
     bool initialized_ = false;
+#if !defined(__EMSCRIPTEN__)
     uint32_t sdlDeviceId_ = 0;
+#endif
     std::string driverName_ = "none";
 
     std::atomic<bool> muted_{false};
@@ -174,8 +178,10 @@ private:
     std::unordered_map<int, float> channelVolumes_;
 
     // Optional runtime dlopen("libpulse-simple.so.0") fallback on Linux containers without ALSA/Pulse dev headers
+#if !defined(__EMSCRIPTEN__)
     std::atomic<bool> pulseRunning_{false};
     std::thread pulseThread_;
+#endif
 
     void enqueuePcm(std::vector<float>&& samples, double srcRate, int channelId);
     static void sdlAudioCallback(void* userdata, uint8_t* stream, int len);

@@ -27,6 +27,9 @@ BUILD_PROF_WIN64       ?= build-system-profiler-win64
 BUILD_IR40_LINUX       ?= build-iron-crusade-linux
 BUILD_IR40_WIN64       ?= build-iron-crusade-win64
 BUILD_IR40_PPC         ?= build-iron-crusade-ppc
+BUILD_WASM             ?= build-wasm
+WASM_PORT              ?= 8088
+EMCMAKE                ?= emcmake
 MACWEB_PROXY_URL   ?= http://127.0.0.1:8080
 MACWEB_MODE        ?= STANDALONE
 MACWEB_WIDGETS     ?= TOOLBOX_EMU
@@ -41,7 +44,7 @@ JOBS               ?= $(shell nproc 2>/dev/null || echo 4)
         iron-crusade-linux iron-crusade-win64 iron-crusade-ppc \
         baremetal baremetal-qemu baremetal-ppc baremetal-ppc-qemu \
         baremetal-uefi baremetal-uefi-qemu baremetal-rpi baremetal-rpi-qemu \
-        mac-packages apps test check-all clean
+        wasm wasm-test wasm-serve mac-packages apps test check-all clean
 
 all: linux win64
 
@@ -257,6 +260,19 @@ baremetal-rpi:
 baremetal-rpi-qemu: baremetal-rpi
 	$(MAKE) -C baremetal PLATFORM=rpi_aarch64 run-qemu
 
+# Browser WebAssembly build (Emscripten -> static web/dist/ bundle for GitHub Pages / Cloudflare Pages)
+wasm:
+	$(EMCMAKE) $(CMAKE) -S web -B $(BUILD_WASM) -DCMAKE_BUILD_TYPE=Release
+	$(CMAKE) --build $(BUILD_WASM) -j$(JOBS)
+	@ls -lh web/dist/classicmac.js web/dist/classicmac.wasm web/dist/index.html
+
+wasm-test: wasm
+	node web/verify_wasm.mjs
+
+wasm-serve: wasm
+	@echo "Serving ClassicMac WebAssembly at http://127.0.0.1:$(WASM_PORT)/"
+	python3 -m http.server $(WASM_PORT) --directory web/dist
+
 # Build clean-room Classic Mac .bin (MacBinary II) & mountable HFS .dsk app suite
 mac-packages: linux
 	$(BUILD_LINUX)/macpkg --build-suite $(BUILD_LINUX)/mac_packages
@@ -279,5 +295,5 @@ clean:
 		$(BUILD_MACPAINT_LINUX) $(BUILD_MACPAINT_WIN64) $(BUILD_SIMPLETEXT_LINUX) $(BUILD_SIMPLETEXT_WIN64) \
 		$(BUILD_CALC_LINUX) $(BUILD_CALC_WIN64) $(BUILD_MOVIE_LINUX) $(BUILD_MOVIE_WIN64) \
 		$(BUILD_SCRIPT_LINUX) $(BUILD_SCRIPT_WIN64) $(BUILD_DFA_LINUX) $(BUILD_DFA_WIN64) \
-		$(BUILD_PROF_LINUX) $(BUILD_PROF_WIN64) $(BUILD_IR40_LINUX) $(BUILD_IR40_WIN64) $(BUILD_IR40_PPC) build
+		$(BUILD_PROF_LINUX) $(BUILD_PROF_WIN64) $(BUILD_IR40_LINUX) $(BUILD_IR40_WIN64) $(BUILD_IR40_PPC) $(BUILD_WASM) web/dist build
 	$(MAKE) -C baremetal clean

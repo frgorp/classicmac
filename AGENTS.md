@@ -53,6 +53,7 @@ classicmac/
 │   ├── disk_first_aid/         # Standalone HFS/MFS Disk First Aid (+ resources/disk_first_aid.r)
 │   └── system_profiler/        # Standalone Apple System Profiler (+ resources/system_profiler.r)
 ├── baremetal/                  # Portable bare-metal OS (platform-agnostic kernel/ + include/bm/hal.h + platform/<board>/ BSPs)
+├── web/                        # Browser WebAssembly port (Emscripten CMake, wasm_bridge.cpp, Platinum HTML5/Canvas/WebAudio shell & V8 verifier)
 ├── tools/macpkg/               # Clean-room Classic Mac MacBinary II (.bin), HFS (.dsk) & PEF app packager
 ├── cmake/multiversal_stubs/    # 16 clean-room MIT Classic Mac stub headers for REAL_MACOS=1 CI verification
 └── tests/                      # GoogleTest suite (665+ tests across CPU, ColorQD, PPC, Toolbox, OS 7.5.5, Browser, MacPkg, Baremetal Sandbox)
@@ -102,6 +103,9 @@ make baremetal-uefi     # Intel Mac / MacBook UEFI PE32+ BOOTX64.EFI
 make baremetal-uefi-qemu # Boot uefi_mac_x86_64 live in QEMU + OVMF GOP
 make baremetal-rpi      # Raspberry Pi 3B/4B AArch64 kernel8.img
 make baremetal-rpi-qemu # Boot rpi_aarch64 live in QEMU raspi3b
+make wasm               # Browser WebAssembly static bundle (web/dist/ via Emscripten)
+make wasm-test          # Run V8 WebAssembly end-to-end verification (node web/verify_wasm.mjs)
+make wasm-serve         # Serve web/dist/ locally on http://127.0.0.1:8088
 make mac-packages       # Emit clean-room MacBinary II (.bin) & 1.44 MB HFS (.dsk) app suite
 make check-all          # Full multi-platform verification matrix
 # Lean build (zero built-in PPC demos):
@@ -194,3 +198,6 @@ cmake -S . -B build-lean -DCLASSICMAC_WITH_PPC_DEMOS=OFF && cmake --build build-
 - **Wave 3 Classic 68k Games (`src/toolbox.cpp`, `tests/test_toolbox_apps.cpp`)**:
   - Added `0xA8EB _StdBits` (routing 5-arg `StdBits` into `colorQD_.copyBits()` targeting `currentPort_` `portPixMap`/BitMap — unlocks **SimCity 2000 1.1** live 256-color isometric city), `0xABCA _DeviceLoop` (invoking guest Pascal `drawingProc(depth, flags, mainGDevice, userData)` via `userItemFinishTramp_` — unlocks **Musical Space Invaders 2.0**), `0xAA60..0xAA65` Menu Color Table Manager (`_GetMCInfo` allocates a real 30-byte `MCTableHandle` terminated by `mctLastIDIndic = -99`), `CurResFile` scoping in `resolveFontNum()`/`resolveFontName()` (skipping `appResourceFork()` when `curResFile() == SYS_RES_REFNUM` — unlocks **Ultima III 1.3**), and `BufPtr (0x010C) = ScrnBase (0x0824)` in `launchApplication()` (clearing Dark Castle 1's high-memory check).
   - Newly verified live 68k classics: **SimCity 2000 1.1** (live 256-color isometric terrain, toolbar & RCI bars), **Ultima III 1.3** (live 256-color party vs dragon), **Musical Space Invaders 2.0**, **The Oregon Trail** (full-art title & `Travel the Trail` intro), and **Lode Runner** (MFS 1984 menu bar & High Scores).
+- **Browser WebAssembly Port & GitHub Pages CI (`web/`, `.github/workflows/pages.yml`, `src/mac_audio.{h,cpp}`, `src/m68k.cpp`, `src/ppc.cpp`, `browser/src/{http_client,web_engine}.cpp`)**:
+  - Self-contained Emscripten build (`web/CMakeLists.txt`, `make wasm`) compiles the full C++17 ClassicMac core (`68020`, `PowerPC G3`, 64 MB 32-bit `MemoryProfile`, Color QuickDraw, Web Audio mixer, HFS/MFS/StuffIt/NDIF/MOOF, `litehtml` + `QuickJS-ng`, built-in PPC demos, wallpapers, and external `mac_apps/`) via a zero-SDL2/zero-ImGui C ABI bridge (`web/wasm_bridge.cpp`) into a ~3.0 MB gzipped static `web/dist/` bundle (`classicmac.wasm` + `classicmac.js` + Platinum HTML5/Canvas/WebAudio/Drag-and-Drop/IDBFS shell).
+  - **Invariants**: Always compile & link `web/` with `-fwasm-exceptions` (required so `std::filesystem`/`std::stoi` `try/catch` blocks unwind instead of aborting), `-DMACWEB_NO_THREADS=1` (100% single-threaded so GitHub Pages works with zero COOP/COEP headers), `-DPPC_FORCE_SWITCH_LOOP=1 -DM68K_FORCE_SWITCH_LOOP=1` (portable `br_table` dispatch), and `-sENVIRONMENT=web,node` so `node web/verify_wasm.mjs` (`make wasm-test`) verifies boot, audio RMS, 72 MB PPC execution, and clean 8 MB exit in CI before `.github/workflows/pages.yml` deploys to GitHub Pages.

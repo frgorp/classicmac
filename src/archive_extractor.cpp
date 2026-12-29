@@ -1496,6 +1496,7 @@ bool ArchiveExtractor::extractStuffItClassic(const std::vector<uint8_t>& raw, si
 
     if (outVol.files.empty()) {
         if (skippedEncrypted > 0) errorMsg = "StuffIt archive entries are password-encrypted.";
+        else if (errorMsg.empty() && skippedUnsupported > 0) errorMsg = "StuffIt archive uses an unsupported compression method.";
         else if (errorMsg.empty()) errorMsg = "No extractable files found in StuffIt archive.";
         return false;
     }

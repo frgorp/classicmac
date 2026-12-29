@@ -25,7 +25,7 @@
 #pragma GCC diagnostic pop
 #endif
 
-#if !defined(MACWEB_REAL_MACOS) && !defined(_WIN32)
+#if !defined(MACWEB_REAL_MACOS) && !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #  include <dlfcn.h>
 #  include <unistd.h>
 #elif defined(_WIN32)
@@ -254,7 +254,7 @@ static std::vector<uint8_t> decodeBase64(const std::string& in) {
 // =========================================================================
 // Dynamic WebP Decoder (Linux x64 runtime dlopen("libwebp.so"), safe on m68k/ppc/Retro68)
 // =========================================================================
-#if !defined(MACWEB_REAL_MACOS) && !defined(_WIN32)
+#if !defined(MACWEB_REAL_MACOS) && !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 namespace {
 struct DynWebP {
     using PFN_WebPDecodeRGBA = uint8_t* (*)(const uint8_t*, size_t, int*, int*);
@@ -353,7 +353,7 @@ static bool decodeImageBytes(const uint8_t* data, size_t len, DecodedImage& out)
     }
 
     // 2. WebP ("RIFF....WEBP") via dynamic libwebp on desktop Linux
-#if !defined(MACWEB_REAL_MACOS) && !defined(_WIN32)
+#if !defined(MACWEB_REAL_MACOS) && !defined(_WIN32) && !defined(__EMSCRIPTEN__)
     if (len >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0) {
         if (gWebP.load()) {
             int w = 0, h = 0;

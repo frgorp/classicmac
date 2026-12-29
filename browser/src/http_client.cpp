@@ -18,6 +18,8 @@
 #elif defined(_WIN32)
 #  include <windows.h>
 #  include <winhttp.h>
+#elif defined(__EMSCRIPTEN__)
+// Browser WebAssembly sandbox: external cross-origin HTTP sockets are unavailable directly.
 #else
 #  include <dlfcn.h>
 #endif
@@ -1301,6 +1303,40 @@ HttpResponse HttpClient::request(const std::string& method, const std::string& u
                                  const std::vector<std::pair<std::string, std::string>>& extraHeaders,
                                  int timeoutSec) {
     return winHttpRequest(method, url, body, {}, timeoutSec, {}, {}, contentType, extraHeaders);
+}
+
+#elif defined(__EMSCRIPTEN__)
+
+static HttpResponse wasmUnsupportedHttp(const std::string& url) {
+    HttpResponse res;
+    res.finalUrl = url;
+    res.statusCode = 0;
+    res.ok = false;
+    res.error = "Direct external HTTP requests are blocked by browser CORS in WebAssembly mode. Use built-in about: pages or local HTML files.";
+    return res;
+}
+
+HttpResponse HttpClient::get(const std::string& url, int /*timeoutSec*/) {
+    return wasmUnsupportedHttp(url);
+}
+
+HttpResponse HttpClient::getWithReferer(const std::string& url, const std::string& /*referer*/, int /*timeoutSec*/) {
+    return wasmUnsupportedHttp(url);
+}
+
+HttpResponse HttpClient::getConditional(const std::string& url, const std::string& /*referer*/, int /*timeoutSec*/) {
+    return wasmUnsupportedHttp(url);
+}
+
+HttpResponse HttpClient::post(const std::string& url, const std::string& /*formBody*/, int /*timeoutSec*/) {
+    return wasmUnsupportedHttp(url);
+}
+
+HttpResponse HttpClient::request(const std::string& /*method*/, const std::string& url,
+                                 const std::string& /*body*/, const std::string& /*contentType*/,
+                                 const std::vector<std::pair<std::string, std::string>>& /*extraHeaders*/,
+                                 int /*timeoutSec*/) {
+    return wasmUnsupportedHttp(url);
 }
 
 #else // Linux (x64, m68k, ppc): self-contained dlopen("libcurl.so.4") — zero dev-header dependency!

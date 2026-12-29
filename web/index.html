@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ClassicMac Web — ROM-Free Mac OS 7.5.5 (68020 &amp; PowerPC) in WebAssembly</title>
+  <meta name="description" content="Run Mac OS 7.5.5, Motorola 68020, and PowerPC classic Macintosh software directly in your browser via WebAssembly — zero Apple ROM or System disk required.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <header class="control-strip" role="banner">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+            <rect x="3" y="2" width="18" height="20" rx="2" fill="#e6e3da" stroke="#2c2d30" stroke-width="1.5"/>
+            <rect x="6" y="5" width="12" height="9" rx="1" fill="#252830" stroke="#2c2d30" stroke-width="1"/>
+            <rect x="9" y="8" width="1.6" height="2" fill="#e8f0f8"/>
+            <rect x="13.4" y="8" width="1.6" height="2" fill="#e8f0f8"/>
+            <path d="M9.5 11.7c1.2 1 3.8 1 5 0" stroke="#e8f0f8" stroke-width="1.2" stroke-linecap="round"/>
+            <rect x="13" y="17.2" width="5" height="1.4" rx="0.5" fill="#4f5258"/>
+            <circle cx="7.2" cy="17.9" r="1" fill="#3a9e52"/>
+          </svg>
+        </div>
+        <h1 class="brand-title">ClassicMac</h1>
+        <span id="telemetry-pill" class="telemetry-pill" aria-live="polite">Loading WASM&hellip;</span>
+      </div>
+
+      <div class="controls-group" role="toolbar" aria-label="Emulator controls">
+        <input id="file-input" type="file" multiple hidden
+               accept=".sit,.hqx,.sea,.bin,.dsk,.img,.hfv,.image,.moof,.pef,.rsrc,.png,.jpg,.jpeg,.bmp">
+        <button id="btn-open" class="plat-btn plat-btn-primary" type="button" title="Open a Classic Mac archive, disk image, or PowerPC app">
+          Open File&hellip;
+        </button>
+
+        <label class="select-wrap" for="sel-launch">
+          <span class="sr-only">Quick launch demo</span>
+          <select id="sel-launch" class="plat-select" aria-label="Quick launch built-in app">
+            <option value="">Launch App&hellip;</option>
+            <optgroup label="PowerPC Games &amp; Flagships">
+              <option value="ext:IronCrusade_40K.pef">Iron Crusade 40K (PPC)</option>
+            </optgroup>
+            <optgroup label="Built-in PowerPC Showcases">
+              <option value="ppc:mandelbrot-ppc">Mandelbrot (PPC)</option>
+              <option value="ppc:raytrace-ppc">Raytracer (PPC)</option>
+              <option value="ppc:cube3d-ppc">3D Solid Renderer (PPC)</option>
+              <option value="ppc:maze3d-ppc">3D Maze Explorer (PPC)</option>
+              <option value="ppc:plasma-ppc">Plasma &amp; Fire Lab (PPC)</option>
+              <option value="ppc:life-ppc">Conway's Life (PPC)</option>
+              <option value="ppc:synth-ppc">Synth &amp; Scope (PPC)</option>
+              <option value="ppc:particles-ppc">Particle Physics (PPC)</option>
+              <option value="ppc:graphcalc-ppc">Graphing Calc (PPC)</option>
+              <option value="ppc:quickdraw-ppc">QuickDraw Showcase (PPC)</option>
+            </optgroup>
+            <optgroup label="Built-in PowerPC Arcade">
+              <option value="ppc:asteroids-ppc">Space Rocks (PPC)</option>
+              <option value="ppc:breakout-ppc">Brick Breaker (PPC)</option>
+              <option value="ppc:blocks-ppc">Falling Blocks (PPC)</option>
+              <option value="ppc:snake-ppc">Neon Snake (PPC)</option>
+              <option value="ppc:reversi-ppc">Classic Reversi AI (PPC)</option>
+            </optgroup>
+            <optgroup label="Built-in 68000 Apps">
+              <option value="68k:qd">QuickDraw (68k)</option>
+              <option value="68k:bounce">Bounce (68k)</option>
+              <option value="68k:moire">Moire (68k)</option>
+            </optgroup>
+          </select>
+        </label>
+
+        <label class="select-wrap" for="sel-display">
+          <span class="sr-only">Display mode</span>
+          <select id="sel-display" class="plat-select" aria-label="Display resolution and color mode">
+            <option value="1024x684:color" selected>1024&times;684 Color</option>
+            <option value="800x600:color">800&times;600 Color</option>
+            <option value="640x480:color">640&times;480 Mac II</option>
+            <option value="512x342:color">512&times;342 Classic</option>
+            <option value="512x342:mono-crt">512&times;342 Mono CRT</option>
+            <option value="512x342:mono-paper">512&times;342 Warm Paper</option>
+          </select>
+        </label>
+
+        <label class="select-wrap" for="sel-arch">
+          <span class="sr-only">CPU Architecture preference</span>
+          <select id="sel-arch" class="plat-select" aria-label="Fat binary CPU architecture preference" title="Preferred architecture for Fat binaries">
+            <option value="0" selected>CPU: Auto</option>
+            <option value="1">CPU: PPC</option>
+            <option value="2">CPU: 68k</option>
+          </select>
+        </label>
+
+        <button id="btn-crt" class="plat-btn" type="button" aria-pressed="false" title="Toggle subtle CRT scanlines &amp; glass shading">
+          CRT
+        </button>
+        <button id="btn-audio" class="plat-btn" type="button" aria-pressed="false" title="Mute or unmute Web Audio (44.1 kHz)">
+          Sound: On
+        </button>
+        <button id="btn-stop" class="plat-btn plat-btn-stop" type="button" hidden title="Exit active 68k/PowerPC app and return to Finder">
+          Stop App
+        </button>
+        <button id="btn-reset" class="plat-btn" type="button" title="Restart Mac OS 7.5.5">
+          Reboot
+        </button>
+        <button id="btn-fullscreen" class="plat-btn" type="button" title="Toggle fullscreen display">
+          Fullscreen
+        </button>
+      </div>
+    </header>
+
+    <main class="stage" id="stage">
+      <div class="monitor-housing" id="monitor-housing">
+        <div class="crt-bezel" id="crt-bezel">
+          <div class="canvas-viewport" id="canvas-viewport">
+            <canvas id="mac-screen" width="1024" height="684" tabindex="0"
+                    aria-label="ClassicMac Macintosh Display"></canvas>
+            <div class="crt-overlay" aria-hidden="true"></div>
+            <div id="boot-overlay" class="boot-overlay" role="status" aria-live="polite">
+              <div class="boot-card">
+                <div class="boot-mac-icon" aria-hidden="true"></div>
+                <p id="boot-message" class="boot-title">Starting ClassicMac&hellip;</p>
+                <p class="boot-sub">ROM-free Mac OS 7.5.5 &middot; Motorola 68020 &amp; PowerPC G3</p>
+                <div class="boot-progress"><div id="boot-bar" class="boot-bar"></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <footer class="monitor-chin">
+          <div class="chin-left">
+            <span class="power-led" id="power-led" aria-hidden="true"></span>
+            <span class="model-badge">Power Macintosh &middot; WebAssembly</span>
+            <span id="status-text" class="status-text">Drop any .sit, .dsk, .img, .img.bin, .moof, .hqx, .bin, or .pef file onto the screen to launch.</span>
+          </div>
+          <div class="chin-right">
+            <button id="btn-save-disk" class="chin-link" type="button" title="Flush Mac OS virtual disk changes to browser IndexedDB">
+              <span id="persist-state">IndexedDB</span>
+            </button>
+            <span id="perf-readout" class="perf-readout">60 FPS</span>
+          </div>
+        </footer>
+      </div>
+    </main>
+
+    <div id="drop-overlay" class="drop-overlay" hidden aria-hidden="true">
+      <div class="drop-card">
+        <p class="drop-title">Drop Classic Mac Software to Mount &amp; Launch</p>
+        <p class="drop-sub">Supports .sit (StuffIt 1.5&ndash;5.0), .hqx (BinHex), .bin (MacBinary), .dsk / .img (HFS, MFS, NDIF), .moof, .pef, and wallpapers</p>
+      </div>
+    </div>
+  </div>
+
+  <script src="classicmac.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1594,7 +1594,7 @@ int M68kCPU::runHot(int maxInstructions) {
     uint16_t op = 0;
     uint32_t opPC = 0;
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(M68K_FORCE_SWITCH_LOOP)
     static const void* const kJumpTable[FOP_COUNT] = {
         &&L_SLOW, &&L_NOP, &&L_RTS, &&L_ATRAP,
         &&L_MOVE_B_D_D, &&L_MOVE_W_D_D, &&L_MOVE_L_D_D,
@@ -2630,7 +2630,7 @@ L_LOOP_NEXT:
         M68K_DISPATCH();
     }
 
-#if !(defined(__GNUC__) || defined(__clang__))
+#if !((defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(M68K_FORCE_SWITCH_LOOP))
     }
 #endif
 
