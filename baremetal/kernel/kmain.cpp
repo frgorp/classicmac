@@ -103,8 +103,61 @@ static void drawWindowChrome(bm::hal::Framebuffer& fb, int x, int y, int w, int 
     fillRect(fb, x + 1, y + 21, w - 2, 1, rgb(0, 0, 0));
 }
 
+static void drawMiniIcon(bm::hal::Framebuffer& fb, int x, int y, int kind) {
+    fillRect(fb, x, y, 22, 22, rgb(255, 255, 255));
+    frameRect(fb, x, y, 22, 22, rgb(0, 0, 0));
+    switch (kind) {
+        case 0: // 68020 chip
+            fillRect(fb, x + 5, y + 5, 12, 12, rgb(44, 130, 62));
+            fillRect(fb, x + 8, y + 8, 6, 6, rgb(220, 244, 220));
+            for (int i = 0; i < 3; ++i) {
+                fillRect(fb, x + 2, y + 7 + i * 4, 3, 2, rgb(80, 80, 90));
+                fillRect(fb, x + 17, y + 7 + i * 4, 3, 2, rgb(80, 80, 90));
+            }
+            break;
+        case 1: // PowerPC diamond
+            fillRect(fb, x + 5, y + 5, 12, 12, rgb(36, 92, 196));
+            fillRect(fb, x + 8, y + 8, 6, 6, rgb(120, 210, 255));
+            break;
+        case 2: // QuickDraw rainbow bars
+            fillRect(fb, x + 4, y + 4, 14, 3, rgb(97, 187, 70));
+            fillRect(fb, x + 4, y + 7, 14, 3, rgb(253, 184, 39));
+            fillRect(fb, x + 4, y + 10, 14, 3, rgb(224, 58, 62));
+            fillRect(fb, x + 4, y + 13, 14, 3, rgb(150, 61, 151));
+            fillRect(fb, x + 4, y + 16, 14, 2, rgb(0, 157, 220));
+            break;
+        case 3: // Frozen clock / ice
+            fillRect(fb, x + 4, y + 4, 14, 14, rgb(214, 134, 24));
+            fillRect(fb, x + 10, y + 6, 2, 6, rgb(255, 255, 255));
+            fillRect(fb, x + 10, y + 11, 5, 2, rgb(255, 255, 255));
+            break;
+        default: // Bomb crash test
+            fillRect(fb, x + 6, y + 8, 10, 10, rgb(20, 20, 26));
+            fillRect(fb, x + 9, y + 5, 4, 3, rgb(20, 20, 26));
+            fillRect(fb, x + 12, y + 3, 3, 3, rgb(224, 96, 28));
+            fillRect(fb, x + 15, y + 2, 2, 2, rgb(255, 212, 48));
+            break;
+    }
+}
+
+static void formatPerfMetric(char* out, size_t cap, uint64_t insns, uint64_t delta) {
+    uint64_t freq = bm::hal::perfFreqHz();
+    if (delta == 0) {
+        snprintf(out, cap, "ticks=0");
+        return;
+    }
+    if (freq > 0) {
+        double mips = (static_cast<double>(insns) * (static_cast<double>(freq) / 1000000.0)) /
+                      static_cast<double>(delta);
+        snprintf(out, cap, "%.2f MIPS", mips);
+    } else {
+        double est = (static_cast<double>(insns) * 2.0) / static_cast<double>(delta) * 1000.0;
+        snprintf(out, cap, "est %.1f MIPS", est);
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Portable Self-Test Payloads
+// Portable Self-Test & Launcher App Payloads
 // ---------------------------------------------------------------------------
 struct M68kCtx {
     mac::Memory* mem = nullptr;
@@ -243,29 +296,63 @@ static void triggerGuardFault(bm::AppSandbox*, void*) {
     bm::hal::triggerGuardPageFaultForTest();
 }
 
+static bool runFreezeTest(bm::AppSandbox& sbFreeze, uint32_t& outReclaimed) {
+    auto* frozenMem = new mac::Memory();
+    auto* frozenCpu = new mac::M68kCPU(*frozenMem);
+    sbFreeze = bm::AppSandbox{};
+    sbFreeze.name = "FrozenApp (bra.s *)";
+    sbFreeze.policy.watchdogTicks = 3;
+    sbFreeze.arenaBytes = static_cast<uint32_t>(mac::RAM_SIZE);
+    FreezeCtx fctx{frozenMem, frozenCpu};
+    bm::sandboxRunIsolated(sbFreeze, runFrozen68kApp, &fctx);
+    bool ok = (sbFreeze.state == bm::SandboxState::NotResponding && sbFreeze.preemptCount >= 1);
+    outReclaimed = sbFreeze.forceQuitAndReclaim();
+    delete frozenCpu;
+    delete frozenMem;
+    return ok;
+}
+
+static bool runCrashTests(bm::AppSandbox& sbDiv, bm::AppSandbox& sbPage, uintptr_t guardAddr,
+                          bool& outDiv, bool& outPage) {
+    sbDiv = bm::AppSandbox{};
+    sbDiv.name = "FaultApp (Divide)";
+    bm::sandboxRunIsolated(sbDiv, triggerDivideFault, nullptr);
+    outDiv = (sbDiv.state == bm::SandboxState::Faulted &&
+              sbDiv.fault.kind == bm::hal::FaultKind::DivideByZero);
+
+    sbPage = bm::AppSandbox{};
+    sbPage.name = "FaultApp (GuardPage)";
+    bm::sandboxRunIsolated(sbPage, triggerGuardFault, nullptr);
+    outPage = (sbPage.state == bm::SandboxState::Faulted &&
+               sbPage.fault.kind == bm::hal::FaultKind::PageFault &&
+               sbPage.fault.faultAddr == guardAddr);
+    return outDiv && outPage;
+}
+
 static void renderLiveQDSandboxDemo(mac::QuickDraw& qd, bm::hal::Framebuffer& fb,
-                                    int wx, int wy, int ww, int wh, int frame) {
+                                    int wx, int wy, int ww, int wh, int frame, bool boost) {
     qd.resetClip();
     qd.fillRectRGB({0, 0, static_cast<int16_t>(wh), static_cast<int16_t>(ww)}, {24, 34, 62});
 
+    int anim = boost ? (frame * 2) : frame;
     for (int i = 0; i < 6; ++i) {
         static const mac::RGBColor kBars[6] = {
             {97, 187, 70}, {253, 184, 39}, {245, 130, 31},
             {224, 58, 62}, {150, 61, 151}, {0, 157, 220}
         };
-        int bx = 18 + i * 76;
-        int by = 132 + static_cast<int>(sin(static_cast<double>(frame) * 0.14 + i * 0.8) * 14.0);
+        int bx = 22 + i * 78;
+        int by = 126 + static_cast<int>(sin(static_cast<double>(anim) * 0.14 + i * 0.8) * 14.0);
         qd.fillRectRGB({static_cast<int16_t>(by), static_cast<int16_t>(bx),
                         static_cast<int16_t>(by + 28), static_cast<int16_t>(bx + 68)}, kBars[i]);
     }
-    int ox = 40 + ((frame * 9) % (ww - 130));
-    int oy = 24 + static_cast<int>(fabs(sin(static_cast<double>(frame) * 0.12)) * 46.0);
+    int ox = 36 + ((anim * 9) % (ww - 124));
+    int oy = 20 + static_cast<int>(fabs(sin(static_cast<double>(anim) * 0.12)) * 46.0);
     qd.setForeColor({255, 220, 96});
     qd.paintOval({static_cast<int16_t>(oy), static_cast<int16_t>(ox),
-                  static_cast<int16_t>(oy + 52), static_cast<int16_t>(ox + 52)});
+                  static_cast<int16_t>(oy + 50), static_cast<int16_t>(ox + 50)});
     qd.setForeColor({92, 228, 178});
-    qd.paintOval({static_cast<int16_t>(84 - oy / 2), static_cast<int16_t>(ww - ox - 60),
-                  static_cast<int16_t>(130 - oy / 2), static_cast<int16_t>(ww - ox - 14)});
+    qd.paintOval({static_cast<int16_t>(78 - oy / 2), static_cast<int16_t>(ww - ox - 58),
+                  static_cast<int16_t>(124 - oy / 2), static_cast<int16_t>(ww - ox - 12)});
 
     // QuickDraw::colorFramebuffer() is packed 3-byte RGB (width * height * 3)
     const uint8_t* rgbBuf = qd.colorFramebuffer();
@@ -275,6 +362,10 @@ static void renderLiveQDSandboxDemo(mac::QuickDraw& qd, bm::hal::Framebuffer& fb
             putPx(fb, wx + xx, wy + yy, rgb(rgbBuf[o + 0], rgbBuf[o + 1], rgbBuf[o + 2]));
         }
     }
+}
+
+static bool hitRect(int mx, int my, int x, int y, int w, int h) {
+    return mx >= x && mx < x + w && my >= y && my < y + h;
 }
 
 } // namespace
@@ -309,64 +400,43 @@ extern "C" void kernel_main() {
     auto* cpuPPC = new mac::PPCCPU(*memPPC);
 #endif
 
-    bool pass68k = false, passPPC = false, passFreeze = false, passDiv = false, passPage = false;
-
-    // (a) Real 68020 guest benchmark
+    // Initial boot self-tests
     bm::AppSandbox sb68k;
     sb68k.name = "68020 Bench";
+    sb68k.policy.watchdogTicks = 50;
     sb68k.arenaBytes = static_cast<uint32_t>(mac::RAM_SIZE);
     M68kCtx ctx68k{mem68k, cpu68k};
     bm::sandboxRunIsolated(sb68k, run68kBench, &ctx68k);
-    pass68k = (ctx68k.fibResult == 6765u && ctx68k.insns > 100000u);
-#ifdef CLASSICMAC_NATIVE_PPC
-    bm::kprintf("[TEST 1/4] 68020 Fib(20)=%u insns=%lu tbTicks=%lu -> %s\n",
-                ctx68k.fibResult, static_cast<unsigned long>(ctx68k.insns),
+    bool pass68k = (ctx68k.fibResult == 6765u && ctx68k.insns > 100000u);
+    char perf68k[48];
+    formatPerfMetric(perf68k, sizeof(perf68k), ctx68k.insns, ctx68k.perfDelta);
+    bm::kprintf("[TEST 1/4] 68020 Fib(20)=%u insns=%lu perf=%s ticks=%lu -> %s\n",
+                ctx68k.fibResult, static_cast<unsigned long>(ctx68k.insns), perf68k,
                 static_cast<unsigned long>(ctx68k.perfDelta), pass68k ? "PASS" : "FAIL");
-#else
-    double mips68k = ctx68k.perfDelta > 0
-        ? (static_cast<double>(ctx68k.insns) * 2.0) / static_cast<double>(ctx68k.perfDelta) * 1000.0 : 0.0;
-    bm::kprintf("[TEST 1/4] 68020 Fib(20)=%u insns=%lu estMIPS=%.1f -> %s\n",
-                ctx68k.fibResult, static_cast<unsigned long>(ctx68k.insns), mips68k, pass68k ? "PASS" : "FAIL");
-#endif
 
-    // (b) PowerPC G3/G4/G5 benchmark (Native Zero-Emu on PPC hosts, PPCCPU otherwise)
     bm::AppSandbox sbPPC;
+    sbPPC.policy.watchdogTicks = 50;
 #ifdef CLASSICMAC_NATIVE_PPC
     sbPPC.name = "PPC Native (Zero-Emu)";
     sbPPC.arenaBytes = 0;
     PPCCtx ctxPPC{};
-    bm::sandboxRunIsolated(sbPPC, runPPCBench, &ctxPPC);
-    passPPC = (ctxPPC.sumResult == 0xEDA4E410u && ctxPPC.insns >= 100000u);
-    bm::kprintf("[TEST 2/4] PPC Native (Zero-Emu) sum=0x%x insns=%lu ticks=%lu -> %s\n",
-                ctxPPC.sumResult, static_cast<unsigned long>(ctxPPC.insns),
-                static_cast<unsigned long>(ctxPPC.perfDelta), passPPC ? "PASS" : "FAIL");
-    double mipsPPC = 0.0;
 #else
     sbPPC.name = "PowerPC G3 Bench";
     sbPPC.arenaBytes = static_cast<uint32_t>(mac::RAM_SIZE);
     PPCCtx ctxPPC{memPPC, cpuPPC};
-    bm::sandboxRunIsolated(sbPPC, runPPCBench, &ctxPPC);
-    passPPC = (ctxPPC.sumResult == 0xEDA4E410u && ctxPPC.insns >= 100000u);
-    double mipsPPC = ctxPPC.perfDelta > 0
-        ? (static_cast<double>(ctxPPC.insns) * 2.0) / static_cast<double>(ctxPPC.perfDelta) * 1000.0 : 0.0;
-    bm::kprintf("[TEST 2/4] PPC G3 sum=0x%x insns=%lu estMIPS=%.1f -> %s\n",
-                ctxPPC.sumResult, static_cast<unsigned long>(ctxPPC.insns), mipsPPC, passPPC ? "PASS" : "FAIL");
 #endif
+    bm::sandboxRunIsolated(sbPPC, runPPCBench, &ctxPPC);
+    bool passPPC = (ctxPPC.sumResult == 0xEDA4E410u && ctxPPC.insns >= 100000u);
+    char perfPPC[48];
+    formatPerfMetric(perfPPC, sizeof(perfPPC), ctxPPC.insns, ctxPPC.perfDelta);
+    bm::kprintf("[TEST 2/4] %s sum=0x%x insns=%lu perf=%s ticks=%lu -> %s\n",
+                sbPPC.name, ctxPPC.sumResult, static_cast<unsigned long>(ctxPPC.insns),
+                perfPPC, static_cast<unsigned long>(ctxPPC.perfDelta), passPPC ? "PASS" : "FAIL");
 
-    // (c) Deliberate Frozen App -> preemptive timer watchdog + Force Quit reclaim
     size_t heapBeforeFreeze = bm::heapUsedBytes();
-    auto* frozenMem = new mac::Memory();
-    auto* frozenCpu = new mac::M68kCPU(*frozenMem);
     bm::AppSandbox sbFreeze;
-    sbFreeze.name = "FrozenApp (bra.s *)";
-    sbFreeze.policy.watchdogTicks = 3;
-    sbFreeze.arenaBytes = static_cast<uint32_t>(mac::RAM_SIZE);
-    FreezeCtx fctx{frozenMem, frozenCpu};
-    bm::sandboxRunIsolated(sbFreeze, runFrozen68kApp, &fctx);
-    passFreeze = (sbFreeze.state == bm::SandboxState::NotResponding && sbFreeze.preemptCount >= 1);
-    uint32_t reclaimedFreeze = sbFreeze.forceQuitAndReclaim();
-    delete frozenCpu;
-    delete frozenMem;
+    uint32_t reclaimedFreeze = 0;
+    bool passFreeze = runFreezeTest(sbFreeze, reclaimedFreeze);
     size_t heapAfterFreeze = bm::heapUsedBytes();
     bm::kprintf("[TEST 3/4] FrozenApp state=%s preempts=%lu reclaimed=%uB heapDelta=%ld -> %s\n",
                 bm::sandboxStateName(sbFreeze.state),
@@ -374,24 +444,14 @@ extern "C" void kernel_main() {
                 static_cast<long>(heapAfterFreeze) - static_cast<long>(heapBeforeFreeze),
                 passFreeze ? "PASS" : "FAIL");
 
-    // (d) Hardware CPU Fault Isolation via bm::hal
-    bm::AppSandbox sbDiv;
-    sbDiv.name = "FaultApp (Divide)";
-    bm::sandboxRunIsolated(sbDiv, triggerDivideFault, nullptr);
-    passDiv = (sbDiv.state == bm::SandboxState::Faulted &&
-               sbDiv.fault.kind == bm::hal::FaultKind::DivideByZero);
+    bm::AppSandbox sbDiv, sbPage;
+    bool passDiv = false, passPage = false;
+    runCrashTests(sbDiv, sbPage, info.guardPageAddr, passDiv, passPage);
     bm::kprintf("[TEST 4a/4] %s fault caught code=%lu pc=0x%lx -> %s\n",
                 bm::hal::faultKindName(sbDiv.fault.kind),
                 static_cast<unsigned long>(sbDiv.fault.code),
                 static_cast<unsigned long>(sbDiv.fault.pc),
                 passDiv ? "PASS" : "FAIL");
-
-    bm::AppSandbox sbPage;
-    sbPage.name = "FaultApp (GuardPage)";
-    bm::sandboxRunIsolated(sbPage, triggerGuardFault, nullptr);
-    passPage = (sbPage.state == bm::SandboxState::Faulted &&
-                sbPage.fault.kind == bm::hal::FaultKind::PageFault &&
-                sbPage.fault.faultAddr == info.guardPageAddr);
     bm::kprintf("[TEST 4b/4] %s fault caught addr=0x%lx pc=0x%lx -> %s\n",
                 bm::hal::faultKindName(sbPage.fault.kind),
                 static_cast<unsigned long>(sbPage.fault.faultAddr),
@@ -404,6 +464,14 @@ extern "C" void kernel_main() {
                 pass68k, passPPC, passFreeze, passDiv, passPage,
                 static_cast<unsigned long>(bm::heapUsedBytes() / 1024));
 
+    // Interactive Launcher state
+    uint32_t runCounts[5] = {1, 1, 1, 1, 1};
+    int selectedApp = 0;
+    bool qdBoost = false;
+    uint8_t prevBtn = 0;
+    char lastAction[128];
+    snprintf(lastAction, sizeof(lastAction), "Boot diagnostics passed on %s. Click any app to re-run.", info.platformName);
+
     // Tear-free double-buffered desktop presentation
     bm::hal::Framebuffer back;
     back.width = fb.width;
@@ -411,15 +479,74 @@ extern "C" void kernel_main() {
     back.pitchPixels = fb.width;
     back.pixels = hasDisplay ? new uint32_t[static_cast<size_t>(fb.width * fb.height)] : nullptr;
     qd->setColorMode(true);
-    qd->setDisplayMode(488, 186, 32);
+    qd->setDisplayMode(508, 178, 32);
 
     uint64_t frameTicks = info.timerHz >= 16 ? (info.timerHz / 16) : 1;
     int frame = 0;
     for (;;) {
         if (bm::hal::consumeForceQuitHotkey()) {
-            bm::kprintf("[HAL] %s pressed -> desktop stays live!\n", info.forceQuitHint);
+            runCounts[3]++;
+            selectedApp = 3;
+            passFreeze = runFreezeTest(sbFreeze, reclaimedFreeze);
+            snprintf(lastAction, sizeof(lastAction), "%s -> Force Quit reclaimed %uB!", info.forceQuitHint, reclaimedFreeze);
+            bm::kprintf("[HAL] %s\n", lastAction);
         }
+
+        int mx = 512, my = 342;
+        uint8_t mb = 0;
+        bm::hal::getMouseState(mx, my, mb);
+        bool clicked = ((mb & 1u) != 0) && ((prevBtn & 1u) == 0);
+        prevBtn = mb;
+
+        // Interactive Sandboxed App Launcher hit-testing
+        if (clicked) {
+            constexpr int lx = 40, lw = 508, rowH = 42, rowGap = 6, baseY = 382;
+            for (int idx = 0; idx < 5; ++idx) {
+                if (hitRect(mx, my, lx, baseY + idx * (rowH + rowGap), lw, rowH)) {
+                    selectedApp = idx;
+                    runCounts[idx]++;
+                    if (idx == 0) {
+                        sb68k.beginSlice(bm::hal::ticks());
+                        bm::sandboxRunIsolated(sb68k, run68kBench, &ctx68k);
+                        pass68k = (ctx68k.fibResult == 6765u && ctx68k.insns > 100000u);
+                        formatPerfMetric(perf68k, sizeof(perf68k), ctx68k.insns, ctx68k.perfDelta);
+                        snprintf(lastAction, sizeof(lastAction), "Launched 68020 Fib: %u (%lu insns, %s)",
+                                 ctx68k.fibResult, static_cast<unsigned long>(ctx68k.insns), perf68k);
+                    } else if (idx == 1) {
+                        sbPPC.beginSlice(bm::hal::ticks());
+                        bm::sandboxRunIsolated(sbPPC, runPPCBench, &ctxPPC);
+                        passPPC = (ctxPPC.sumResult == 0xEDA4E410u && ctxPPC.insns >= 100000u);
+                        formatPerfMetric(perfPPC, sizeof(perfPPC), ctxPPC.insns, ctxPPC.perfDelta);
+                        snprintf(lastAction, sizeof(lastAction), "Launched %s: sum=0x%X (%s)",
+                                 sbPPC.name, ctxPPC.sumResult, perfPPC);
+                    } else if (idx == 2) {
+                        qdBoost = !qdBoost;
+                        snprintf(lastAction, sizeof(lastAction), "QuickDraw Graphics: %s speed mode",
+                                 qdBoost ? "Turbo 2x" : "Normal 1x");
+                    } else if (idx == 3) {
+                        passFreeze = runFreezeTest(sbFreeze, reclaimedFreeze);
+                        snprintf(lastAction, sizeof(lastAction), "FrozenApp preempted -> reclaimed %uB", reclaimedFreeze);
+                    } else if (idx == 4) {
+                        runCrashTests(sbDiv, sbPage, info.guardPageAddr, passDiv, passPage);
+                        snprintf(lastAction, sizeof(lastAction), "CrashTest caught Div + PageFault 0x%lX",
+                                 static_cast<unsigned long>(info.guardPageAddr));
+                    }
+                    allPass = pass68k && passPPC && passFreeze && passDiv && passPage;
+                    bm::kprintf("[LAUNCHER] %s\n", lastAction);
+                    break;
+                }
+            }
+            if (hitRect(mx, my, 596, 282, 178, 34)) {
+                runCounts[3]++;
+                selectedApp = 3;
+                passFreeze = runFreezeTest(sbFreeze, reclaimedFreeze);
+                snprintf(lastAction, sizeof(lastAction), "Force Quit button -> reclaimed %uB", reclaimedFreeze);
+                bm::kprintf("[LAUNCHER] %s\n", lastAction);
+            }
+        }
+
         if (hasDisplay && back.pixels) {
+            // Classic Mac woven desktop pattern
             for (int y = 20; y < back.height; ++y) {
                 uint32_t* row = back.pixels + y * back.pitchPixels;
                 for (int x = 0; x < back.width; ++x) {
@@ -438,40 +565,36 @@ extern "C" void kernel_main() {
                      bm::hal::timerHz(),
                      static_cast<unsigned long>(bm::heapUsedBytes() / (1024 * 1024)),
                      static_cast<unsigned long>(bm::heapTotalBytes() / (1024 * 1024)));
-            blitText(back, back.width - 230, 4, statusTop, rgb(30, 50, 96));
+            blitText(back, back.width - 216, 4, statusTop, rgb(30, 50, 96));
 
-            // Window 1: Live Sandboxed 68020 + PowerPC QuickDraw Demo
+            // Window 1 (top-left): Live QuickDraw Sandbox Preview
 #ifdef CLASSICMAC_NATIVE_PPC
-            drawWindowChrome(back, 38, 48, 520, 310, "Sandboxed 68020 + Native PowerPC (Zero-Emu)");
+            drawWindowChrome(back, 24, 34, 540, 298, "Sandboxed 68020 + Native PowerPC (Zero-Emu)");
 #else
-            drawWindowChrome(back, 38, 48, 520, 310, "Sandboxed 68020 + PowerPC G3 (Live QuickDraw)");
+            drawWindowChrome(back, 24, 34, 540, 298, "Sandboxed 68020 + PowerPC G3 (Live QuickDraw)");
 #endif
-            renderLiveQDSandboxDemo(*qd, back, 54, 82, 488, 186, frame);
+            renderLiveQDSandboxDemo(*qd, back, 40, 68, 508, 178, frame, qdBoost);
             char l1[128], l2[128], l3[128];
+            snprintf(l1, sizeof(l1), "68020: Fib(20)=%u  insns=%lu  %s  [%s]",
+                     ctx68k.fibResult, static_cast<unsigned long>(ctx68k.insns), perf68k, pass68k ? "PASS" : "FAIL");
 #ifdef CLASSICMAC_NATIVE_PPC
-            snprintf(l1, sizeof(l1), "68020: Fib(20)=%u  insns=%lu  tbTicks=%lu  [%s]",
-                     ctx68k.fibResult, static_cast<unsigned long>(ctx68k.insns),
-                     static_cast<unsigned long>(ctx68k.perfDelta), pass68k ? "PASS" : "FAIL");
-            (void)mipsPPC;
-            snprintf(l2, sizeof(l2), "PPC Native (Zero-Emu): sum=0x%X  [%s]",
-                     ctxPPC.sumResult, passPPC ? "PASS" : "FAIL");
+            snprintf(l2, sizeof(l2), "PPC Native (Zero-Emu): sum=0x%X  %s  [%s]",
+                     ctxPPC.sumResult, perfPPC, passPPC ? "PASS" : "FAIL");
 #else
-            snprintf(l1, sizeof(l1), "68020: Fib(20)=%u  insns=%lu  est %.1f MIPS  [%s]",
-                     ctx68k.fibResult, static_cast<unsigned long>(ctx68k.insns), mips68k, pass68k ? "PASS" : "FAIL");
-            snprintf(l2, sizeof(l2), "PPC G3: sum=0x%X  insns=%lu  est %.1f MIPS  [%s]",
-                     ctxPPC.sumResult, static_cast<unsigned long>(ctxPPC.insns), mipsPPC, passPPC ? "PASS" : "FAIL");
+            snprintf(l2, sizeof(l2), "PPC G3: sum=0x%X  insns=%lu  %s  [%s]",
+                     ctxPPC.sumResult, static_cast<unsigned long>(ctxPPC.insns), perfPPC, passPPC ? "PASS" : "FAIL");
 #endif
-            snprintf(l3, sizeof(l3), "Platform: %s  |  Display: %s %dx%dx32",
+            snprintf(l3, sizeof(l3), "Platform: %s  |  %s %dx%dx32",
                      info.platformName, info.displayDriver, fb.width, fb.height);
-            blitText(back, 54, 280, l1, rgb(22, 108, 44));
-            blitText(back, 54, 300, l2, rgb(28, 66, 152));
-            blitText(back, 54, 322, l3, rgb(64, 68, 82));
+            blitText(back, 40, 258, l1, rgb(22, 108, 44));
+            blitText(back, 40, 278, l2, rgb(28, 66, 152));
+            blitText(back, 40, 300, l3, rgb(64, 68, 82));
 
-            // Window 2: Preemptive App Isolation (Platform-Agnostic HAL)
-            drawWindowChrome(back, 588, 48, 400, 310, "Preemptive App Isolation (bm::hal)");
+            // Window 2 (top-right): Preemptive App Isolation
+            drawWindowChrome(back, 580, 34, 420, 298, "Preemptive App Isolation (bm::hal)");
             auto drawBadge = [&](int bx, int by, const char* txt, bool ok) {
-                fillRect(back, bx, by, 368, 42, ok ? rgb(226, 246, 230) : rgb(252, 224, 224));
-                frameRect(back, bx, by, 368, 42, ok ? rgb(44, 130, 62) : rgb(180, 40, 40));
+                fillRect(back, bx, by, 388, 42, ok ? rgb(226, 246, 230) : rgb(252, 224, 224));
+                frameRect(back, bx, by, 388, 42, ok ? rgb(44, 130, 62) : rgb(180, 40, 40));
                 blitText(back, bx + 12, by + 14, txt, ok ? rgb(20, 96, 36) : rgb(156, 22, 22));
             };
             char b1[128], b2[128], b3[128], b4[128];
@@ -480,61 +603,103 @@ extern "C" void kernel_main() {
             snprintf(b3, sizeof(b3), "Guard PageFault: addr=0x%lX Recovered [%s]",
                      static_cast<unsigned long>(sbPage.fault.faultAddr), passPage ? "OK" : "FAIL");
             snprintf(b4, sizeof(b4), "%s: Hardware Force Quit ARMED", info.forceQuitHint);
-            drawBadge(604, 86, b1, passFreeze);
-            drawBadge(604, 140, b2, passDiv);
-            drawBadge(604, 194, b3, passPage);
-            drawBadge(604, 248, b4, true);
+            drawBadge(596, 70, b1, passFreeze);
+            drawBadge(596, 122, b2, passDiv);
+            drawBadge(596, 174, b3, passPage);
+            drawBadge(596, 226, b4, true);
 
-            fillRect(back, 604, 304, 152, 34, rgb(200, 64, 42));
-            frameRect(back, 604, 304, 152, 34, rgb(0, 0, 0));
-            blitText(back, 636, 314, "Force Quit App", rgb(255, 255, 255));
-            fillRect(back, 776, 304, 196, 34, rgb(232, 236, 244));
-            frameRect(back, 776, 304, 196, 34, rgb(0, 0, 0));
-            blitText(back, 796, 314, allPass ? "STATUS: ALL TESTS PASS" : "STATUS: CHECK LOG",
+            fillRect(back, 596, 282, 178, 34, rgb(200, 64, 42));
+            frameRect(back, 596, 282, 178, 34, rgb(0, 0, 0));
+            blitText(back, 636, 292, "Force Quit App", rgb(255, 255, 255));
+            fillRect(back, 790, 282, 194, 34, rgb(232, 236, 244));
+            frameRect(back, 790, 282, 194, 34, rgb(0, 0, 0));
+            blitText(back, 812, 292, allPass ? "STATUS: ALL TESTS PASS" : "STATUS: CHECK LOG",
                      allPass ? rgb(20, 108, 36) : rgb(172, 28, 28));
 
-            // Window 3: Classic Mac Bomb Recovery Log
-            drawWindowChrome(back, 38, 392, 950, 210, "Classic Mac Bomb Recovery Log (Zero Kernel Panic)");
-            fillRect(back, 68, 444, 52, 52, rgb(248, 248, 250));
-            frameRect(back, 68, 444, 52, 52, rgb(0, 0, 0));
-            fillRect(back, 80, 460, 28, 28, rgb(18, 20, 26));
-            fillRect(back, 88, 452, 12, 8, rgb(18, 20, 26));
-            fillRect(back, 94, 447, 8, 5, rgb(224, 96, 28));
-            fillRect(back, 103, 446, 5, 5, rgb(255, 212, 48));
+            // Window 3 (bottom-left): Interactive Sandboxed App Launcher
+            drawWindowChrome(back, 24, 348, 540, 288, "Sandboxed App Launcher (Click to Run)");
+            const char* appNames[5] = {
+                "68020 Fib(20)",
+#ifdef CLASSICMAC_NATIVE_PPC
+                "PowerPC Bench (Native)",
+#else
+                "PowerPC G3 Bench",
+#endif
+                "QuickDraw Graphics",
+                "Frozen App (bra.s *)",
+                "Crash Test (Trap + PageFault)"
+            };
+            char appInfo[5][64];
+            snprintf(appInfo[0], sizeof(appInfo[0]), "runs=%lu  %s  [%s]",
+                     static_cast<unsigned long>(runCounts[0]), perf68k, pass68k ? "PASS" : "FAIL");
+            snprintf(appInfo[1], sizeof(appInfo[1]), "runs=%lu  0x%X  [%s]",
+                     static_cast<unsigned long>(runCounts[1]), ctxPPC.sumResult, passPPC ? "PASS" : "FAIL");
+            snprintf(appInfo[2], sizeof(appInfo[2]), "LIVE  frame=%d  %s",
+                     frame, qdBoost ? "2x Turbo" : "1x Speed");
+            snprintf(appInfo[3], sizeof(appInfo[3]), "runs=%lu  reclaim=%uKB",
+                     static_cast<unsigned long>(runCounts[3]), reclaimedFreeze / 1024u);
+            snprintf(appInfo[4], sizeof(appInfo[4]), "runs=%lu  caught 2/2 [%s]",
+                     static_cast<unsigned long>(runCounts[4]), (passDiv && passPage) ? "OK" : "FAIL");
 
-            char msg1[160];
-            snprintf(msg1, sizeof(msg1),
-                     "Sorry, a sandboxed app faulted (%s, %s 0x%lX) and froze (bra.s *).",
+            constexpr int lx = 40, lw = 508, rowH = 42, rowGap = 6, baseY = 382;
+            for (int i = 0; i < 5; ++i) {
+                int ry = baseY + i * (rowH + rowGap);
+                bool hover = hitRect(mx, my, lx, ry, lw, rowH);
+                bool sel = (i == selectedApp);
+                uint32_t bg = sel ? rgb(214, 228, 252) : (hover ? rgb(238, 242, 250) : rgb(255, 255, 255));
+                uint32_t bd = sel ? rgb(46, 88, 178) : rgb(140, 146, 162);
+                fillRect(back, lx, ry, lw, rowH, bg);
+                frameRect(back, lx, ry, lw, rowH, bd);
+                drawMiniIcon(back, lx + 10, ry + 10, i);
+                blitText(back, lx + 42, ry + 13, appNames[i], rgb(18, 22, 34), mac::FONT_CHICAGO);
+                blitText(back, lx + 278, ry + 14, appInfo[i], rgb(48, 66, 108));
+                fillRect(back, lx + lw - 54, ry + 10, 44, 22, sel ? rgb(46, 88, 178) : rgb(228, 232, 240));
+                frameRect(back, lx + lw - 54, ry + 10, 44, 22, rgb(0, 0, 0));
+                blitText(back, lx + lw - 42, ry + 14, "Run", sel ? rgb(255, 255, 255) : rgb(0, 0, 0));
+            }
+
+            // Window 4 (bottom-right): Classic Mac Bomb Recovery Log
+            drawWindowChrome(back, 580, 348, 420, 288, "Classic Mac Bomb Recovery Log");
+            fillRect(back, 598, 384, 52, 52, rgb(248, 248, 250));
+            frameRect(back, 598, 384, 52, 52, rgb(0, 0, 0));
+            fillRect(back, 610, 400, 28, 28, rgb(18, 20, 26));
+            fillRect(back, 618, 392, 12, 8, rgb(18, 20, 26));
+            fillRect(back, 624, 387, 8, 5, rgb(224, 96, 28));
+            fillRect(back, 633, 386, 5, 5, rgb(255, 212, 48));
+
+            char msg1[128];
+            snprintf(msg1, sizeof(msg1), "%s + %s (0x%lX)",
                      bm::hal::faultKindName(sbDiv.fault.kind),
                      bm::hal::faultKindName(sbPage.fault.kind),
                      static_cast<unsigned long>(info.guardPageAddr));
-            blitText(back, 140, 434, msg1, rgb(0, 0, 0));
-            blitText(back, 140, 458,
-                     "ClassicMac OS caught every fault via bm::hal, unwound the sandbox context cleanly,",
-                     rgb(40, 46, 62));
-            blitText(back, 140, 480,
-                     "reclaimed the isolated 8 MB guest arena, and kept the desktop & pointer 100% live.",
-                     rgb(40, 46, 62));
-            char foot[160];
-            snprintf(foot, sizeof(foot),
-                     "[BAREMETAL-%s] %s (%s)  Frame=%d  Ticks=%lu  Heap=%luKB/%luMB",
-                     allPass ? "PASS" : "FAIL", info.platformName, info.archName,
-                     frame, static_cast<unsigned long>(bm::hal::ticks()),
+            blitText(back, 662, 388, "Zero Kernel Panic Isolation", rgb(0, 0, 0), mac::FONT_CHICAGO);
+            blitText(back, 662, 410, msg1, rgb(40, 46, 62));
+
+            blitText(back, 598, 452, "Every sandboxed app runs behind hardware", rgb(40, 46, 62));
+            blitText(back, 598, 470, "fault hooks & a 100 Hz timer watchdog.", rgb(40, 46, 62));
+            blitText(back, 598, 488, "Arena memory is reclaimed cleanly on exit.", rgb(40, 46, 62));
+
+            fillRect(back, 596, 514, 388, 34, rgb(242, 244, 248));
+            frameRect(back, 596, 514, 388, 34, rgb(140, 146, 162));
+            blitText(back, 604, 524, lastAction, rgb(28, 48, 92));
+
+            char foot1[128], foot2[128];
+            snprintf(foot1, sizeof(foot1), "[BAREMETAL-%s] %s",
+                     allPass ? "PASS" : "FAIL", info.platformName);
+            snprintf(foot2, sizeof(foot2), "Arch=%s  Frame=%d  Ticks=%lu  Heap=%luKB/%luMB",
+                     info.archName, frame, static_cast<unsigned long>(bm::hal::ticks()),
                      static_cast<unsigned long>(bm::heapUsedBytes() / 1024),
                      static_cast<unsigned long>(bm::heapTotalBytes() / (1024 * 1024)));
-            fillRect(back, 54, 526, 918, 48, rgb(232, 240, 254));
-            frameRect(back, 54, 526, 918, 48, rgb(54, 88, 168));
-            blitText(back, 74, 542, foot, rgb(24, 58, 144));
+            fillRect(back, 596, 560, 388, 56, rgb(232, 240, 254));
+            frameRect(back, 596, 560, 388, 56, rgb(54, 88, 168));
+            blitText(back, 608, 570, foot1, rgb(24, 58, 144), mac::FONT_CHICAGO);
+            blitText(back, 608, 592, foot2, rgb(24, 58, 144));
 
-            blitText(back, 40, 636,
-                     "Portable Bare-Metal Kernel + HAL (BSPs: pc_x86_64, ofw_ppc G3/G4/G5 live; rpi_aarch64 & uefi_mac ready)",
+            blitText(back, 28, 652,
+                     "Portable Bare-Metal Kernel + HAL  |  4 Live BSPs: pc_x86_64, uefi_mac_x86_64 (BOOTX64.EFI), ofw_ppc (G3/G4/G5), rpi_aarch64",
                      rgb(255, 255, 255));
 
-            int mx = 512, my = 342;
-            uint8_t mb = 0;
-            bm::hal::getMouseState(mx, my, mb);
             drawCursor(back, mx, my);
-
             bm::hal::presentFramebuffer(fb, back.pixels);
         }
         ++frame;

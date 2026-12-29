@@ -35,7 +35,9 @@ JOBS               ?= $(shell nproc 2>/dev/null || echo 4)
         simpletext-linux simpletext-win64 calculator-linux calculator-win64 \
         movieplayer-linux movieplayer-win64 script-editor-linux script-editor-win64 \
         disk-first-aid-linux disk-first-aid-win64 system-profiler-linux system-profiler-win64 \
-        baremetal baremetal-qemu baremetal-ppc baremetal-ppc-qemu apps test check-all clean
+        baremetal baremetal-qemu baremetal-ppc baremetal-ppc-qemu \
+        baremetal-uefi baremetal-uefi-qemu baremetal-rpi baremetal-rpi-qemu \
+        apps test check-all clean
 
 all: linux win64
 
@@ -194,6 +196,22 @@ baremetal-ppc:
 
 baremetal-ppc-qemu: baremetal-ppc
 	$(MAKE) -C baremetal PLATFORM=ofw_ppc run-qemu-g4
+
+# Intel Mac / MacBook UEFI PE32+ bare-metal OS (BOOTX64.EFI)
+baremetal-uefi:
+	$(MAKE) -C baremetal PLATFORM=uefi_mac_x86_64 all
+	@ls -lh baremetal/build/uefi_mac_x86_64/BOOTX64.EFI
+
+baremetal-uefi-qemu: baremetal-uefi
+	$(MAKE) -C baremetal PLATFORM=uefi_mac_x86_64 run-qemu
+
+# Raspberry Pi 3B / 4B AArch64 bare-metal OS (kernel8.img)
+baremetal-rpi:
+	$(MAKE) -C baremetal PLATFORM=rpi_aarch64 all
+	@ls -lh baremetal/build/rpi_aarch64/kernel8.img
+
+baremetal-rpi-qemu: baremetal-rpi
+	$(MAKE) -C baremetal PLATFORM=rpi_aarch64 run-qemu
 
 apps: macpaint-linux macpaint-win64 simpletext-linux simpletext-win64 \
       calculator-linux calculator-win64 movieplayer-linux movieplayer-win64 \

@@ -170,7 +170,17 @@ void _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_assignERKS4_(
     strReplaceImpl(dst, 0, dst->length, src->data, src->length);
 }
 
-#if defined(__LP64__) || defined(_LP64)
+#if defined(_WIN64)
+char* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_createERyy(RawString* s, size_t* c, size_t o) { return strCreateImpl(s, c, o); }
+void _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE12_M_constructEyc(RawString* s, size_t n, char c) { strConstructImpl(s, n, c); }
+RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_mutateEyyPKcy(RawString* s, size_t p, size_t l1, const char* src, size_t l2) { return strMutateImpl(s, p, l1, src, l2); }
+RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE10_M_replaceEyyPKcy(RawString* s, size_t p, size_t l1, const char* src, size_t l2) { return strReplaceImpl(s, p, l1, src, l2); }
+RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_appendEPKcy(RawString* s, const char* src, size_t l) { return strAppendImpl(s, src, l); }
+void _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE8_M_eraseEyy(RawString* s, size_t p, size_t n) { strEraseImpl(s, p, n); }
+size_t _ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEcy(const RawString* s, char c, size_t p) { return strFindCharImpl(s, c, p); }
+size_t _ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEPKcyy(const RawString* s, const char* n, size_t p, size_t l) { return strFindStrImpl(s, n, p, l); }
+RehashResult _ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEyyy(const PrimePolicy* s, size_t nb, size_t ne, size_t ni) { return rehashImpl(s, nb, ne, ni); }
+#elif defined(__LP64__) || defined(_LP64)
 char* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_createERmm(RawString* s, size_t* c, size_t o) { return strCreateImpl(s, c, o); }
 void _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE12_M_constructEmc(RawString* s, size_t n, char c) { strConstructImpl(s, n, c); }
 RawString* _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_mutateEmmPKcm(RawString* s, size_t p, size_t l1, const char* src, size_t l2) { return strMutateImpl(s, p, l1, src, l2); }

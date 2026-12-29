@@ -368,6 +368,26 @@ int sprintf(char* buf, const char* fmt, ...) {
     return r;
 }
 
+int __mingw_vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
+    return vsnprintf(buf, cap, fmt, ap);
+}
+
+int __mingw_snprintf(char* buf, size_t cap, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(buf, cap, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+int __mingw_sprintf(char* buf, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(buf, 4096, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
 // 100% portable C++ math helpers (zero arch-specific instructions)
 double fabs(double x) { return x < 0.0 ? -x : x; }
 float fabsf(float x) { return x < 0.0f ? -x : x; }
@@ -453,6 +473,7 @@ int __isnan(double x) { return x != x; }
 int __isinf(double x) { return fabs(x) == __builtin_huge_val(); }
 long time(long* t) { if (t) *t = 0; return 0; }
 int64_t __time64(int64_t* t) { if (t) *t = 0; return 0; }
+int64_t _time64(int64_t* t) { if (t) *t = 0; return 0; }
 void* __cxa_pure_virtual() { abort(); return nullptr; }
 int __cxa_atexit(void (*)(void*), void*, void*) { return 0; }
 int toupper(int c) { return (c >= 'a' && c <= 'z') ? c - 32 : c; }

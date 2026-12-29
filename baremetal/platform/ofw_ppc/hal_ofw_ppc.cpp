@@ -311,6 +311,7 @@ void beep(uint32_t, uint32_t) {}
 uint64_t ticks() { return g_ticks; }
 uint32_t timerHz() { return kTimerHz; }
 uint64_t perfCounter() { return readTimebase(); }
+uint64_t perfFreqHz() { return g_tbFreq; }
 
 void setMouseBounds(int w, int h) { g_mouseX = w / 2; g_mouseY = h / 2; }
 void getMouseState(int& x, int& y, uint8_t& buttons) {

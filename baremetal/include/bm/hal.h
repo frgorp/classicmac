@@ -67,6 +67,7 @@ void beep(uint32_t freqHz, uint32_t durationMs);
 uint64_t ticks();
 uint32_t timerHz();
 uint64_t perfCounter();
+uint64_t perfFreqHz(); // 0 if unknown/uncalibrated
 
 void setMouseBounds(int w, int h);
 void getMouseState(int& x, int& y, uint8_t& buttons);

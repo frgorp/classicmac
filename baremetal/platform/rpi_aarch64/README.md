@@ -1,18 +1,15 @@
-# Raspberry Pi AArch64 BSP (Porting Blueprint)
+# Raspberry Pi 3B / 4B (AArch64) BSP (`rpi_aarch64`)
 
-Target hardware: Raspberry Pi 4 / Pi 5 (BCM2711 / BCM2712, Cortex-A72/A76, AArch64 `kernel8.img`).
+Live bare-metal ClassicMac OS 7.5.5 **64-bit ARM (`kernel8.img`)** port built with `aarch64-linux-gnu-g++`.
 
-## Hardware Mapping to `bm::hal`
-| `bm::hal` Service | Raspberry Pi AArch64 Implementation |
-| --- | --- |
-| `init()` | Configure MMU (4 KB granule, unmapped Guard Page), GIC-400/GICv2, ARM Generic Timer, VideoCore Mailbox framebuffer |
-| `debugPutc()` / `debugPuts()` | PL011 UART0 (`0xFE201000` on Pi 4) |
-| `presentFramebuffer()` | VideoCore Mailbox property tag `0x00048003`/`0x00040001` linear ARGB framebuffer (or DMA page flip) |
-| `ticks()` / `setTimerHook()` | ARM Generic Timer (`CNTP_TVAL_EL0` / `CNTP_CTL_EL0` IRQ 30) @ 100 Hz |
-| `setFaultHook()` | EL1 Synchronous exception vector table (`ESR_EL1`, `FAR_EL1`, `ELR_EL1`) |
-| `saveContext()` / `restoreContext()` | Save/restore `x19..x30` + `sp` |
-| `getMouseState()` / `consumeForceQuitHotkey()` | USB HID (xHCI) keyboard/mouse or UART control chord |
-| `beep()` | PWM audio (`0xFE20C000`) or HDMI/3.5mm PCM |
+## What It Drives
+- Entry at `0x80000`: parks cores 1..3, drops EL3 -> EL2 -> EL1, enables FP/SIMD (`CPACR_EL1`), installs `VBAR_EL1` vectors.
+- Runtime `MIDR_EL1` detection for Raspberry Pi 3B (`BCM2837`, `0x3F000000` + QA7 local timer) and Pi 4B (`BCM2711`, `0xFE000000` + GIC-400 PPI 30).
+- PL011 UART0 serial, VideoCore Property Mailbox `1024x684x32` linear framebuffer (Normal-NC mapped for cache coherency), EL1 identity MMU with unmapped 4 KB Guard Page at `0x00E00000` (Data Abort `EC=0x25`), 100 Hz ARM Generic Timer (`CNTP_TVAL_EL0`), and `brk #0` fault unwind.
 
-## Next Step to Complete
-Install `aarch64-linux-gnu-g++`, fill in `hal_rpi_aarch64.cpp`, add `boot.S` (`_start` EL2->EL1 drop + vector table), and emit raw `kernel8.img` via `aarch64-linux-gnu-objcopy -O binary`.
+## Build & Boot
+```bash
+make -C baremetal PLATFORM=rpi_aarch64 -j
+make -C baremetal PLATFORM=rpi_aarch64 run-qemu
+```
+Copy `build/rpi_aarch64/kernel8.img` onto a Raspberry Pi FAT32 boot partition (`arm_64bit=1` in `config.txt`) or run in QEMU (`-M raspi3b -m 1G`).

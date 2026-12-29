@@ -251,6 +251,7 @@ uint64_t perfCounter() {
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     return (static_cast<uint64_t>(hi) << 32) | lo;
 }
+uint64_t perfFreqHz() { return 0; }
 
 void setMouseBounds(int w, int h) { g_mouseMaxW = w; g_mouseMaxH = h; }
 void getMouseState(int& x, int& y, uint8_t& buttons) {
