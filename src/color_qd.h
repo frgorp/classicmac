@@ -86,6 +86,7 @@ public:
     bool realColor(MacRGB16 rgb);
     void invertColor(MacRGB16& rgb);
     void setEntries(int16_t start, int16_t count, uint32_t aTablePtr);
+    void setHardwareDacEntries(int16_t start, int16_t count, uint32_t aTablePtr);
     void saveEntries(uint32_t srcTableH, uint32_t resultTableH, uint32_t selectionPtr);
     void restoreEntries(uint32_t srcTableH, uint32_t dstTableH, uint32_t selectionPtr);
     void syncClutToMemory(bool force = false);
@@ -119,6 +120,7 @@ public:
 
     // PixPat helpers & full color pattern fills
     uint32_t newPixPat();
+    uint32_t instantiatePixPatResource(uint32_t resH);
     void disposePixPat(uint32_t ppH);
     void makeRGBPat(uint32_t ppH, MacRGB16 rgb);
     void penPixPat(uint32_t portPtr, uint32_t ppH);

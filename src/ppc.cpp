@@ -2415,15 +2415,17 @@ uint32_t PPCCPU::callTVector(uint32_t tvecAddr,
     uint32_t tocPtr   = mem_.read32(tvecAddr + 4u);
     if (!codeAddr) return 0u;
 
-    // Save caller context across nested host->PPC invocation
+    // Save full caller volatile + context state across nested host->PPC invocation
+    // (VBL / Sound Manager callBackCmd / Deferred Task may preempt guest mid-trampoline,
+    // e.g. between `lwz r0,0(r12)` and `mtctr r0; bctr`, so r0/r11/r12/xer MUST be preserved!)
     uint32_t savedPc   = pc;
     uint32_t savedLr   = lr;
     uint32_t savedCtr  = ctr;
     uint32_t savedCr   = cr;
+    uint32_t savedXer  = xer;
     uint32_t savedR1   = gpr[1];
-    uint32_t savedR2   = gpr[2];
-    uint32_t savedRegs[8];
-    std::memcpy(savedRegs, &gpr[3], sizeof(savedRegs));
+    uint32_t savedRegs[13];
+    std::memcpy(savedRegs, &gpr[0], sizeof(savedRegs));
     bool savedYield = yieldRequested;
     bool savedHalted = halted;
     bool savedHitBp = hitBreakpoint;
@@ -2458,9 +2460,8 @@ uint32_t PPCCPU::callTVector(uint32_t tvecAddr,
     lr = savedLr;
     ctr = savedCtr;
     cr = savedCr;
-    gpr[1] = savedR1;
-    gpr[2] = savedR2;
-    std::memcpy(&gpr[3], savedRegs, sizeof(savedRegs));
+    xer = savedXer;
+    std::memcpy(&gpr[0], savedRegs, sizeof(savedRegs));
     yieldRequested = savedYield;
     halted = savedHalted || cbFault;
     hitBreakpoint = savedHitBp;

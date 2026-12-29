@@ -1018,6 +1018,32 @@ void ColorQD::setEntries(int16_t start, int16_t count, uint32_t aTablePtr) {
     lastQDErr_ = 0;
 }
 
+void ColorQD::setHardwareDacEntries(int16_t start, int16_t count, uint32_t aTablePtr) {
+    // Video driver cscSetEntries / cscDirectSetEntries updates only the hardware RAMDAC
+    // without clobbering the GDevice's logical ColorTable (so DrawPicture / Color2Index
+    // during fade-to-black -> draw -> fade-in still quantizes against the real palette).
+    if (!aTablePtr || count < 0) return;
+    uint32_t rgba[256];
+    std::memcpy(rgba, mem_.clutRGBA(), sizeof(rgba));
+    int n = static_cast<int>(count) + 1;
+    for (int i = 0; i < n; ++i) {
+        uint32_t src = aTablePtr + static_cast<uint32_t>(i) * 8u;
+        int16_t specVal = static_cast<int16_t>(mem_.read16(src + 0));
+        uint16_t r = mem_.read16(src + 2);
+        uint16_t g = mem_.read16(src + 4);
+        uint16_t b = mem_.read16(src + 6);
+        int dstSlot = (start >= 0) ? (start + i) : specVal;
+        if (dstSlot >= 0 && dstSlot < 256) {
+            rgba[dstSlot] = packRGBA(static_cast<uint8_t>(r >> 8),
+                                     static_cast<uint8_t>(g >> 8),
+                                     static_cast<uint8_t>(b >> 8));
+        }
+    }
+    mem_.setClutRGBA(rgba);
+    mem_.markVramDirty();
+    lastQDErr_ = 0;
+}
+
 void ColorQD::saveEntries(uint32_t srcTableH, uint32_t resultTableH, uint32_t selectionPtr) {
     if (!resultTableH) return;
     if (!srcTableH) srcTableH = mainClutHandle_;
@@ -1115,6 +1141,78 @@ uint32_t ColorQD::newPixPat() {
         mem_.writeBytes(p + 20, QuickDraw::PAT_BLACK.data(), 8);
     }
     return h;
+}
+
+uint32_t ColorQD::instantiatePixPatResource(uint32_t resH) {
+    if (!resH) return newPixPat();
+    uint32_t rp = mem_.derefHandle(resH);
+    uint32_t rsz = mem_.getHandleSize(resH);
+    if (!rp || rsz < 28u) return newPixPat();
+
+    // A 'ppat' resource stores self-relative byte offsets for patMap, patData, and pmTable.
+    uint16_t patType = mem_.read16(rp + 0u);
+    uint32_t outH = mem_.newHandle(28u, true);
+    if (!outH) return 0u;
+    uint32_t op = mem_.derefHandle(outH);
+    mem_.write16(op + 0u, patType);
+    uint8_t pat1[8];
+    mem_.readBytes(rp + 20u, pat1, 8u);
+    mem_.writeBytes(op + 20u, pat1, 8u);
+    if (patType == 0u) return outH;
+
+    uint32_t pmOff = mem_.read32(rp + 2u);
+    uint32_t dataOff = mem_.read32(rp + 6u);
+    if (pmOff < 28u || pmOff + 50u > rsz) {
+        mem_.write16(op + 0u, 0u);
+        return outH;
+    }
+
+    uint32_t pmH = mem_.newHandle(50u, true);
+    if (!pmH) { mem_.write16(op + 0u, 0u); return outH; }
+    uint32_t pmDst = mem_.derefHandle(pmH);
+    uint8_t pmBytes[50];
+    mem_.readBytes(rp + pmOff, pmBytes, 50u);
+    mem_.writeBytes(pmDst, pmBytes, 50u);
+    mem_.write32(op + 2u, pmH);
+
+    // Copy ColorTable (if present and within resource bounds)
+    uint32_t ctOff = mem_.read32(pmDst + 42u);
+    mem_.write32(pmDst + 42u, 0u);
+    if (ctOff >= 28u && ctOff + 8u <= rsz) {
+        uint16_t ctSize = mem_.read16(rp + ctOff + 6u);
+        uint32_t ctBytes = 8u + static_cast<uint32_t>(ctSize + 1u) * 8u;
+        if (ctOff + ctBytes <= rsz && ctBytes <= 8u + 256u * 8u) {
+            uint32_t ctH = mem_.newHandle(ctBytes, true);
+            if (ctH) {
+                uint32_t ctDst = mem_.derefHandle(ctH);
+                std::vector<uint8_t> buf(ctBytes);
+                mem_.readBytes(rp + ctOff, buf.data(), ctBytes);
+                mem_.writeBytes(ctDst, buf.data(), ctBytes);
+                mem_.write32(ctDst + 0u, nextCTSeed());
+                mem_.write32(pmDst + 42u, ctH);
+            }
+        }
+    }
+
+    // Copy pixel pattern data for indexed/direct patterns (patType == 1)
+    if (patType == 1u) {
+        int rb = static_cast<int>(mem_.read16(pmDst + 4u) & 0x3FFFu);
+        MacRect b = mem_.readRect(pmDst + 6u);
+        int h = b.height();
+        if (rb > 0 && h > 0) {
+            uint64_t dataBytes = static_cast<uint64_t>(rb) * static_cast<uint64_t>(h);
+            if (dataOff >= 28u && dataOff + dataBytes <= rsz && dataBytes <= 1024u * 1024u) {
+                uint32_t dH = mem_.newHandle(static_cast<uint32_t>(dataBytes), true);
+                if (dH) {
+                    std::vector<uint8_t> buf(static_cast<size_t>(dataBytes));
+                    mem_.readBytes(rp + dataOff, buf.data(), static_cast<uint32_t>(dataBytes));
+                    mem_.writeBytes(mem_.derefHandle(dH), buf.data(), static_cast<uint32_t>(dataBytes));
+                    mem_.write32(op + 6u, dH);
+                }
+            }
+        }
+    }
+    return outH;
 }
 
 void ColorQD::disposePixPat(uint32_t ppH) {

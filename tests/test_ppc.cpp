@@ -10595,5 +10595,269 @@ TEST(PPCToolboxTest, MacPkgSuiteGenerationAndMultiLeafCatalog) {
     EXPECT_EQ(manyVol.files.size(), 24u);
 }
 
+TEST(PPCToolboxTest, SndCallBackNonReentrantAndCallTVectorPreservesVolatileRegs) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    // 1. Verify PPCCPU::callTVector preserves r0, r11, r12, and xer across nested invocation!
+    uint32_t clobberCode = mem.newPtr(28u, true);
+    uint32_t clobberTvec = mem.newPtr(8u, true);
+    mem.write32(clobberCode + 0u,  0x38001234u); // li r0, 0x1234
+    mem.write32(clobberCode + 4u,  0x39605678u); // li r11, 0x5678
+    mem.write32(clobberCode + 8u,  0x398000ABu); // li r12, 0x00AB
+    mem.write32(clobberCode + 12u, 0x7C0103A6u); // mtxer r0
+    mem.write32(clobberCode + 16u, 0x38600042u); // li r3, 0x42
+    mem.write32(clobberCode + 20u, 0x4E800020u); // blr
+    mem.write32(clobberTvec + 0u,  clobberCode);
+    mem.write32(clobberTvec + 4u,  0u);
+    cpu.gpr[0]  = 0xDEADBEEFu;
+    cpu.gpr[11] = 0xCAFEBABEu;
+    cpu.gpr[12] = 0x11223344u;
+    cpu.xer     = 0x20000005u;
+    EXPECT_EQ(cpu.callTVector(clobberTvec, nullptr, 0u), 0x42u);
+    EXPECT_EQ(cpu.gpr[0],  0xDEADBEEFu);
+    EXPECT_EQ(cpu.gpr[11], 0xCAFEBABEu);
+    EXPECT_EQ(cpu.gpr[12], 0x11223344u);
+    EXPECT_EQ(cpu.xer,     0x20000005u);
+
+    // 2. Self-requeueing SndDoCommand(callBackCmd = 13) inside SndCallBack must NEVER stack-overflow!
+    uint32_t sndCmdTvec = stub("SndDoCommand");
+    uint32_t dataP = mem.newPtr(32u, true); // +0: count, +4: sndCmdTvec, +8: cmdP
+    uint32_t cmdP  = mem.newPtr(16u, true);
+    uint32_t codeP = mem.newPtr(64u, true);
+    uint32_t tvecP = mem.newPtr(8u, true);
+    mem.write16(cmdP + 0u, 13u); // callBackCmd
+    mem.write16(cmdP + 2u, 0u);
+    mem.write32(cmdP + 4u, 0u);
+    mem.write32(dataP + 0u, 0u);
+    mem.write32(dataP + 4u, sndCmdTvec);
+    mem.write32(dataP + 8u, cmdP);
+
+    // Prologue: save LR, R2, allocate 64B frame, increment *(r2+0), re-queue SndDoCommand(r3, cmdP, 1)
+    uint32_t pc = codeP;
+    auto emit = [&](uint32_t insn) { mem.write32(pc, insn); pc += 4u; };
+    emit(0x7C0802A6u); // mflr r0
+    emit(0x90010008u); // stw r0, 8(r1)
+    emit(0x9421FFC0u); // stwu r1, -64(r1)
+    emit(0x90410014u); // stw r2, 20(r1)
+    emit(0x80E20000u); // lwz r7, 0(r2)
+    emit(0x38E70001u); // addi r7, r7, 1
+    emit(0x90E20000u); // stw r7, 0(r2)
+    emit(0x80820008u); // lwz r4, 8(r2)   (cmdP)
+    emit(0x38A00001u); // li r5, 1        (noWait = true)
+    emit(0x81820004u); // lwz r12, 4(r2)  (SndDoCommand tvec)
+    emit(0x800C0000u); // lwz r0, 0(r12)
+    emit(0x804C0004u); // lwz r2, 4(r12)
+    emit(0x7C0903A6u); // mtctr r0
+    emit(0x4E800421u); // bctrl
+    emit(0x80410014u); // lwz r2, 20(r1)
+    emit(0x38210040u); // addi r1, r1, 64
+    emit(0x80010008u); // lwz r0, 8(r1)
+    emit(0x7C0803A6u); // mtlr r0
+    emit(0x4E800020u); // blr
+    mem.write32(tvecP + 0u, codeP);
+    mem.write32(tvecP + 4u, dataP);
+    uint32_t cbUPP = call("NewRoutineDescriptor", {tvecP, 0x00000FF0u, 1u});
+    uint32_t chPtrOut = mem.newPtr(4u, true);
+    ASSERT_EQ(static_cast<int16_t>(call("SndNewChannel", {chPtrOut, 5u, 0x0080u, cbUPP}) & 0xFFFFu), 0);
+    uint32_t ch = mem.read32(chPtrOut);
+    ASSERT_EQ(static_cast<int16_t>(call("SndDoCommand", {ch, cmdP, 1u}) & 0xFFFFu), 0);
+    // Initial call ran once; re-entrant SndDoCommand(callBackCmd) was deferred instead of recursing!
+    EXPECT_EQ(mem.read32(dataP + 0u), 1u);
+
+    // 3. CallUniversalProc recursion depth guard returns cleanly instead of overflowing stack.
+    uint32_t selfUppTvec = stub("CallUniversalProc");
+    uint32_t loopCode = mem.newPtr(48u, true);
+    uint32_t loopTvec = mem.newPtr(8u, true);
+    uint32_t loopData = mem.newPtr(12u, true);
+    pc = loopCode;
+    emit(0x7C0802A6u); // mflr r0
+    emit(0x90010008u); // stw r0, 8(r1)
+    emit(0x9421FFC0u); // stwu r1, -64(r1)
+    emit(0x90410014u); // stw r2, 20(r1)
+    emit(0x80620000u); // lwz r3, 0(r2)   (self UPP)
+    emit(0x38800000u); // li r4, 0
+    emit(0x81820004u); // lwz r12, 4(r2)  (CallUniversalProc tvec)
+    emit(0x800C0000u); // lwz r0, 0(r12)
+    emit(0x804C0004u); // lwz r2, 4(r12)
+    emit(0x7C0903A6u); // mtctr r0
+    emit(0x4E800421u); // bctrl
+    emit(0x80410014u); // lwz r2, 20(r1)
+    emit(0x38210040u); // addi r1, r1, 64
+    emit(0x80010008u); // lwz r0, 8(r1)
+    emit(0x7C0803A6u); // mtlr r0
+    emit(0x4E800020u); // blr
+    mem.write32(loopTvec + 0u, loopCode);
+    mem.write32(loopTvec + 4u, loopData);
+    uint32_t selfUPP = call("NewRoutineDescriptor", {loopTvec, 0u, 1u});
+    mem.write32(loopData + 0u, selfUPP);
+    mem.write32(loopData + 4u, selfUppTvec);
+    EXPECT_EQ(call("CallUniversalProc", {selfUPP, 0u}), 0u);
+}
+
+TEST(PPCToolboxTest, OpenPortCreates1BitGrafPortForSetPortBitsAndCopyMask) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.colorQD().setDepth(tb.colorQD().mainGDevice(), 8, 0, 0);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    // OpenPort MUST initialize a true 1-bit GrafPort (rowBytes bit 15 == 0, NOT 0xC000 CGrafPort!)
+    uint32_t maskPort = mem.newPtr(108u, true);
+    call("OpenPort", {maskPort});
+    EXPECT_EQ(mem.read16(maskPort + 6u) & 0xC000u, 0u);
+
+    // Point maskPort at a 1-bit 8x4 mask where only the left 4 pixels are opaque (0xF0)
+    uint32_t maskBits = mem.newPtr(4u * 2u, true);
+    for (int y = 0; y < 4; ++y) mem.write8(maskBits + static_cast<uint32_t>(y * 2), 0xF0u);
+    uint32_t bm = mem.newPtr(14u, true);
+    mem.write32(bm + 0u, maskBits);
+    mem.write16(bm + 4u, 2u);
+    mem.writeRect(bm + 6u, {0, 0, 4, 8});
+    call("SetPortBits", {bm});
+    EXPECT_EQ(mem.read32(maskPort + 2u), maskBits);
+    EXPECT_EQ(mem.read16(maskPort + 6u), 2u);
+
+    // CopyMask an 8x4 solid source (index 7) onto destination (index 3) using maskPort->portBits
+    uint32_t srcBuf = mem.newPtr(8u * 4u, true);
+    uint32_t dstBuf = mem.newPtr(8u * 4u, true);
+    for (uint32_t i = 0; i < 32u; ++i) { mem.write8(srcBuf + i, 7u); mem.write8(dstBuf + i, 3u); }
+    uint32_t srcPM = tb.colorQD().newPixMap();
+    uint32_t dstPM = tb.colorQD().newPixMap();
+    uint32_t sp = mem.derefHandle(srcPM), dp = mem.derefHandle(dstPM);
+    mem.write32(sp + 0u, srcBuf); mem.write16(sp + 4u, 0x8008u); mem.writeRect(sp + 6u, {0, 0, 4, 8}); mem.write16(sp + 32u, 8u);
+    mem.write32(dp + 0u, dstBuf); mem.write16(dp + 4u, 0x8008u); mem.writeRect(dp + 6u, {0, 0, 4, 8}); mem.write16(dp + 32u, 8u);
+    uint32_t srcBox = mem.newPtr(8u, true); mem.write32(srcBox, srcPM); mem.write16(srcBox + 4u, 0xC000u);
+    uint32_t dstBox = mem.newPtr(8u, true); mem.write32(dstBox, dstPM); mem.write16(dstBox + 4u, 0xC000u);
+    uint32_t rectP  = mem.newPtr(8u, true); mem.writeRect(rectP, {0, 0, 4, 8});
+    call("CopyMask", {srcBox, maskPort + 2u, dstBox, rectP, rectP, rectP});
+    EXPECT_EQ(mem.read8(dstBuf + 0u), 7u);
+    EXPECT_EQ(mem.read8(dstBuf + 3u), 7u);
+    EXPECT_EQ(mem.read8(dstBuf + 4u), 3u);
+    EXPECT_EQ(mem.read8(dstBuf + 7u), 3u);
+    call("ClosePort", {maskPort});
+}
+
+TEST(PPCToolboxTest, HardwareDacFadePixPatResourceAndSprint36CFMParity) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.colorQD().setDepth(tb.colorQD().mainGDevice(), 8, 0, 0);
+    auto stub = [&](const char* lib, const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub(lib, sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub("InterfaceLib", sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    // 1. PBControlSync(cscSetEntries = 3) updates hardware RAMDAC without clobbering logical pmTable!
+    uint32_t origIdx = tb.colorQD().color2Index({0xFFFFu, 0x0000u, 0x0000u});
+    uint32_t tbl = mem.newPtr(256u * 8u, true); // all black ColorSpec entries
+    uint32_t vdSet = mem.newPtr(8u, true);
+    mem.write32(vdSet + 0u, tbl);
+    mem.write16(vdSet + 4u, 0u);
+    mem.write16(vdSet + 6u, 255u);
+    uint32_t pb = mem.newPtr(64u, true);
+    mem.write16(pb + 26u, 3u); // cscSetEntries
+    mem.write32(pb + 28u, vdSet);
+    EXPECT_EQ(static_cast<int16_t>(call("PBControlSync", {pb}) & 0xFFFFu), 0);
+    EXPECT_EQ(mem.clutRGBA()[0], 0xFF000000u); // hardware DAC faded to black
+    EXPECT_EQ(mem.clutRGBA()[10], 0xFF000000u);
+    EXPECT_EQ(tb.colorQD().color2Index({0xFFFFu, 0x0000u, 0x0000u}), origIdx); // logical ColorTable preserved!
+
+    // 2. instantiatePixPatResource unpacks self-relative 'ppat' offsets into real RAM handles
+    uint32_t resH = mem.newHandle(28u + 50u + 16u + 4u, true); // header + PixMap + 2-entry CTab + 2x2x8px data
+    uint32_t rp = mem.derefHandle(resH);
+    mem.write16(rp + 0u, 1u);   // patType = indexed color
+    mem.write32(rp + 2u, 28u);  // patMapOffset
+    mem.write32(rp + 6u, 94u);  // patDataOffset
+    mem.write16(rp + 28u + 4u, 0x8002u); // rowBytes = 2
+    mem.writeRect(rp + 28u + 6u, {0, 0, 2, 2});
+    mem.write16(rp + 28u + 32u, 8u);     // pixelSize = 8
+    mem.write32(rp + 28u + 42u, 78u);    // pmTableOffset
+    mem.write16(rp + 78u + 6u, 1u);      // ctSize = 1 (2 entries)
+    mem.write16(rp + 78u + 8u + 2u, 0xFFFFu); // entry 0 red
+    mem.write8(rp + 94u, 0u);
+    uint32_t ppH = tb.colorQD().instantiatePixPatResource(resH);
+    ASSERT_NE(ppH, 0u);
+    uint32_t pp = mem.derefHandle(ppH);
+    EXPECT_EQ(mem.read16(pp + 0u), 1u);
+    EXPECT_NE(mem.read32(pp + 2u), 28u);
+    EXPECT_NE(mem.read32(pp + 6u), 94u);
+    uint32_t pm = mem.derefHandle(mem.read32(pp + 2u));
+    ASSERT_NE(pm, 0u);
+    EXPECT_NE(mem.read32(pm + 42u), 78u);
+
+    // 3. Marathon/Civ2/Glider/CarbonLib InterfaceLib + StdCLib parity checks
+    uint32_t s1 = call("GetCTSeed", {});
+    uint32_t s2 = call("GetCTSeed", {});
+    EXPECT_GT(s2, s1);
+    EXPECT_EQ(static_cast<int16_t>(call("GetSysFont", {}) & 0xFFFFu), FONT_CHICAGO);
+    EXPECT_GE(static_cast<int16_t>(call("GetMBarHeight", {}) & 0xFFFFu), 20);
+    EXPECT_EQ(static_cast<int16_t>(call("GetSysDirection", {}) & 0xFFFFu), 0);
+    EXPECT_NE(call("LMGetGrayRgn", {}), 0u);
+    EXPECT_NE(call("NGetTrapAddress", {0xA89Fu}), 0u);
+    EXPECT_NE(call("GetDrvQHdr", {}), 0u);
+    EXPECT_EQ(static_cast<int16_t>(call("CrsrDevNextDevice", {pb}) & 0xFFFFu), 0);
+    EXPECT_EQ(mem.read32(pb), 0u);
+    EXPECT_EQ(static_cast<int16_t>(call("PBFlushVolSync", {pb}) & 0xFFFFu), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("PBFlushFileSync", {pb}) & 0xFFFFu), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("PBStatusSync", {pb}) & 0xFFFFu), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("SetVol", {0u, 0u}) & 0xFFFFu), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("HSetVol", {0u, 0u, 42u}) & 0xFFFFu), 0);
+    EXPECT_EQ(call("LMGetCurDirStore", {}), 42u);
+    call("SetA5", {0x12340000u});
+    EXPECT_EQ(call("SetCurrentA5", {}), 0x12340000u);
+    call("SetSoundVol", {5u});
+    uint32_t volOut = mem.newPtr(4u, true);
+    call("GetSoundVol", {volOut});
+    EXPECT_EQ(mem.read16(volOut), 5u);
+    uint32_t env = mem.newPtr(128u, true);
+    EXPECT_EQ(cpu.callTVector(stub("StdCLib", "__setjmp"), &env, 1u), 0u);
+    uint32_t bits = mem.newPtr(14u, true);
+    cpu.callTVector(stub("CarbonLib", "GetQDGlobalsScreenBits"), &bits, 1u);
+    EXPECT_EQ(mem.read32(bits + 0u), mem.activeScreenBase());
+    EXPECT_EQ(cpu.callTVector(stub("CarbonLib", "GetDialogWindow"), &bits, 1u), bits);
+    uint32_t mH = call("NewMenu", {10u, 0u});
+    uint32_t strP = mem.newPtr(16u, true);
+    mem.writePString(strP, "Open/O");
+    call("AppendMenu", {mH, strP});
+    uint32_t cmdOut = mem.newPtr(4u, true);
+    call("GetItemCmd", {mH, 1u, cmdOut});
+    EXPECT_EQ(mem.read16(cmdOut), static_cast<uint16_t>('O'));
+    uint32_t vbl = mem.newPtr(16u, true);
+    EXPECT_EQ(static_cast<int16_t>(call("SlotVInstall", {vbl, 9u}) & 0xFFFFu), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("SlotVRemove", {vbl, 9u}) & 0xFFFFu), 0);
+    uint32_t fmOut = call("FMSwapFont", {pb});
+    EXPECT_NE(fmOut, 0u);
+    EXPECT_EQ(mem.read8(fmOut + 14u), 9u);
+}
+
 } // namespace
 } // namespace mac

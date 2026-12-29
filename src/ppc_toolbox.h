@@ -572,13 +572,24 @@ private:
     int nextSndChannelId_ = 1;
     std::unordered_map<uint32_t, int> sndChannels_;
     std::unordered_map<uint32_t, uint32_t> sndCallbacks_;
+    struct PendingSndCallBack {
+        uint16_t cmd          = 13u;
+        uint16_t param1       = 0;
+        uint32_t param2       = 0;
+        uint32_t cmdPtr       = 0;
+        uint32_t queuedAtTick = 0;
+    };
     struct PPCSndChanState {
-        uint32_t volume = 0x01000100u; // (right<<16)|left, 0x0100 = 1.0
-        uint32_t rate   = 0x00010000u; // Fixed 1.0
-        uint16_t amp    = 255u;
-        bool     paused = false;
+        uint32_t volume        = 0x01000100u; // (right<<16)|left, 0x0100 = 1.0
+        uint32_t rate          = 0x00010000u; // Fixed 1.0
+        uint16_t amp           = 255u;
+        bool     paused        = false;
+        uint32_t cmdScratchPtr = 0u;
+        std::vector<PendingSndCallBack> pendingCallBacks;
     };
     std::unordered_map<uint32_t, PPCSndChanState> sndStates_;
+    int sndCallbackDepth_   = 0;
+    int callUniversalDepth_ = 0;
     uint32_t uTableBase_ = 0u;
     std::unordered_map<int16_t, uint32_t> intlCache_;
     void initDeviceUnitTable();
@@ -622,6 +633,7 @@ private:
 
     void pumpDoubleBufferStream(PPCDoubleBufStream& stream);
     void pumpDoubleBufferStreams();
+    void pumpPendingSoundCallbacks();
     void tickVBLTasks();
     uint32_t invokeAsyncTVector(uint32_t tvecAddr, const uint32_t* args, uint32_t argCount);
 

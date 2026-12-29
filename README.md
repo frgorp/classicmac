@@ -300,7 +300,9 @@ ClassicMac unpacks `.sit` (StuffIt 1.5–5.0, including LZ/Huffman/Arsenic), `.h
 | **Speedometer 4.02** | **PowerPC** & **68020** (Fat Binary) | Full Power Mac 8100/80 emulation; all 4 benchmark suites pass (**6.73 billion** live PPC instructions: CPU `24.6×`, Graphics `12.1×`, Math `2,674×`, 8-bit Color QD `30.7×` Quadra 605) + System Comparison bar charts | **`<0.001 ms/f`** idle / **406–466 MIPS** peak |
 | **Shufflepuck Café 1.0** (Brøderbund) | Motorola 68000 | Self-decrypting `CODE 4` loader, animated rain spaceport intro, crisp B&W Aliens Café Bar opponent select, live 3D air-hockey rallies, and live Classic `.Sound` (`ioRefNum = -4`) ambience & SFX | **`0.051 ms/f`** (~157 MIPS) |
 | **MacPaint 2.0** (Claris) | Motorola 68000 | Splash screen, `"“Untitled-1” at 100%"` MacRoman window, interactive 68k custom `MDEF` tear-off **Tools** & **Patterns** floating palettes (`WDEF #34`), and live canvas drawing | **`0.002 ms/f`** idle |
-| **Glider PRO** (John Calhoun, 1994) | Motorola 68020 (`--arch 68k`) | StuffIt 5 extraction (`3.45 MB` rsrc), 256-color sunset title → `Welcome to Slumberland!` → live flying paper airplane gameplay with vents, wind chimes, doors & parallax | **`14.9M` insns** live |
+| **Glider PRO** (John Calhoun, 1994) | **PowerPC** & **68020** (Fat Binary) | StuffIt 5 extraction (`3.45 MB` rsrc), native PPC & 68k 256-color Room 250 `"Come As You Are"` / `Slumberland` flying gameplay with pixel-perfect 1-bit `CopyMask` sprites, vents, chimes & score | **`191M` PPC / `14.9M` 68k** live |
+| **Marathon Demo 1.2** (Bungie, 1994) | **PowerPC** | Smooth hardware RAMDAC fade-in → `"Accelerated for Power Macintosh"` splash → main menu → **live 3D first-person gameplay** on the U.E.S.C. Marathon (`.44 Magnum`, 15m motion sensor, terminal, 0 missing imports) | **`1.22B` insns** live |
+| **Civilization II PPC Demo** (MicroProse / MacSoft) | **PowerPC** | 202-file StuffIt 5 extraction, 0 missing CFM imports, `MacSoft`/`VARCON` splash, embossed `IN OMNIA PARATUS` medallion & language picker | **`161M` insns** live |
 | **SimCity 1.11** (Maxis, 1989) | Motorola 68000 (`--mono --classic-res`) | HFS 800 KB auto-launch, all 8 scenarios (`San Francisco 1906` .. `Rio 2047`), live procedural terrain generator (`Generate New Terrain` / `Use This Map`) | **`9.05M` insns** live |
 | **Scarab of RA 1.4** (Rick Holzgrafe, 1987) | Motorola 68000 | HFS auto-launch, full 3D first-person lantern pyramid corridor, movement pad, `News`/`Inventory` windows, `Prestige`/`Gold`/`Health`/`Hunger` HUD | **`506K` insns** live |
 | **Klondike 7.7.1** (Michael Casteel) | Motorola 68020 (`--arch 68k`) | StuffIt 5 Fat binary, `Players` dialog → 256-color green felt Solitaire table with crisp deck, tableau & foundation slots | **`845K` insns** live |
@@ -375,7 +377,7 @@ Dependencies (`SDL2`, `Dear ImGui`, `GoogleTest`, `litehtml`, `QuickJS-ng`) are 
 
 ```bash
 make linux             # -> build-linux/classicmac (Linux x64)
-make test              # -> builds & runs all 670 GoogleTest unit & emulator tests
+make test              # -> builds & runs all 673 GoogleTest unit & emulator tests
 make win64             # -> build-win64/classicmac.exe (static MinGW-w64 x64 binary)
 make macweb-linux      # -> build-macweb-linux/macweb (Standalone TLS browser)
 make macweb-proxy      # -> build-macweb-proxy/macweb (Companion proxy browser)
