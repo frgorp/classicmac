@@ -1938,6 +1938,14 @@ bool MacDesktop::mountExternalFile(const std::string& path, std::string& statusM
             else if (archPref_ == ArchPref::Auto && hasPPC) score += 200;
 
             std::string low = toLowerCopy(f.name);
+            if (low.find("system folder/") != std::string::npos ||
+                low.find("system folder:") != std::string::npos) {
+                score -= 900;
+            }
+            if (low.find("printmonitor") != std::string::npos ||
+                low.find("/finder") != std::string::npos || low == "finder") {
+                score -= 600;
+            }
             if (low.find("read me") != std::string::npos || low.find("readme") != std::string::npos ||
                 low.find("helper") != std::string::npos || low.find("installer") != std::string::npos ||
                 low.find("uninstaller") != std::string::npos || low.find("updater") != std::string::npos ||

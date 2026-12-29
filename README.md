@@ -302,6 +302,8 @@ ClassicMac unpacks `.sit` (StuffIt 1.5–5.0, including LZ/Huffman/Arsenic), `.h
 | **MacPaint 2.0** (Claris) | Motorola 68000 | Splash screen, `"“Untitled-1” at 100%"` MacRoman window, interactive 68k custom `MDEF` tear-off **Tools** & **Patterns** floating palettes (`WDEF #34`), and live canvas drawing | **`0.002 ms/f`** idle |
 | **Glider PRO** (John Calhoun, 1994) | Motorola 68020 (`--arch 68k`) | StuffIt 5 extraction (`3.45 MB` rsrc), 256-color sunset title → `Welcome to Slumberland!` → live flying paper airplane gameplay with vents, wind chimes, doors & parallax | **`14.9M` insns** live |
 | **SimCity 1.11** (Maxis, 1989) | Motorola 68000 (`--mono --classic-res`) | HFS 800 KB auto-launch, all 8 scenarios (`San Francisco 1906` .. `Rio 2047`), live procedural terrain generator (`Generate New Terrain` / `Use This Map`) | **`9.05M` insns** live |
+| **Scarab of RA 1.4** (Rick Holzgrafe, 1987) | Motorola 68000 | HFS auto-launch, full 3D first-person lantern pyramid corridor, movement pad, `News`/`Inventory` windows, `Prestige`/`Gold`/`Health`/`Hunger` HUD | **`506K` insns** live |
+| **Klondike 7.7.1** (Michael Casteel) | Motorola 68020 (`--arch 68k`) | StuffIt 5 Fat binary, `Players` dialog → 256-color green felt Solitaire table with crisp deck, tableau & foundation slots | **`845K` insns** live |
 
 ---
 
@@ -367,7 +369,7 @@ Dependencies (`SDL2`, `Dear ImGui`, `GoogleTest`, `litehtml`, `QuickJS-ng`) are 
 
 ```bash
 make linux             # -> build-linux/classicmac (Linux x64)
-make test              # -> builds & runs all 665 GoogleTest unit & emulator tests
+make test              # -> builds & runs all 666 GoogleTest unit & emulator tests
 make win64             # -> build-win64/classicmac.exe (static MinGW-w64 x64 binary)
 make macweb-linux      # -> build-macweb-linux/macweb (Standalone TLS browser)
 make macweb-proxy      # -> build-macweb-proxy/macweb (Companion proxy browser)

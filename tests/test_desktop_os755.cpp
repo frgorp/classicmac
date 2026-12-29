@@ -8231,5 +8231,24 @@ TEST_F(DesktopOS755Fixture, MacVFSOpenDFNonHFSReusedParamBlockAfterGetFInfo) {
     mem.disposePtr(nameAddr);
 }
 
+TEST_F(DesktopOS755Fixture, AutoLaunchDeprioritizesSystemFolderPrintMonitorAndFinder) {
+    // Bootable vintage floppies (e.g. Prince of Persia, Oh No! More Lemmings, Scarab of Ra)
+    // often ship System Folder/Extensions/PrintMonitor and System Folder/Finder as APPL files.
+    // Auto-launch must prefer the real game/app even if it is smaller or has a secondary keyword.
+    std::string dskPath = (std::filesystem::temp_directory_path() / "classicmac_s36_bootfloppy.dsk").string();
+    ASSERT_TRUE(writeSyntheticMFS(dskPath, "GameDisk", {
+        {"System Folder/Extensions/PrintMonitor", buildMinimal68kExitRF()},
+        {"System Folder/Finder", buildMinimal68kExitRF()},
+        {"CoolGame", buildMinimal68kExitRF()}
+    }));
+
+    std::string msg;
+    ASSERT_TRUE(desktop.mountExternalFile(dskPath, msg, true)) << msg;
+    EXPECT_EQ(desktop.activeAppName(), "CoolGame");
+
+    std::error_code ec;
+    std::filesystem::remove(dskPath, ec);
+}
+
 } // namespace
 } // namespace mac
