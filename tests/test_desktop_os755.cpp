@@ -8771,5 +8771,105 @@ TEST_F(DesktopOS755Fixture, FinderDesktopDragAndDropMoveLaunchPutAwayTrashAndEje
     fs::remove_all(tmpDir, ec);
 }
 
+TEST_F(DesktopOS755Fixture, EmbeddedMacWebThrobberAnimatesOnNavigation) {
+    // Open embedded MacWeb 7.5 via Control Strip 'Web' button
+    int sh = qd.screenHeight();
+    desktop.onMouseDown(4 + 3 * 48 + 16, sh - 15, false, false, false);
+    desktop.onMouseUp(4 + 3 * 48 + 16, sh - 15);
+    desktop.tick();
+    desktop.render();
+
+    const DeskWindow* wb = desktop.activeWindow();
+    ASSERT_NE(wb, nullptr);
+    ASSERT_EQ(wb->kind, DeskWinKind::WebBrowser);
+
+    // Let any initial open settle to idle
+    for (int i = 0; i < 60; ++i) desktop.tick();
+    EXPECT_FALSE(desktop.isWebThrobberAnimating());
+    desktop.render();
+
+    // Capture the exact 36x36 top-right Netscape throbber rectangle in screen coords
+    // (wb->rect is the window content rectangle; renderWebBrowser sets origin to (wb->rect.left, wb->rect.top))
+    const int contentLeft = wb->rect.left;
+    const int contentTop  = wb->rect.top;
+    const int vw = wb->rect.width() - 16;
+    const int throbX = contentLeft + (vw - 40);
+    const int throbY = contentTop + 3;
+    const int sw = qd.screenWidth();
+
+    auto grabThrobberRGB = [&]() -> std::vector<uint8_t> {
+        const auto& fb = qd.colorFramebuffer();
+        std::vector<uint8_t> out;
+        out.reserve(36u * 36u * 3u);
+        for (int y = throbY; y < throbY + 36; ++y) {
+            for (int x = throbX; x < throbX + 36; ++x) {
+                size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(sw) + static_cast<size_t>(x)) * 3u;
+                out.push_back(fb[idx + 0u]);
+                out.push_back(fb[idx + 1u]);
+                out.push_back(fb[idx + 2u]);
+            }
+        }
+        return out;
+    };
+    auto countDiffPixels = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) -> int {
+        int diff = 0;
+        for (size_t i = 0; i + 2u < a.size() && i + 2u < b.size(); i += 3u) {
+            if (a[i] != b[i] || a[i + 1u] != b[i + 1u] || a[i + 2u] != b[i + 2u]) ++diff;
+        }
+        return diff;
+    };
+
+    const auto idlePixels = grabThrobberRGB();
+    const uint32_t seqBefore = tb.webEngine().navigationSeq();
+
+    // Navigate to a local page (even instant/local/WASM navigations must visibly animate!)
+    tb.webEngine().navigate("about:jstest");
+    EXPECT_GT(tb.webEngine().navigationSeq(), seqBefore);
+    desktop.tick();
+    EXPECT_TRUE(desktop.isWebThrobberAnimating());
+    desktop.render();
+    const auto frame0 = grabThrobberRGB();
+
+    // Advance 9 ticks (3 phase steps at 20 FPS) and verify pixels actively animate
+    for (int i = 0; i < 9; ++i) desktop.tick();
+    EXPECT_TRUE(desktop.isWebThrobberAnimating());
+    EXPECT_GT(desktop.webThrobberPhase(), 0);
+    desktop.render();
+    const auto frame1 = grabThrobberRGB();
+
+    for (int i = 0; i < 9; ++i) desktop.tick();
+    EXPECT_TRUE(desktop.isWebThrobberAnimating());
+    desktop.render();
+    const auto frame2 = grabThrobberRGB();
+
+    EXPECT_GT(countDiffPixels(idlePixels, frame0), 80);
+    EXPECT_GT(countDiffPixels(frame0, frame1), 60);
+    EXPECT_GT(countDiffPixels(frame1, frame2), 60);
+
+    // Clicking the top-right throbber navigates Home (authentic Netscape behavior)
+    desktop.onMouseDown(throbX + 18, throbY + 18, false, false, false);
+    desktop.onMouseUp(throbX + 18, throbY + 18);
+    desktop.tick();
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:home");
+    EXPECT_TRUE(desktop.isWebThrobberAnimating());
+
+    // Clicking Stop (x=364..412, y=3..40 in local coords) immediately halts the animation
+    if (412 <= (vw - 44)) {
+        desktop.onMouseDown(contentLeft + 388, contentTop + 20, false, false, false);
+        desktop.onMouseUp(contentLeft + 388, contentTop + 20);
+        EXPECT_FALSE(desktop.isWebThrobberAnimating());
+    }
+
+    // Trigger another navigation and let it complete naturally -> returns cleanly to idle pixels
+    tb.webEngine().navigate("about:version");
+    desktop.tick();
+    EXPECT_TRUE(desktop.isWebThrobberAnimating());
+    for (int i = 0; i < 60; ++i) desktop.tick();
+    EXPECT_FALSE(desktop.isWebThrobberAnimating());
+    EXPECT_EQ(desktop.webThrobberPhase(), 0);
+    desktop.render();
+    EXPECT_EQ(countDiffPixels(idlePixels, grabThrobberRGB()), 0);
+}
+
 } // namespace
 } // namespace mac

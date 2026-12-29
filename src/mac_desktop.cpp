@@ -1394,6 +1394,10 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     webSnapStatus_.clear();
     webSnapContentH_ = 0;
     webSnapScrollY_ = 0;
+    webSnapNavSeq_ = tb_.webEngine().navigationSeq();
+    webThrobberPulseFrames_ = 0;
+    webThrobberTickAccum_ = 0;
+    webThrobberPhase_ = 0;
     webAutoRefreshCount_ = 0;
 
     // Init SimpleText default document
@@ -2957,6 +2961,15 @@ void MacDesktop::tick() {
             }
         }
         bool stateChanged = false;
+        uint32_t curNavSeq = web.navigationSeq();
+        if (curNavSeq != webSnapNavSeq_) {
+            webSnapNavSeq_ = curNavSeq;
+            if (hasVisibleWeb) {
+                webThrobberPulseFrames_ = 42; // ~0.7s classic Netscape meteor burst even on instant/cached/WASM loads
+                webThrobberTickAccum_ = 0;
+                stateChanged = true;
+            }
+        }
         if (hasVisibleWeb) {
             if (web.currentUrl() != webSnapUrl_ ||
                 web.statusText() != webSnapStatus_ ||
@@ -2980,6 +2993,28 @@ void MacDesktop::tick() {
                 webAutoRefreshCount_++;
             }
             dirty_ = true;
+        }
+        bool webTransferring = web.isTransferring();
+        if (hasVisibleWeb && (webTransferring || webThrobberPulseFrames_ > 0)) {
+            if (webTransferring) {
+                if (webThrobberPulseFrames_ < 12) webThrobberPulseFrames_ = 12;
+            } else if (webThrobberPulseFrames_ > 0) {
+                --webThrobberPulseFrames_;
+            }
+            if (++webThrobberTickAccum_ >= 3) { // ~20 FPS smooth Netscape meteor-shower cadence at 60 Hz
+                webThrobberTickAccum_ = 0;
+                webThrobberPhase_ = (webThrobberPhase_ + 1) & 15;
+                dirty_ = true;
+            }
+            if (!webTransferring && webThrobberPulseFrames_ == 0) {
+                webThrobberPhase_ = 0;
+                webThrobberTickAccum_ = 0;
+                dirty_ = true;
+            }
+        } else if (!hasVisibleWeb && webThrobberPulseFrames_ > 0) {
+            webThrobberPulseFrames_ = 0;
+            webThrobberPhase_ = 0;
+            webThrobberTickAccum_ = 0;
         }
         if (web.isHoldingScrollbar() && web.tickScrollbarHold(16)) {
             dirty_ = true;
@@ -4789,90 +4824,219 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
     }
 
     // Big 36x36 starry midnight-navy Throbber (clean-room compass star + "M" crest, no trademarked N!)
+    // Animates with a classic 1996 Netscape meteor shower, pulsing planet horizon & sparkling rays while navigating!
+    bool throbberAnimating = web.isTransferring() || webThrobberPulseFrames_ > 0 ||
+                             (web.navigationSeq() != webSnapNavSeq_);
+    int throbPhase = throbberAnimating ? (webThrobberPhase_ & 15) : 0;
     int throbLeft = vw - 40;
     if (vw >= 120) {
         MacRect throbFrame = {3, static_cast<int16_t>(throbLeft), 39, static_cast<int16_t>(vw - 4)};
         drawBevel3D(throbFrame, {12, 20, 52}, true, true);
         MacRect sky = {static_cast<int16_t>(throbFrame.top + 2), static_cast<int16_t>(throbFrame.left + 2),
                        static_cast<int16_t>(throbFrame.bottom - 2), static_cast<int16_t>(throbFrame.right - 2)};
+        static constexpr const char* kCrestM[9] = {
+            "kk.......kk",
+            "kfk.....kfk",
+            "kffk...kffk",
+            "kfgtk.ktgfk",
+            "kfk.kgk.kfk",
+            "kfk..k..kfk",
+            "kfk.....kfk",
+            "kfk.....kfk",
+            "kkk.....kkk"
+        };
+        const int skyW = std::max(1, sky.right - sky.left);
+        const int skyH = std::max(1, sky.bottom - sky.top);
+        const int cx = sky.left + skyW / 2;
+        const int cy = sky.top + (skyH / 2) - 2;
         if (qd_.colorMode()) {
-            // Midnight-navy to deep-teal horizon gradient
-            for (int row = 0; row < sky.bottom - sky.top; ++row) {
-                int t = row * 100 / std::max(1, sky.bottom - sky.top);
-                RGBColor rc = {
-                    static_cast<uint8_t>(6 + (t > 65 ? (t - 65) * 14 / 35 : 0)),
-                    static_cast<uint8_t>(14 + t * 54 / 100),
-                    static_cast<uint8_t>(44 + t * 52 / 100)
-                };
-                qd_.fillRectRGB({static_cast<int16_t>(sky.top + row), sky.left,
-                                 static_cast<int16_t>(sky.top + row + 1), sky.right}, rc);
-            }
-            // Subtle twinkling stars & meteor streaks (animated while loading)
-            int phase = web.isLoading() ? static_cast<int>((frameCount_ / 3) % 6) : 0;
             auto putPx = [&](int px, int py, RGBColor c) {
                 if (px >= sky.left && px < sky.right && py >= sky.top && py < sky.bottom) {
                     qd_.fillRectRGB({static_cast<int16_t>(py), static_cast<int16_t>(px),
                                      static_cast<int16_t>(py + 1), static_cast<int16_t>(px + 1)}, c);
                 }
             };
-            putPx(sky.left + 4 + (phase % 3), sky.top + 4, {236, 244, 255});
-            putPx(sky.right - 6, sky.top + 5 + (phase % 2), {255, 224, 148});
-            putPx(sky.left + 6, sky.bottom - 8, {168, 218, 255});
-            putPx(sky.right - 5, sky.bottom - 7, {220, 236, 255});
-            putPx(sky.left + 12, sky.top + 3, {180, 216, 255});
-            // Diagonal meteor trail
-            for (int m = 0; m < 7; ++m) {
-                int mx = sky.left + 3 + m + (phase * 2) % 8;
-                int my = sky.top + 8 + m / 2;
-                putPx(mx, my, m > 4 ? RGBColor{255, 242, 180} : RGBColor{110, 184, 232});
+            const int pulse = throbberAnimating ? (4 - std::abs((throbPhase & 7) - 4)) : 0;
+
+            // 1. Midnight-indigo cosmos + curved glowing cyan/teal planet horizon (pulses while navigating)
+            for (int ry = 0; ry < skyH; ++ry) {
+                for (int rx = 0; rx < skyW; ++rx) {
+                    int dx = rx - (skyW / 2);
+                    int horizonY = (skyH - 9) + (dx * dx) / 40;
+                    RGBColor rc;
+                    if (ry < horizonY - 1) {
+                        rc = {
+                            static_cast<uint8_t>(std::min(255, 4 + (ry * 6) / 24)),
+                            static_cast<uint8_t>(std::min(255, 10 + (ry * 22) / 24 + (throbberAnimating ? pulse * 2 : 0))),
+                            static_cast<uint8_t>(std::min(255, 34 + (ry * 42) / 24 + (throbberAnimating ? pulse * 3 : 0)))
+                        };
+                    } else if (ry == horizonY - 1) {
+                        rc = {
+                            static_cast<uint8_t>(std::min(255, throbberAnimating ? (34 + pulse * 12) : 16)),
+                            static_cast<uint8_t>(std::min(255, throbberAnimating ? (96 + pulse * 18) : 64)),
+                            static_cast<uint8_t>(std::min(255, throbberAnimating ? (162 + pulse * 16) : 122))
+                        };
+                    } else if (ry == horizonY) {
+                        rc = {
+                            static_cast<uint8_t>(std::min(255, throbberAnimating ? (96 + pulse * 26) : 56)),
+                            static_cast<uint8_t>(std::min(255, throbberAnimating ? (196 + pulse * 14) : 158)),
+                            static_cast<uint8_t>(std::min(255, throbberAnimating ? (242 + pulse * 3) : 206))
+                        };
+                    } else {
+                        int depth = ry - horizonY;
+                        rc = {
+                            static_cast<uint8_t>(std::max(8, (throbberAnimating ? (26 + pulse * 4) : 14) - depth * 2)),
+                            static_cast<uint8_t>(std::max(28, (throbberAnimating ? (104 + pulse * 8) : 74) - depth * 8)),
+                            static_cast<uint8_t>(std::max(56, (throbberAnimating ? (156 + pulse * 8) : 122) - depth * 9))
+                        };
+                    }
+                    putPx(sky.left + rx, sky.top + ry, rc);
+                }
             }
-            // Clean-room 3D compass star + bold geometric "M" monogram centered inside
-            int cx = (sky.left + sky.right) / 2;
-            int cy = (sky.top + sky.bottom) / 2;
-            for (int d = -10; d <= 10; ++d) {
-                RGBColor ray = (std::abs(d) <= 4) ? RGBColor{252, 226, 128} : RGBColor{122, 216, 255};
-                putPx(cx + d, cy, ray);
-                putPx(cx, cy + d, ray);
+
+            // 2. Sparkling starfield
+            static constexpr int kStars[12][2] = {
+                {3, 3}, {10, 5}, {21, 3}, {28, 5}, {5, 11}, {27, 10},
+                {3, 19}, {28, 18}, {8, 22}, {24, 21}, {15, 2}, {19, 6}
+            };
+            for (int si = 0; si < 12; ++si) {
+                int sx = sky.left + kStars[si][0];
+                int sy = sky.top + kStars[si][1];
+                bool flash = throbberAnimating && (((si * 3 + throbPhase) % 5) == 0);
+                if (flash) {
+                    putPx(sx, sy, {255, 252, 212});
+                    putPx(sx - 1, sy, {118, 198, 252});
+                    putPx(sx + 1, sy, {118, 198, 252});
+                    putPx(sx, sy - 1, {118, 198, 252});
+                    putPx(sx, sy + 1, {118, 198, 252});
+                } else {
+                    bool hi = ((si & 1) == 0);
+                    putPx(sx, sy, hi ? RGBColor{232, 242, 255} : RGBColor{140, 174, 222});
+                }
             }
-            for (int d = -6; d <= 6; ++d) {
-                putPx(cx + d, cy + d, {172, 212, 244});
-                putPx(cx + d, cy - d, {172, 212, 244});
+
+            // 3. Classic Netscape diagonal meteor shower streaking top-right -> bottom-left while navigating
+            if (throbberAnimating) {
+                struct MeteorDef { int startX; int startY; int phaseOff; int tailLen; bool warm; };
+                static constexpr MeteorDef kMeteors[5] = {
+                    {31, -2,  0, 9, true},
+                    {36,  4,  3, 8, false},
+                    {26, -4,  6, 8, true},
+                    {38, 11, 10, 7, false},
+                    {33,  1, 13, 9, true}
+                };
+                for (const auto& m : kMeteors) {
+                    int step = (throbPhase + m.phaseOff) & 15;
+                    int hx = sky.left + m.startX - step * 3;
+                    int hy = sky.top + m.startY + (step * 3) / 2;
+                    putPx(hx, hy, {255, 255, 236});
+                    RGBColor headGlow = m.warm ? RGBColor{255, 238, 160} : RGBColor{196, 246, 255};
+                    putPx(hx + 1, hy, headGlow);
+                    putPx(hx, hy - 1, headGlow);
+                    for (int t = 1; t <= m.tailLen; ++t) {
+                        int tx = hx + t;
+                        int ty = hy - (t / 2);
+                        RGBColor tc;
+                        if (t <= 2) tc = m.warm ? RGBColor{255, 228, 128} : RGBColor{172, 238, 255};
+                        else if (t <= 4) tc = m.warm ? RGBColor{246, 186, 88} : RGBColor{104, 212, 255};
+                        else if (t <= 6) tc = {64, 158, 234};
+                        else tc = {36, 98, 182};
+                        putPx(tx, ty, tc);
+                        if (t <= 3) putPx(tx, ty - 1, m.warm ? RGBColor{180, 146, 84} : RGBColor{76, 164, 224});
+                    }
+                }
             }
-            // Bold silver-white & gold "M" crest (9px tall, 11px wide)
+
+            // 4. Clean-room compass burst + expanding energy pulse ring behind the "M" crest
+            if (throbberAnimating) {
+                int rad = 6 + (throbPhase & 7);
+                RGBColor ringC = (rad <= 10) ? RGBColor{118, 218, 255} : RGBColor{74, 162, 224};
+                for (int dy = -rad; dy <= rad; ++dy) {
+                    for (int dx = -rad; dx <= rad; ++dx) {
+                        int err = std::abs(dx * dx + dy * dy - rad * rad);
+                        if (err <= rad && (((dx + dy + throbPhase) & 1) == 0)) {
+                            putPx(cx + dx, cy + dy, ringC);
+                        }
+                    }
+                }
+                bool cardFlare = ((throbPhase & 1) == 0);
+                int cardLen = cardFlare ? 12 : 8;
+                int diagLen = cardFlare ? 5 : 9;
+                for (int d = -cardLen; d <= cardLen; ++d) {
+                    RGBColor ray = (std::abs(d) <= 5) ? RGBColor{255, 232, 136} : RGBColor{136, 226, 255};
+                    putPx(cx + d, cy, ray);
+                    putPx(cx, cy + d, ray);
+                }
+                for (int d = -diagLen; d <= diagLen; ++d) {
+                    RGBColor ray = (std::abs(d) <= 3) ? RGBColor{255, 228, 128} : RGBColor{146, 224, 255};
+                    putPx(cx + d, cy + d, ray);
+                    putPx(cx + d, cy - d, ray);
+                }
+            } else {
+                for (int d = -9; d <= 9; ++d) {
+                    RGBColor ray = (std::abs(d) <= 4) ? RGBColor{244, 216, 122} : RGBColor{116, 202, 246};
+                    putPx(cx + d, cy, ray);
+                    putPx(cx, cy + d, ray);
+                }
+                for (int d = -5; d <= 5; ++d) {
+                    putPx(cx + d, cy + d, {158, 198, 236});
+                    putPx(cx + d, cy - d, {158, 198, 236});
+                }
+            }
+
+            // 5. Bold silver-white & gold "M" crest (11x9) with animated specular sheen when navigating
             RGBColor mShadow = {16, 28, 72};
             RGBColor mFace = {244, 246, 252};
-            RGBColor mTrim = {248, 206, 84};
-            static constexpr const char* kCrestM[9] = {
-                "kk.......kk",
-                "kfk.....kfk",
-                "kffk...kffk",
-                "kfgtk.ktgfk",
-                "kfk.kgk.kfk",
-                "kfk..k..kfk",
-                "kfk.....kfk",
-                "kfk.....kfk",
-                "kkk.....kkk"
-            };
+            RGBColor mTrim = throbberAnimating ? RGBColor{255, 226, 108} : RGBColor{248, 206, 84};
+            int sheenBand = (throbPhase * 2) % 20;
             int mx0 = cx - 5;
             int my0 = cy - 4;
             for (int r = 0; r < 9; ++r) {
                 for (int c = 0; c < 11; ++c) {
                     char ch = kCrestM[r][c];
                     if (ch == '.') continue;
-                    RGBColor mc = (ch == 'k') ? mShadow : (ch == 'f' ? mFace : (ch == 'g' ? mTrim : RGBColor{140, 218, 255}));
+                    RGBColor mc;
+                    if (ch == 'k') mc = mShadow;
+                    else if (ch == 'f') {
+                        bool glint = throbberAnimating && (std::abs((c + r) - sheenBand) <= 1);
+                        mc = glint ? RGBColor{255, 252, 224} : mFace;
+                    } else if (ch == 'g') mc = mTrim;
+                    else mc = {140, 218, 255};
                     putPx(mx0 + c, my0 + r, mc);
                 }
             }
-            // Subtle horizon curve glow
-            qd_.setForeColor({64, 152, 188});
-            qd_.moveTo(sky.left, static_cast<int16_t>(sky.bottom - 3));
-            qd_.lineTo(static_cast<int16_t>(sky.right - 1), static_cast<int16_t>(sky.bottom - 3));
             qd_.setForeColor({0, 0, 0});
         } else {
+            // 1-bit monochrome fallback: black cosmos, white horizon arc, animated meteors & crisp "M" crest
             qd_.fillRect(sky, QuickDraw::PAT_BLACK);
-            qd_.fillRect({static_cast<int16_t>(sky.top + 10), static_cast<int16_t>(sky.left + 10),
-                          static_cast<int16_t>(sky.bottom - 10), static_cast<int16_t>(sky.right - 10)},
-                         QuickDraw::PAT_WHITE);
+            auto putMono = [&](int px, int py) {
+                if (px >= sky.left && px < sky.right && py >= sky.top && py < sky.bottom) {
+                    qd_.fillRect({static_cast<int16_t>(py), static_cast<int16_t>(px),
+                                  static_cast<int16_t>(py + 1), static_cast<int16_t>(px + 1)},
+                                 QuickDraw::PAT_WHITE);
+                }
+            };
+            for (int rx = 0; rx < skyW; ++rx) {
+                int dx = rx - (skyW / 2);
+                int hy = (skyH - 8) + (dx * dx) / 42;
+                putMono(sky.left + rx, sky.top + hy);
+            }
+            if (throbberAnimating) {
+                for (int mi = 0; mi < 3; ++mi) {
+                    int step = (throbPhase + mi * 5) & 15;
+                    int hx = sky.left + 30 - step * 3;
+                    int hy = sky.top + (mi * 7 - 2) + (step * 3) / 2;
+                    for (int t = 0; t < 6; ++t) putMono(hx + t, hy - (t / 2));
+                }
+            }
+            int mx0 = cx - 5;
+            int my0 = cy - 4;
+            for (int r = 0; r < 9; ++r) {
+                for (int c = 0; c < 11; ++c) {
+                    char ch = kCrestM[r][c];
+                    if (ch == 'f' || ch == 'g' || ch == 't') putMono(mx0 + c, my0 + r);
+                }
+            }
         }
     }
 
@@ -5118,9 +5282,12 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
     MacRect progWell = {static_cast<int16_t>(vh - 17), static_cast<int16_t>(progLeft),
                         static_cast<int16_t>(vh - 2), static_cast<int16_t>(vw - 3)};
     drawBevel3D(progWell, {204, 204, 204}, true, false);
-    if (qd_.colorMode() && web.isLoading()) {
+    if (qd_.colorMode() && throbberAnimating) {
         int innerW = std::max(4, progWell.right - progWell.left - 4);
-        int fillW = std::max(8, innerW * static_cast<int>((frameCount_ * 7) % 100) / 100);
+        int fillPct = web.isTransferring()
+            ? (18 + ((throbPhase * 7) % 82))
+            : std::clamp((42 - webThrobberPulseFrames_) * 100 / 42, 20, 100);
+        int fillW = std::max(8, innerW * fillPct / 100);
         qd_.fillRectRGB({static_cast<int16_t>(progWell.top + 2), static_cast<int16_t>(progWell.left + 2),
                          static_cast<int16_t>(progWell.bottom - 2),
                          static_cast<int16_t>(progWell.left + 2 + fillW)}, {36, 72, 168});
@@ -10331,7 +10498,16 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
         }
         else if (lx >= 364 && lx <= 412 && 412 <= throbLeft - 4) {
             web.stopAllMedia();
+            webThrobberPulseFrames_ = 0;
+            webThrobberPhase_ = 0;
+            webThrobberTickAccum_ = 0;
+            dirty_ = true;
             showToast("Stopped.");
+        }
+        else if (vw >= 120 && lx >= throbLeft && lx <= vw - 4) {
+            web.goHome();
+            webUrlInput_ = web.currentUrl();
+            webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
         }
         return;
     }

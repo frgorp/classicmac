@@ -286,48 +286,216 @@ static void drawNavIcon(mac::QuickDraw& qd, int kind, int cx, int cy) {
     }
 }
 
-static void drawThrobber(mac::QuickDraw& qd, const mac::MacRect& r, bool loading, int phase) {
+static void drawThrobber(mac::QuickDraw& qd, const mac::MacRect& r, bool animating, int phase) {
     drawBevelBox(qd, r, true, {8, 18, 52});
-    if (!qd.colorMode()) return;
-    // Starry midnight-navy sky + twinkling pixel stars
-    const int w = std::max(1, r.width() - 2);
-    const int h = std::max(1, r.height() - 2);
-    for (int y = r.top + 1; y < r.bottom - 1; ++y) {
-        int band = ((y - r.top) * 28) / std::max(1, h);
-        for (int x = r.left + 1; x < r.right - 1; ++x) {
-            qd.setPixelRGBGlobal(x, y, {static_cast<uint8_t>(6 + band / 3),
-                                        static_cast<uint8_t>(14 + band / 2),
-                                        static_cast<uint8_t>(42 + band)});
+    const int skyL = r.left + 2;
+    const int skyT = r.top + 2;
+    const int skyR = r.right - 2;
+    const int skyB = r.bottom - 2;
+    const int skyW = std::max(1, skyR - skyL);
+    const int skyH = std::max(1, skyB - skyT);
+    const int cx = skyL + skyW / 2;
+    const int cy = skyT + (skyH / 2) - 2;
+    const int ph = animating ? (phase & 15) : 0;
+
+    static constexpr const char* kCrestM[9] = {
+        "kk.......kk",
+        "kfk.....kfk",
+        "kffk...kffk",
+        "kfgtk.ktgfk",
+        "kfk.kgk.kfk",
+        "kfk..k..kfk",
+        "kfk.....kfk",
+        "kfk.....kfk",
+        "kkk.....kkk"
+    };
+
+    if (!qd.colorMode()) {
+        mac::MacRect sky{static_cast<int16_t>(skyT), static_cast<int16_t>(skyL),
+                         static_cast<int16_t>(skyB), static_cast<int16_t>(skyR)};
+        qd.fillRect(sky, mac::QuickDraw::PAT_BLACK);
+        auto putMono = [&](int px, int py) {
+            if (px >= skyL && px < skyR && py >= skyT && py < skyB) {
+                qd.fillRect({static_cast<int16_t>(py), static_cast<int16_t>(px),
+                             static_cast<int16_t>(py + 1), static_cast<int16_t>(px + 1)},
+                            mac::QuickDraw::PAT_WHITE);
+            }
+        };
+        for (int rx = 0; rx < skyW; ++rx) {
+            int dx = rx - (skyW / 2);
+            int hy = (skyH - 8) + (dx * dx) / 42;
+            putMono(skyL + rx, skyT + hy);
+        }
+        if (animating) {
+            for (int mi = 0; mi < 3; ++mi) {
+                int step = (ph + mi * 5) & 15;
+                int hx = skyL + 30 - step * 3;
+                int hy = skyT + (mi * 7 - 2) + (step * 3) / 2;
+                for (int t = 0; t < 6; ++t) putMono(hx + t, hy - (t / 2));
+            }
+        }
+        int mx0 = cx - 5;
+        int my0 = cy - 4;
+        for (int row = 0; row < 9; ++row) {
+            for (int col = 0; col < 11; ++col) {
+                char ch = kCrestM[row][col];
+                if (ch == 'f' || ch == 'g' || ch == 't') putMono(mx0 + col, my0 + row);
+            }
+        }
+        return;
+    }
+
+    auto putPx = [&](int px, int py, mac::RGBColor c) {
+        if (px >= skyL && px < skyR && py >= skyT && py < skyB) {
+            qd.setPixelRGBGlobal(px, py, c);
+        }
+    };
+    const int pulse = animating ? (4 - std::abs((ph & 7) - 4)) : 0;
+
+    // 1. Midnight-indigo cosmos + curved glowing cyan/teal planet horizon
+    for (int ry = 0; ry < skyH; ++ry) {
+        for (int rx = 0; rx < skyW; ++rx) {
+            int dx = rx - (skyW / 2);
+            int horizonY = (skyH - 9) + (dx * dx) / 40;
+            mac::RGBColor rc;
+            if (ry < horizonY - 1) {
+                rc = {
+                    static_cast<uint8_t>(std::min(255, 4 + (ry * 6) / 24)),
+                    static_cast<uint8_t>(std::min(255, 10 + (ry * 22) / 24 + (animating ? pulse * 2 : 0))),
+                    static_cast<uint8_t>(std::min(255, 34 + (ry * 42) / 24 + (animating ? pulse * 3 : 0)))
+                };
+            } else if (ry == horizonY - 1) {
+                rc = {
+                    static_cast<uint8_t>(std::min(255, animating ? (34 + pulse * 12) : 16)),
+                    static_cast<uint8_t>(std::min(255, animating ? (96 + pulse * 18) : 64)),
+                    static_cast<uint8_t>(std::min(255, animating ? (162 + pulse * 16) : 122))
+                };
+            } else if (ry == horizonY) {
+                rc = {
+                    static_cast<uint8_t>(std::min(255, animating ? (96 + pulse * 26) : 56)),
+                    static_cast<uint8_t>(std::min(255, animating ? (196 + pulse * 14) : 158)),
+                    static_cast<uint8_t>(std::min(255, animating ? (242 + pulse * 3) : 206))
+                };
+            } else {
+                int depth = ry - horizonY;
+                rc = {
+                    static_cast<uint8_t>(std::max(8, (animating ? (26 + pulse * 4) : 14) - depth * 2)),
+                    static_cast<uint8_t>(std::max(28, (animating ? (104 + pulse * 8) : 74) - depth * 8)),
+                    static_cast<uint8_t>(std::max(56, (animating ? (156 + pulse * 8) : 122) - depth * 9))
+                };
+            }
+            putPx(skyL + rx, skyT + ry, rc);
         }
     }
-    static const int kStars[10][2] = {
-        {5,5},{12,8},{24,4},{30,11},{7,22},{28,25},{18,29},{9,15},{21,18},{14,3}
+
+    // 2. Sparkling starfield
+    static constexpr int kStars[12][2] = {
+        {3, 3}, {10, 5}, {21, 3}, {28, 5}, {5, 11}, {27, 10},
+        {3, 19}, {28, 18}, {8, 22}, {24, 21}, {15, 2}, {19, 6}
     };
-    for (int i = 0; i < 10; ++i) {
-        bool bright = loading ? (((i + phase) % 3) == 0) : ((i & 1) == 0);
-        int sx = r.left + 1 + (kStars[i][0] % w);
-        int sy = r.top + 1 + (kStars[i][1] % h);
-        qd.setPixelRGBGlobal(sx, sy, bright ? mac::RGBColor{255, 250, 200} : mac::RGBColor{150, 178, 224});
+    for (int i = 0; i < 12; ++i) {
+        int sx = skyL + (kStars[i][0] % skyW);
+        int sy = skyT + (kStars[i][1] % skyH);
+        bool flash = animating && (((i * 3 + ph) % 5) == 0);
+        if (flash) {
+            putPx(sx, sy, {255, 252, 212});
+            putPx(sx - 1, sy, {118, 198, 252});
+            putPx(sx + 1, sy, {118, 198, 252});
+            putPx(sx, sy - 1, {118, 198, 252});
+            putPx(sx, sy + 1, {118, 198, 252});
+        } else {
+            putPx(sx, sy, ((i & 1) == 0) ? mac::RGBColor{232, 242, 255} : mac::RGBColor{140, 174, 222});
+        }
     }
-    // Clean-room glowing compass / shooting-star emblem centered in the box
-    int cx = (r.left + r.right) / 2;
-    int cy = (r.top + r.bottom) / 2;
-    int off = loading ? ((phase % 6) - 3) : 0;
-    for (int d = -7; d <= 7; ++d) {
-        qd.setPixelRGBGlobal(cx + d + off / 2, cy, {118, 214, 255});
-        qd.setPixelRGBGlobal(cx, cy + d - off / 2, {118, 214, 255});
-    }
-    for (int dy = -4; dy <= 4; ++dy) {
-        for (int dx = -4; dx <= 4; ++dx) {
-            if (dx * dx + dy * dy <= 16) {
-                mac::RGBColor col = (dx * dx + dy * dy <= 5) ? mac::RGBColor{255, 240, 150} : mac::RGBColor{64, 168, 232};
-                qd.setPixelRGBGlobal(cx + dx, cy + dy, col);
+
+    // 3. Classic Netscape diagonal meteor shower streaking top-right -> bottom-left while navigating
+    if (animating) {
+        struct MeteorDef { int startX; int startY; int phaseOff; int tailLen; bool warm; };
+        static constexpr MeteorDef kMeteors[5] = {
+            {31, -2,  0, 9, true},
+            {36,  4,  3, 8, false},
+            {26, -4,  6, 8, true},
+            {38, 11, 10, 7, false},
+            {33,  1, 13, 9, true}
+        };
+        for (const auto& m : kMeteors) {
+            int step = (ph + m.phaseOff) & 15;
+            int hx = skyL + m.startX - step * 3;
+            int hy = skyT + m.startY + (step * 3) / 2;
+            putPx(hx, hy, {255, 255, 236});
+            mac::RGBColor headGlow = m.warm ? mac::RGBColor{255, 238, 160} : mac::RGBColor{196, 246, 255};
+            putPx(hx + 1, hy, headGlow);
+            putPx(hx, hy - 1, headGlow);
+            for (int t = 1; t <= m.tailLen; ++t) {
+                int tx = hx + t;
+                int ty = hy - (t / 2);
+                mac::RGBColor tc;
+                if (t <= 2) tc = m.warm ? mac::RGBColor{255, 228, 128} : mac::RGBColor{172, 238, 255};
+                else if (t <= 4) tc = m.warm ? mac::RGBColor{246, 186, 88} : mac::RGBColor{104, 212, 255};
+                else if (t <= 6) tc = {64, 158, 234};
+                else tc = {36, 98, 182};
+                putPx(tx, ty, tc);
+                if (t <= 3) putPx(tx, ty - 1, m.warm ? mac::RGBColor{180, 146, 84} : mac::RGBColor{76, 164, 224});
             }
         }
     }
-    if (loading) {
-        for (int k = 1; k <= 9; ++k) {
-            qd.setPixelRGBGlobal(cx - k, cy + (k / 2), {255, 220, 110});
+
+    // 4. Pulsing radiant compass starburst + expanding energy ripple ring behind the "M" crest
+    if (animating) {
+        int rad = 6 + (ph & 7);
+        mac::RGBColor ringC = (rad <= 10) ? mac::RGBColor{118, 218, 255} : mac::RGBColor{74, 162, 224};
+        for (int dy = -rad; dy <= rad; ++dy) {
+            for (int dx = -rad; dx <= rad; ++dx) {
+                int err = std::abs(dx * dx + dy * dy - rad * rad);
+                if (err <= rad && (((dx + dy + ph) & 1) == 0)) {
+                    putPx(cx + dx, cy + dy, ringC);
+                }
+            }
+        }
+        bool cardFlare = ((ph & 1) == 0);
+        int cardLen = cardFlare ? 12 : 8;
+        int diagLen = cardFlare ? 5 : 9;
+        for (int d = -cardLen; d <= cardLen; ++d) {
+            mac::RGBColor ray = (std::abs(d) <= 5) ? mac::RGBColor{255, 232, 136} : mac::RGBColor{136, 226, 255};
+            putPx(cx + d, cy, ray);
+            putPx(cx, cy + d, ray);
+        }
+        for (int d = -diagLen; d <= diagLen; ++d) {
+            mac::RGBColor ray = (std::abs(d) <= 3) ? mac::RGBColor{255, 228, 128} : mac::RGBColor{146, 224, 255};
+            putPx(cx + d, cy + d, ray);
+            putPx(cx + d, cy - d, ray);
+        }
+    } else {
+        for (int d = -9; d <= 9; ++d) {
+            mac::RGBColor ray = (std::abs(d) <= 4) ? mac::RGBColor{244, 216, 122} : mac::RGBColor{116, 202, 246};
+            putPx(cx + d, cy, ray);
+            putPx(cx, cy + d, ray);
+        }
+        for (int d = -5; d <= 5; ++d) {
+            putPx(cx + d, cy + d, {158, 198, 236});
+            putPx(cx + d, cy - d, {158, 198, 236});
+        }
+    }
+
+    // 5. Bold silver-white & gold "M" crest (11x9) with animated specular sheen
+    mac::RGBColor mShadow = {16, 28, 72};
+    mac::RGBColor mFace = {244, 246, 252};
+    mac::RGBColor mTrim = animating ? mac::RGBColor{255, 226, 108} : mac::RGBColor{248, 206, 84};
+    int sheenBand = (ph * 2) % 20;
+    int mx0 = cx - 5;
+    int my0 = cy - 4;
+    for (int row = 0; row < 9; ++row) {
+        for (int col = 0; col < 11; ++col) {
+            char ch = kCrestM[row][col];
+            if (ch == '.') continue;
+            mac::RGBColor mc;
+            if (ch == 'k') mc = mShadow;
+            else if (ch == 'f') {
+                bool glint = animating && (std::abs((col + row) - sheenBand) <= 1);
+                mc = glint ? mac::RGBColor{255, 252, 224} : mFace;
+            } else if (ch == 'g') mc = mTrim;
+            else mc = {140, 218, 255};
+            putPx(mx0 + col, my0 + row, mc);
         }
     }
 }
@@ -645,7 +813,9 @@ struct FindBar {
 
 static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, FindBar& findBar, DevToolsPanel& devtools,
                         mac::WebEngine& web,
-                        int fbW, int fbH, int toolbarH, int statusH, const mac::MacRect& vp, int throbberPhase = 0) {
+                        int fbW, int fbH, int toolbarH, int statusH, const mac::MacRect& vp,
+                        int throbberPhase = 0, bool throbberAnimating = false) {
+    const bool animating = web.isTransferring() || throbberAnimating;
     qd.resetClip();
     qd.setOrigin(0, 0);
     qd.penNormal();
@@ -690,7 +860,7 @@ static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, FindBar& findBar
     drawIconBtn(bar.btnImages, 4, web.loadImages() ? "Images" : "Text", true);
     drawIconBtn(bar.btnPrint,  5, "Print",   true);
     drawIconBtn(bar.btnFind,   6, "Find",    true);
-    drawIconBtn(bar.btnStop,   7, "Stop",    web.isLoading());
+    drawIconBtn(bar.btnStop,   7, "Stop",    animating);
 
     auto drawSmallBtn = [&](const mac::MacRect& r, const char* lbl, bool active = false) {
         if (r.empty()) return;
@@ -709,7 +879,7 @@ static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, FindBar& findBar
         drawSmallBtn(bar.btnWidgets, widLbl.c_str(), false);
     }
 
-    drawThrobber(qd, bar.throbberRect, web.isLoading(), throbberPhase);
+    drawThrobber(qd, bar.throbberRect, animating, throbberPhase);
 
     // Row 2: Location: label + mini page badge + recessed white input + Bookmarks + Go
     qd.setForeColor({16, 16, 20});
@@ -777,7 +947,7 @@ static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, FindBar& findBar
     drawSecurityKeyIcon(qd, 4, fbH - statusH + 3, isHttps);
 
     int16_t stTextX = 28;
-    if (web.isLoading() && fbW >= 320) {
+    if (animating && fbW >= 320) {
         mac::MacRect pTrack{static_cast<int16_t>(fbH - statusH + 4), 26,
                             static_cast<int16_t>(fbH - 4), 130};
         drawBevelBox(qd, pTrack, true, {236, 236, 240});
@@ -1175,6 +1345,10 @@ int main(int argc, char** argv) {
     const int TOOLBAR_H = 90;
     const int STATUS_H  = 20;
     int throbberPhase = 0;
+    uint32_t lastNavSeq = web.navigationSeq();
+    int throbberHoldMs = web.isTransferring() ? 750 : 0;
+    int throbberAccumMs = 0;
+    bool wasThrobberAnimating = (throbberHoldMs > 0);
     auto relayoutBar = [&]() {
         std::string widLbl = (web.widgetFramework().backendKind() == mac::MacWebWidgetBackend::QuickDrawFlat)
                                  ? "UI: Flat QD" : "UI: Toolbox";
@@ -1279,7 +1453,16 @@ int main(int argc, char** argv) {
                     findBar.layout(fbW, TOOLBAR_H);
                     if (findBar.open) TEActivate(findBar.findEdit);
                 } else if (bar.btnStop.contains(hx, hy)) {
+                    web.stopAllMedia();
                     web.poll();
+                    throbberHoldMs = 0;
+                    throbberPhase = 0;
+                    throbberAccumMs = 0;
+                } else if (bar.throbberRect.contains(hx, hy)) {
+                    web.goHome();
+                    TEDeactivate(bar.urlEdit);
+                    if (devtools.replEdit) TEDeactivate(devtools.replEdit);
+                    TESetText(bar.urlEdit, web.currentUrl());
                 } else if (!bar.btnJs.empty() && bar.btnJs.contains(hx, hy)) {
                     web.setJsEnabled(!web.jsEnabled());
                     relayoutBar();
@@ -1666,14 +1849,41 @@ int main(int argc, char** argv) {
             }
             dirty = true;
         }
-        if (web.isLoading()) {
-            ++throbberPhase;
+        uint32_t curNavSeq = web.navigationSeq();
+        if (curNavSeq != lastNavSeq) {
+            lastNavSeq = curNavSeq;
+            throbberHoldMs = 750;
+            throbberAccumMs = 0;
+            dirty = true;
+        }
+        bool webTransferring = web.isTransferring();
+        if (webTransferring) {
+            if (throbberHoldMs < 180) throbberHoldMs = 180;
+        } else if (throbberHoldMs > 0) {
+            throbberHoldMs = std::max(0, throbberHoldMs - std::clamp(dtMs, 1, 100));
+        }
+        bool throbberAnimating = webTransferring || (throbberHoldMs > 0);
+        if (throbberAnimating) {
+            throbberAccumMs += std::clamp(dtMs, 1, 100);
+            if (throbberAccumMs >= 55) { // ~18 FPS classic Netscape meteor-shower cadence
+                throbberAccumMs %= 55;
+                throbberPhase = (throbberPhase + 1) & 15;
+                dirty = true;
+            }
+        }
+        if (throbberAnimating != wasThrobberAnimating) {
+            wasThrobberAnimating = throbberAnimating;
+            if (!throbberAnimating) {
+                throbberPhase = 0;
+                throbberAccumMs = 0;
+            }
             dirty = true;
         }
 
         if (dirty) {
             dirty = false;
-            paintChrome(qd, bar, findBar, devtools, web, fbW, fbH, TOOLBAR_H, STATUS_H, pageViewport(), throbberPhase);
+            paintChrome(qd, bar, findBar, devtools, web, fbW, fbH, TOOLBAR_H, STATUS_H, pageViewport(),
+                        throbberPhase, throbberAnimating);
             extractFramebufferRGB(mem, qd, fbW, fbH, rgbBuf);
 
             int dw = fbW, dh = fbH;

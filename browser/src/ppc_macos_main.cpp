@@ -992,6 +992,8 @@ int main() {
 
     std::string uaShortTag = prefs.uaTag;
     int loadAnimPhase = 0;
+    uint32_t lastNavSeq = web.navigationSeq();
+    int throbberHoldTicks = 0;
     float zoomLevel = prefs.zoomLevel;
     int zoomStatusFlash = 0;
     int historyStatusFlash = 0;
@@ -1614,6 +1616,9 @@ int main() {
         };
 
         // Draw 7 colorful 16x16 pixel-art icon + label Navigator buttons
+        bool throbberAnimating = web.isTransferring() || throbberHoldTicks > 0 ||
+                                 (web.navigationSeq() != lastNavSeq);
+        int throbPhase = throbberAnimating ? (loadAnimPhase & 15) : 0;
         short maxBtnRight = static_cast<short>(winW >= 440 ? (winW - 48) : (winW - 6));
         for (int bi = 0; bi < 7; ++bi) {
             NavIconBtn btn = navBtnAt(bi);
@@ -1621,7 +1626,7 @@ int main() {
             bool enabled = true;
             if (bi == 0) enabled = web.canGoBack();
             else if (bi == 1) enabled = web.canGoForward();
-            else if (bi == 6) enabled = web.isLoading();
+            else if (bi == 6) enabled = throbberAnimating;
             bool pressed = (bi == 4 && web.loadImages());
             drawBevel(btn.r, pressed, pressed ? macRgb(192, 198, 212) : plat);
             int cx = (btn.r.left + btn.r.right) / 2;
@@ -1647,28 +1652,112 @@ int main() {
 
         DrawControls(win);
 
-        // Top-right 36x36 starry midnight-navy Throbber box
+        // Top-right 36x36 starry midnight-navy Throbber box (classic 1996 Netscape meteor shower while navigating!)
         if (winW >= 440) {
             Rect thR = {4, static_cast<short>(winW - 44), 40, static_cast<short>(winW - 8)};
-            ::RGBColor navy = macRgb(10, 20, 56);
+            ::RGBColor navy = macRgb(8, 16, 48);
             RGBForeColor(&navy);
             PaintRect(&thR);
             RGBForeColor(&lo);
             MoveTo(thR.left, thR.bottom); LineTo(thR.left, thR.top); LineTo(thR.right, thR.top);
             RGBForeColor(&hi);
             MoveTo(thR.right, thR.top); LineTo(thR.right, thR.bottom); LineTo(thR.left, thR.bottom);
-            ::RGBColor star = macRgb(255, 248, 196);
-            ::RGBColor cyan = macRgb(112, 210, 255);
-            RGBForeColor(&star);
-            MoveTo(static_cast<short>(thR.left + 7), static_cast<short>(thR.top + 8)); LineTo(static_cast<short>(thR.left + 7), static_cast<short>(thR.top + 8));
-            MoveTo(static_cast<short>(thR.left + 26), static_cast<short>(thR.top + 10)); LineTo(static_cast<short>(thR.left + 26), static_cast<short>(thR.top + 10));
-            MoveTo(static_cast<short>(thR.left + 12), static_cast<short>(thR.top + 27)); LineTo(static_cast<short>(thR.left + 12), static_cast<short>(thR.top + 27));
-            int cx = (thR.left + thR.right) / 2;
-            int cy = (thR.top + thR.bottom) / 2;
-            int sw = web.isLoading() ? ((loadAnimPhase % 5) - 2) : 0;
+
+            const int skyL = thR.left + 2;
+            const int skyT = thR.top + 2;
+            const int skyR = thR.right - 2;
+            const int skyB = thR.bottom - 2;
+            const int pulse = throbberAnimating ? (4 - std::abs((throbPhase & 7) - 4)) : 0;
+            auto putMacPx = [&](int px, int py, const ::RGBColor& c) {
+                if (px >= skyL && px < skyR && py >= skyT && py < skyB) {
+                    RGBForeColor(&c);
+                    MoveTo(static_cast<short>(px), static_cast<short>(py));
+                    LineTo(static_cast<short>(px), static_cast<short>(py));
+                }
+            };
+
+            // Curved glowing teal planet horizon at bottom of sky
+            ::RGBColor horizonBody = macRgb(static_cast<uint8_t>(throbberAnimating ? (22 + pulse * 4) : 14),
+                                            static_cast<uint8_t>(throbberAnimating ? (92 + pulse * 8) : 68),
+                                            static_cast<uint8_t>(throbberAnimating ? (142 + pulse * 8) : 114));
+            ::RGBColor horizonRim = macRgb(static_cast<uint8_t>(std::min(255, throbberAnimating ? (96 + pulse * 26) : 58)),
+                                           static_cast<uint8_t>(std::min(255, throbberAnimating ? (196 + pulse * 14) : 158)),
+                                           static_cast<uint8_t>(std::min(255, throbberAnimating ? (242 + pulse * 3) : 206)));
+            for (int rx = 0; rx < 32; ++rx) {
+                int dx = rx - 16;
+                int hy = 23 + (dx * dx) / 40;
+                if (skyT + hy < skyB) {
+                    RGBForeColor(&horizonBody);
+                    MoveTo(static_cast<short>(skyL + rx), static_cast<short>(skyT + hy + 1));
+                    LineTo(static_cast<short>(skyL + rx), static_cast<short>(skyB - 1));
+                    putMacPx(skyL + rx, skyT + hy, horizonRim);
+                }
+            }
+
+            // Sparkling starfield
+            ::RGBColor starHi = macRgb(255, 250, 208);
+            ::RGBColor starDim = macRgb(152, 186, 230);
+            ::RGBColor cyan = macRgb(122, 220, 255);
+            ::RGBColor gold = macRgb(255, 226, 112);
+            ::RGBColor tailBlue = macRgb(62, 152, 232);
+            static const int kStars[10][2] = {
+                {3, 3}, {10, 5}, {21, 3}, {28, 5}, {5, 11},
+                {27, 10}, {3, 19}, {28, 18}, {8, 22}, {24, 21}
+            };
+            for (int si = 0; si < 10; ++si) {
+                bool flash = throbberAnimating && (((si * 3 + throbPhase) % 5) == 0);
+                putMacPx(skyL + kStars[si][0], skyT + kStars[si][1], flash ? starHi : starDim);
+                if (flash) {
+                    putMacPx(skyL + kStars[si][0] - 1, skyT + kStars[si][1], cyan);
+                    putMacPx(skyL + kStars[si][0] + 1, skyT + kStars[si][1], cyan);
+                }
+            }
+
+            // Animated diagonal Netscape meteor streaks (top-right -> bottom-left)
+            if (throbberAnimating) {
+                static const int kMeteors[4][3] = {
+                    {31, -2, 0}, {36, 4, 4}, {26, -4, 8}, {38, 10, 12}
+                };
+                for (int mi = 0; mi < 4; ++mi) {
+                    int step = (throbPhase + kMeteors[mi][2]) & 15;
+                    int hx = skyL + kMeteors[mi][0] - step * 3;
+                    int hy = skyT + kMeteors[mi][1] + (step * 3) / 2;
+                    putMacPx(hx, hy, starHi);
+                    putMacPx(hx + 1, hy, gold);
+                    for (int t = 1; t <= 7; ++t) {
+                        putMacPx(hx + t, hy - (t / 2), (t <= 2) ? gold : ((t <= 4) ? cyan : tailBlue));
+                    }
+                }
+            }
+
+            // Alternating pulsing compass starburst + clean-room silver-white "M" crest
+            int cx = skyL + 16;
+            int cy = skyT + 14;
+            bool cardFlare = !throbberAnimating || ((throbPhase & 1) == 0);
+            int cardLen = throbberAnimating ? (cardFlare ? 11 : 7) : 8;
+            int diagLen = throbberAnimating ? (cardFlare ? 4 : 8) : 4;
             RGBForeColor(&cyan);
-            MoveTo(static_cast<short>(cx - 6 + sw), static_cast<short>(cy)); LineTo(static_cast<short>(cx + 6 + sw), static_cast<short>(cy));
-            MoveTo(static_cast<short>(cx), static_cast<short>(cy - 6)); LineTo(static_cast<short>(cx), static_cast<short>(cy + 6));
+            MoveTo(static_cast<short>(cx - cardLen), static_cast<short>(cy));
+            LineTo(static_cast<short>(cx + cardLen), static_cast<short>(cy));
+            MoveTo(static_cast<short>(cx), static_cast<short>(cy - cardLen));
+            LineTo(static_cast<short>(cx), static_cast<short>(cy + cardLen));
+            RGBForeColor(throbberAnimating && !cardFlare ? &gold : &tailBlue);
+            MoveTo(static_cast<short>(cx - diagLen), static_cast<short>(cy - diagLen));
+            LineTo(static_cast<short>(cx + diagLen), static_cast<short>(cy + diagLen));
+            MoveTo(static_cast<short>(cx - diagLen), static_cast<short>(cy + diagLen));
+            LineTo(static_cast<short>(cx + diagLen), static_cast<short>(cy - diagLen));
+
+            ::RGBColor crestW = macRgb(244, 248, 255);
+            RGBForeColor(&crestW);
+            MoveTo(static_cast<short>(cx - 4), static_cast<short>(cy + 3));
+            LineTo(static_cast<short>(cx - 4), static_cast<short>(cy - 3));
+            LineTo(static_cast<short>(cx),     static_cast<short>(cy + 1));
+            LineTo(static_cast<short>(cx + 4), static_cast<short>(cy - 3));
+            LineTo(static_cast<short>(cx + 4), static_cast<short>(cy + 3));
+            RGBForeColor(&gold);
+            MoveTo(static_cast<short>(cx - 3), static_cast<short>(cy - 2));
+            LineTo(static_cast<short>(cx),     static_cast<short>(cy + 1));
+            LineTo(static_cast<short>(cx + 3), static_cast<short>(cy - 2));
             RGBForeColor(&black);
         }
 
@@ -1803,7 +1892,7 @@ int main() {
             }
             RGBForeColor(&blackS);
             MoveTo(24, static_cast<short>(winH - 4));
-            bool loadingNow = web.isLoading();
+            bool loadingNow = throbberAnimating;
             int zoomPct = static_cast<int>(std::lround(zoomLevel * 100.0f));
             std::string zoomTag = (zoomPct != 100) ? (" | " + std::to_string(zoomPct) + "%") : "";
             std::string readerTag = web.isReaderMode() ? " | Reader" : "";
@@ -1891,8 +1980,23 @@ int main() {
             if (!urlActive) syncUrlBar();
             needRedraw = true;
         }
-        if (web.isLoading()) {
+        uint32_t curNavSeq = web.navigationSeq();
+        if (curNavSeq != lastNavSeq) {
+            lastNavSeq = curNavSeq;
+            throbberHoldTicks = 28;
+            needRedraw = true;
+        }
+        bool webTransferring = web.isTransferring();
+        if (webTransferring || throbberHoldTicks > 0) {
+            if (webTransferring) {
+                if (throbberHoldTicks < 8) throbberHoldTicks = 8;
+            } else if (throbberHoldTicks > 0) {
+                --throbberHoldTicks;
+            }
             loadAnimPhase = (loadAnimPhase + 1) & 15;
+            if (!webTransferring && throbberHoldTicks == 0) {
+                loadAnimPhase = 0;
+            }
             needRedraw = true;
         }
         updateMacCursor();
@@ -1961,9 +2065,19 @@ int main() {
                                         openFindBar();
                                     } else if (bi == 6) {
                                         web.stopAllMedia();
+                                        throbberHoldTicks = 0;
+                                        loadAnimPhase = 0;
                                     }
                                     needRedraw = true;
                                     break;
+                                }
+                            }
+                            if (winW >= 440) {
+                                Rect thR = {4, static_cast<short>(winW - 44), 40, static_cast<short>(winW - 8)};
+                                if (PtInRect(localPt, &thR)) {
+                                    web.navigate(prefs.homeUrl, true);
+                                    syncUrlBar();
+                                    needRedraw = true;
                                 }
                             }
                             if (winW >= 468) {

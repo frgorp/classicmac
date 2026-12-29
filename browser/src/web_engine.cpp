@@ -26882,6 +26882,7 @@ std::string WebEngine::buildPageInfoHtml() const {
 }
 
 void WebEngine::loadHtml(const std::string& url, const std::string& html, bool runScripts) {
+    navigationSeq_.fetch_add(1);
     if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) lastWebUrl_ = url;
     stopAllMedia();
     resetPageJs();
@@ -27505,6 +27506,7 @@ void WebEngine::rebuildDocument(int width) {
 void WebEngine::navigate(const std::string& rawUrl, bool addToHistory) {
     std::string url = trimASCII(rawUrl);
     if (url.empty()) return;
+    navigationSeq_.fetch_add(1);
     clearTextSelection();
     clearFind();
 
@@ -27650,6 +27652,7 @@ void WebEngine::navigate(const std::string& rawUrl, bool addToHistory) {
 void WebEngine::navigatePost(const std::string& rawUrl, const std::string& formBody, bool addToHistory) {
     std::string url = trimASCII(rawUrl);
     if (url.empty()) return;
+    navigationSeq_.fetch_add(1);
     clearTextSelection();
     clearFind();
 
@@ -27708,6 +27711,7 @@ void WebEngine::navigatePostMultipart(const std::string& rawUrl,
                                       bool addToHistory) {
     std::string url = trimASCII(rawUrl);
     if (url.empty()) return;
+    navigationSeq_.fetch_add(1);
     clearTextSelection();
     clearFind();
 
@@ -28231,6 +28235,12 @@ bool WebEngine::poll() {
     }
     loadHtml(effUrl, HttpClient::decodeHtmlToUtf8(resp.body, resp.contentType), true);
     return true;
+}
+
+bool WebEngine::isFetchingImages() const {
+    if (imgInFlight_.load() > 0) return true;
+    sync::lock_guard<sync::mutex> lk(imgQueueMutex_);
+    return !imgQueue_.empty();
 }
 
 void WebEngine::goBack() {

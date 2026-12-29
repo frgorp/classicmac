@@ -176,6 +176,9 @@ public:
     const std::string& pageTitle() const { return pageTitle_; }
     const std::string& statusText() const { return statusText_; }
     bool isLoading() const { return loading_.load(); }
+    bool isFetchingImages() const;
+    bool isTransferring() const { return loading_.load() || isFetchingImages(); }
+    uint32_t navigationSeq() const { return navigationSeq_.load(); }
     bool canGoBack() const { return historyIdx_ > 0; }
     bool canGoForward() const { return historyIdx_ + 1 < static_cast<int>(history_.size()); }
     int scrollY() const { return scrollY_; }
@@ -271,6 +274,7 @@ private:
 
     // Async HTTP fetch state
     std::atomic<bool> loading_{false};
+    std::atomic<uint32_t> navigationSeq_{0};
     sync::mutex fetchMutex_;
     bool fetchReady_ = false;
     std::string fetchRequestedUrl_;

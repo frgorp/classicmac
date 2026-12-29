@@ -623,6 +623,15 @@ public:
     bool isWebHistoryOpen() const { return webHistoryOpen_; }
     const std::vector<WebBookmark>& webHistory() const { return webHistory_; }
     void clearWebHistory() { webHistory_.clear(); dirty_ = true; }
+    bool isWebThrobberAnimating() const {
+        return tb_.webEngine().isTransferring() || webThrobberPulseFrames_ > 0;
+    }
+    int webThrobberPhase() const { return webThrobberPhase_; }
+    void triggerWebThrobberPulse(int frames = 42) {
+        if (frames > webThrobberPulseFrames_) webThrobberPulseFrames_ = frames;
+        webThrobberTickAccum_ = 0;
+        dirty_ = true;
+    }
 
     // Classic Mac Map Desk Accessory
     int mapCityCount() const;
@@ -1821,6 +1830,10 @@ private:
     std::string webSnapStatus_;
     int webSnapContentH_ = 0;
     int webSnapScrollY_ = 0;
+    uint32_t webSnapNavSeq_ = 0;
+    int webThrobberPulseFrames_ = 0;
+    int webThrobberTickAccum_ = 0;
+    int webThrobberPhase_ = 0;
     uint32_t webAutoRefreshCount_ = 0;
 
     // Status message toast
