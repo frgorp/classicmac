@@ -1,4 +1,4 @@
-// Genuine Real Classic Mac OS (PPC & 68k) entrypoint for standalone MoviePlayer 2.5
+// Genuine Real Classic Mac OS (PPC & 68k) entrypoint for standalone ClassicPlayer
 #ifdef MOVIEPLAYER_REAL_MACOS
 
 #include <Quickdraw.h>
@@ -51,7 +51,7 @@ int main() {
     gPlayer.populateDemoState();
 
     Rect bounds = {56, 60, 290, 400};
-    gWin = NewCWindow(nullptr, &bounds, toPStr("MoviePlayer 2.5", tmp1), true, documentProc,
+    gWin = NewCWindow(nullptr, &bounds, toPStr("ClassicPlayer", tmp1), true, documentProc,
                       reinterpret_cast<WindowPtr>(-1), true, 0);
     if (gWin) drawMovieWindow(gWin);
 

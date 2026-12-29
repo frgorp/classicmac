@@ -28,7 +28,7 @@ static void drawFirstAidWindow(WindowPtr win) {
     EraseRect(&win->portRect);
     Str255 tmp;
     MoveTo(12, 20);
-    DrawString(toPStr("Disk First Aid (HFS/MFS MDB + B-Tree)", tmp));
+    DrawString(toPStr("ClassicDiskCheck (HFS/MFS MDB + B-Tree)", tmp));
     MoveTo(12, 42);
     DrawString(toPStr(gEngine.statusLine().c_str(), tmp));
     const auto& log = gEngine.auditLog();
@@ -54,7 +54,7 @@ int main() {
     gEngine.populateDemoState();
 
     Rect bounds = {56, 60, 300, 460};
-    gWin = NewCWindow(nullptr, &bounds, toPStr("Disk First Aid", tmp1), true, documentProc,
+    gWin = NewCWindow(nullptr, &bounds, toPStr("ClassicDiskCheck", tmp1), true, documentProc,
                       reinterpret_cast<WindowPtr>(-1), true, 0);
     if (gWin) drawFirstAidWindow(gWin);
 

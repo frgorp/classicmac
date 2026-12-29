@@ -4,7 +4,7 @@
 type 'CMPt' as 'STR ';
 
 resource 'CMPt' (0, "Owner Resource") {
-    "Classic MacPaint 1.0"
+    "ClassicPaint 1.0"
 };
 
 resource 'SIZE' (-1) {
@@ -32,7 +32,7 @@ resource 'vers' (1) {
     0x01, 0x00, final, 0x00,
     verUS,
     "1.0",
-    "Classic MacPaint 1.0 (ClassicMac)"
+    "ClassicPaint 1.0 (ClassicMac)"
 };
 
 resource 'BNDL' (128) {
@@ -50,7 +50,7 @@ resource 'FREF' (128) {
     ""
 };
 
-resource 'ICN#' (128, "MacPaint Icon") {
+resource 'ICN#' (128, "ClassicPaint Icon") {
     { /* array: 2 elements */
       /* [1] icon (32x32 clean-room canvas & brush) */
       $"00000000 0FFFFFF0 08000010 08000030 08000070 080000E0 080001C0"
@@ -74,7 +74,7 @@ resource 'MBAR' (128) {
 resource 'MENU' (128, "Apple") {
     128, textMenuProc, 0x7FFFFFFD, enabled, apple,
     {
-        "About Classic MacPaint...", noIcon, noKey, noMark, plain,
+        "About ClassicPaint...", noIcon, noKey, noMark, plain,
         "-", noIcon, noKey, noMark, plain
     }
 };

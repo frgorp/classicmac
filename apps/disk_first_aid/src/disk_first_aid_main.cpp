@@ -27,7 +27,7 @@ int main(int argc, char* argv[]) {
     int winW = disk_first_aid_app::DiskFirstAidEngine::kWinW;
     int winH = disk_first_aid_app::DiskFirstAidEngine::kWinH;
     SDL_Window* win = SDL_CreateWindow(
-        "Classic Disk First Aid",
+        "ClassicDiskCheck",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         winW, winH, SDL_WINDOW_SHOWN);
     if (!win) { SDL_Quit(); return 1; }

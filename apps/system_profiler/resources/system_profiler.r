@@ -4,7 +4,7 @@
 type 'CSyP' as 'STR ';
 
 resource 'CSyP' (0, "Owner Resource") {
-    "Classic System Profiler 1.0"
+    "ClassicProfiler 1.0"
 };
 
 resource 'SIZE' (-1) {
@@ -32,7 +32,7 @@ resource 'vers' (1) {
     0x01, 0x00, final, 0x00,
     verUS,
     "1.0",
-    "Classic System Profiler 1.0 (ClassicMac)"
+    "ClassicProfiler 1.0 (ClassicMac)"
 };
 
 resource 'BNDL' (128) {
@@ -50,7 +50,7 @@ resource 'FREF' (128) {
     ""
 };
 
-resource 'ICN#' (128, "System Profiler Icon") {
+resource 'ICN#' (128, "ClassicProfiler Icon") {
     { /* [1] icon (32x32 clean-room compact Mac CRT with diagnostic pulse) */
       $"00000000 03FFFFC0 04000020 04FFFF20 04800120 04840120 048A0120"
       $"04910120 04A08120 04804120 04800120 04800120 04FFFF20 04000020"
@@ -73,7 +73,7 @@ resource 'MBAR' (128) {
 resource 'MENU' (128, "Apple") {
     128, textMenuProc, 0x7FFFFFFD, enabled, apple,
     {
-        "About System Profiler...", noIcon, noKey, noMark, plain,
+        "About ClassicProfiler...", noIcon, noKey, noMark, plain,
         "-", noIcon, noKey, noMark, plain
     }
 };

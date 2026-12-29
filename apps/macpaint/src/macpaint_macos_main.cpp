@@ -1,4 +1,4 @@
-// Genuine Real Classic Mac OS (PPC & 68k) entrypoint for standalone MacPaint 2.0
+// Genuine Real Classic Mac OS (PPC & 68k) entrypoint for standalone ClassicPaint
 #ifdef MACPAINT_REAL_MACOS
 
 #include <Quickdraw.h>
@@ -28,7 +28,7 @@ static void drawPaintWindow(WindowPtr win) {
     EraseRect(&win->portRect);
     MoveTo(10, 18);
     Str255 msg;
-    DrawString(toPStr("Classic MacPaint 2.0 (Native Mac OS)", msg));
+    DrawString(toPStr("ClassicPaint (Native Mac OS)", msg));
     Rect frame = {28, 10, 248, 330};
     FrameRect(&frame);
     DrawGrowIcon(win);
@@ -49,7 +49,7 @@ int main() {
     gEngine.populateDemoArtwork();
 
     Rect bounds = {48, 40, 316, 400};
-    gWin = NewCWindow(nullptr, &bounds, toPStr("MacPaint 2.0", tmp1), true, documentProc,
+    gWin = NewCWindow(nullptr, &bounds, toPStr("ClassicPaint", tmp1), true, documentProc,
                       reinterpret_cast<WindowPtr>(-1), true, 0);
     if (gWin) drawPaintWindow(gWin);
 

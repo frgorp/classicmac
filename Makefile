@@ -103,83 +103,83 @@ macweb-ppc-linux:
 	$(CMAKE) --build $(BUILD_MACWEB_PPCL) -j$(JOBS)
 	@file $(BUILD_MACWEB_PPCL)/macweb
 
-# Standalone Classic Mac Apps (split out of OS core into apps/)
+# Standalone Clean-Room ClassicMac Apps (split out of OS core into apps/; distinct names from real Apple apps)
 macpaint-linux:
 	$(CMAKE) -S apps/macpaint -B $(BUILD_MACPAINT_LINUX) -DCMAKE_BUILD_TYPE=Release
 	$(CMAKE) --build $(BUILD_MACPAINT_LINUX) -j$(JOBS)
-	@ls -lh $(BUILD_MACPAINT_LINUX)/macpaint
+	@ls -lh $(BUILD_MACPAINT_LINUX)/classicpaint
 
 macpaint-win64:
 	$(CMAKE) -S apps/macpaint -B $(BUILD_MACPAINT_WIN64) -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
 	$(CMAKE) --build $(BUILD_MACPAINT_WIN64) -j$(JOBS)
-	@ls -lh $(BUILD_MACPAINT_WIN64)/macpaint.exe
+	@ls -lh $(BUILD_MACPAINT_WIN64)/classicpaint.exe
 
 simpletext-linux:
 	$(CMAKE) -S apps/simpletext -B $(BUILD_SIMPLETEXT_LINUX) -DCMAKE_BUILD_TYPE=Release
 	$(CMAKE) --build $(BUILD_SIMPLETEXT_LINUX) -j$(JOBS)
-	@ls -lh $(BUILD_SIMPLETEXT_LINUX)/simpletext
+	@ls -lh $(BUILD_SIMPLETEXT_LINUX)/classictext
 
 simpletext-win64:
 	$(CMAKE) -S apps/simpletext -B $(BUILD_SIMPLETEXT_WIN64) -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
 	$(CMAKE) --build $(BUILD_SIMPLETEXT_WIN64) -j$(JOBS)
-	@ls -lh $(BUILD_SIMPLETEXT_WIN64)/simpletext.exe
+	@ls -lh $(BUILD_SIMPLETEXT_WIN64)/classictext.exe
 
 calculator-linux:
 	$(CMAKE) -S apps/calculator -B $(BUILD_CALC_LINUX) -DCMAKE_BUILD_TYPE=Release
 	$(CMAKE) --build $(BUILD_CALC_LINUX) -j$(JOBS)
-	@ls -lh $(BUILD_CALC_LINUX)/calculator
+	@ls -lh $(BUILD_CALC_LINUX)/classiccalc
 
 calculator-win64:
 	$(CMAKE) -S apps/calculator -B $(BUILD_CALC_WIN64) -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
 	$(CMAKE) --build $(BUILD_CALC_WIN64) -j$(JOBS)
-	@ls -lh $(BUILD_CALC_WIN64)/calculator.exe
+	@ls -lh $(BUILD_CALC_WIN64)/classiccalc.exe
 
 movieplayer-linux:
 	$(CMAKE) -S apps/movieplayer -B $(BUILD_MOVIE_LINUX) -DCMAKE_BUILD_TYPE=Release
 	$(CMAKE) --build $(BUILD_MOVIE_LINUX) -j$(JOBS)
-	@ls -lh $(BUILD_MOVIE_LINUX)/movieplayer
+	@ls -lh $(BUILD_MOVIE_LINUX)/classicplayer
 
 movieplayer-win64:
 	$(CMAKE) -S apps/movieplayer -B $(BUILD_MOVIE_WIN64) -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
 	$(CMAKE) --build $(BUILD_MOVIE_WIN64) -j$(JOBS)
-	@ls -lh $(BUILD_MOVIE_WIN64)/movieplayer.exe
+	@ls -lh $(BUILD_MOVIE_WIN64)/classicplayer.exe
 
 script-editor-linux:
 	$(CMAKE) -S apps/script_editor -B $(BUILD_SCRIPT_LINUX) -DCMAKE_BUILD_TYPE=Release
 	$(CMAKE) --build $(BUILD_SCRIPT_LINUX) -j$(JOBS)
-	@ls -lh $(BUILD_SCRIPT_LINUX)/script_editor
+	@ls -lh $(BUILD_SCRIPT_LINUX)/classicscript
 
 script-editor-win64:
 	$(CMAKE) -S apps/script_editor -B $(BUILD_SCRIPT_WIN64) -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
 	$(CMAKE) --build $(BUILD_SCRIPT_WIN64) -j$(JOBS)
-	@ls -lh $(BUILD_SCRIPT_WIN64)/script_editor.exe
+	@ls -lh $(BUILD_SCRIPT_WIN64)/classicscript.exe
 
 disk-first-aid-linux:
 	$(CMAKE) -S apps/disk_first_aid -B $(BUILD_DFA_LINUX) -DCMAKE_BUILD_TYPE=Release
 	$(CMAKE) --build $(BUILD_DFA_LINUX) -j$(JOBS)
-	@ls -lh $(BUILD_DFA_LINUX)/disk_first_aid
+	@ls -lh $(BUILD_DFA_LINUX)/classicdiskcheck
 
 disk-first-aid-win64:
 	$(CMAKE) -S apps/disk_first_aid -B $(BUILD_DFA_WIN64) -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
 	$(CMAKE) --build $(BUILD_DFA_WIN64) -j$(JOBS)
-	@ls -lh $(BUILD_DFA_WIN64)/disk_first_aid.exe
+	@ls -lh $(BUILD_DFA_WIN64)/classicdiskcheck.exe
 
 system-profiler-linux:
 	$(CMAKE) -S apps/system_profiler -B $(BUILD_PROF_LINUX) -DCMAKE_BUILD_TYPE=Release
 	$(CMAKE) --build $(BUILD_PROF_LINUX) -j$(JOBS)
-	@ls -lh $(BUILD_PROF_LINUX)/system_profiler
+	@ls -lh $(BUILD_PROF_LINUX)/classicprofiler
 
 system-profiler-win64:
 	$(CMAKE) -S apps/system_profiler -B $(BUILD_PROF_WIN64) -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
 	$(CMAKE) --build $(BUILD_PROF_WIN64) -j$(JOBS)
-	@ls -lh $(BUILD_PROF_WIN64)/system_profiler.exe
+	@ls -lh $(BUILD_PROF_WIN64)/classicprofiler.exe
 
 # Portable bare-metal ClassicMac OS (Platform-Agnostic Kernel + HAL + BSPs)
 baremetal:

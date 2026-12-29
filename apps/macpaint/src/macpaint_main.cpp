@@ -27,7 +27,7 @@ int main(int argc, char* argv[]) {
     int winW = engine.uiWidth();
     int winH = engine.uiHeight();
     SDL_Window* win = SDL_CreateWindow(
-        "Classic MacPaint 2.0",
+        "ClassicPaint",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         winW, winH, SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
     if (!win) {

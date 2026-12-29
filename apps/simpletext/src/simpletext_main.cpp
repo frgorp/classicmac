@@ -26,7 +26,7 @@ int main(int argc, char* argv[]) {
 
     int winW = 600, winH = 380;
     SDL_Window* win = SDL_CreateWindow(
-        "Classic SimpleText 1.3",
+        "ClassicText",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         winW, winH, SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
     if (!win) {

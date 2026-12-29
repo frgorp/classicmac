@@ -32,7 +32,7 @@ static void drawCalcWindow(WindowPtr win) {
     MoveTo(20, 32);
     DrawString(toPStr(gCalc.formattedDisplay().c_str(), tmp));
     MoveTo(14, 62);
-    DrawString(toPStr("Classic Calculator (Native Mac OS)", tmp));
+    DrawString(toPStr("ClassicCalc (Native Mac OS)", tmp));
 }
 
 int main() {
@@ -50,7 +50,7 @@ int main() {
     gCalc.populateDemoSession();
 
     Rect bounds = {60, 80, 300, 328};
-    gWin = NewCWindow(nullptr, &bounds, toPStr("Calculator", tmp1), true, documentProc,
+    gWin = NewCWindow(nullptr, &bounds, toPStr("ClassicCalc", tmp1), true, documentProc,
                       reinterpret_cast<WindowPtr>(-1), true, 0);
     if (gWin) drawCalcWindow(gWin);
 

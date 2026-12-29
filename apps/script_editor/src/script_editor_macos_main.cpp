@@ -28,7 +28,7 @@ static void drawScriptWindow(WindowPtr win) {
     EraseRect(&win->portRect);
     Str255 tmp;
     MoveTo(12, 20);
-    DrawString(toPStr("Script Editor (Native Mac OS AppleScript)", tmp));
+    DrawString(toPStr("ClassicScript (Native Mac OS)", tmp));
     MoveTo(12, 42);
     DrawString(toPStr(gEngine.syntaxStatus().c_str(), tmp));
     MoveTo(12, 62);

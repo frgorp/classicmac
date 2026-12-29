@@ -4,7 +4,7 @@
 type 'CMvP' as 'STR ';
 
 resource 'CMvP' (0, "Owner Resource") {
-    "Classic MoviePlayer 1.0"
+    "ClassicPlayer 1.0"
 };
 
 resource 'SIZE' (-1) {
@@ -32,7 +32,7 @@ resource 'vers' (1) {
     0x01, 0x00, final, 0x00,
     verUS,
     "1.0",
-    "Classic MoviePlayer 1.0 (ClassicMac)"
+    "ClassicPlayer 1.0 (ClassicMac)"
 };
 
 resource 'BNDL' (128) {
@@ -50,7 +50,7 @@ resource 'FREF' (128) {
     ""
 };
 
-resource 'ICN#' (128, "MoviePlayer Icon") {
+resource 'ICN#' (128, "ClassicPlayer Icon") {
     { /* [1] icon (32x32 clean-room film frame & play button) */
       $"00000000 3FFFFFFC 24000024 3FFFFFFC 24000024 24000024 24000024"
       $"24040024 24060024 24070024 24078024 2407C024 2407E024 2407F024"
@@ -73,7 +73,7 @@ resource 'MBAR' (128) {
 resource 'MENU' (128, "Apple") {
     128, textMenuProc, 0x7FFFFFFD, enabled, apple,
     {
-        "About MoviePlayer...", noIcon, noKey, noMark, plain,
+        "About ClassicPlayer...", noIcon, noKey, noMark, plain,
         "-", noIcon, noKey, noMark, plain
     }
 };

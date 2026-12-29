@@ -374,7 +374,7 @@ make macweb-proxy      # -> build-macweb-proxy/macweb (Companion proxy browser)
 make macweb-win64      # -> build-macweb-win64/macweb.exe (Windows x64 browser)
 make macweb-m68k-linux # -> Motorola 68020 big-endian MacWeb cross-build
 make macweb-ppc-linux  # -> PowerPC 32-bit big-endian MacWeb cross-build
-make apps              # -> all 7 standalone apps (macpaint, simpletext, calculator, movieplayer, script_editor, disk_first_aid, system_profiler)
+make apps              # -> all 7 standalone clean-room apps (classicpaint, classictext, classiccalc, classicplayer, classicscript, classicdiskcheck, classicprofiler)
 make baremetal          # -> portable bare-metal ClassicMac OS (BAREMETAL_PLATFORM=pc_x86_64 default)
 make baremetal-qemu     # -> boots baremetal pc_x86_64 live in QEMU with preemptive AppSandbox
 make baremetal-ppc      # -> native PowerPC G3/G4/G5 Open Firmware OS ELF (zero PPC emulation!)

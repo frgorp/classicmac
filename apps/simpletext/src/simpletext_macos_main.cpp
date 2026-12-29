@@ -1,4 +1,4 @@
-// Genuine Real Classic Mac OS (PPC & 68k) entrypoint for standalone SimpleText 1.3
+// Genuine Real Classic Mac OS (PPC & 68k) entrypoint for standalone ClassicText
 #ifdef SIMPLETEXT_REAL_MACOS
 
 #include <Quickdraw.h>
@@ -28,7 +28,7 @@ static void drawDocWindow(WindowPtr win) {
     EraseRect(&win->portRect);
     MoveTo(10, 20);
     Str255 msg;
-    DrawString(toPStr("SimpleText 1.3 (Native Mac OS)", msg));
+    DrawString(toPStr("ClassicText (Native Mac OS)", msg));
     MoveTo(10, 38);
     DrawString(toPStr("Clean-room rich text editor with styles & Smart Quotes.", msg));
     DrawGrowIcon(win);

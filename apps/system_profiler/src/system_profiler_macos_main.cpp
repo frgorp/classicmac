@@ -54,7 +54,7 @@ static void drawProfilerWindow(WindowPtr win) {
     EraseRect(&win->portRect);
     Str255 tmp;
     MoveTo(12, 20);
-    DrawString(toPStr("Apple System Profiler (Native Mac OS)", tmp));
+    DrawString(toPStr("ClassicProfiler (Native Mac OS)", tmp));
     const auto& rows = gEngine.overviewRows();
     for (size_t i = 0; i < rows.size() && i < 8; ++i) {
         std::string line = rows[i].label + ": " + rows[i].value;
@@ -80,7 +80,7 @@ int main() {
     probeGestaltInfo();
 
     Rect bounds = {56, 60, 310, 480};
-    gWin = NewCWindow(nullptr, &bounds, toPStr("Apple System Profiler", tmp1), true, documentProc,
+    gWin = NewCWindow(nullptr, &bounds, toPStr("ClassicProfiler", tmp1), true, documentProc,
                       reinterpret_cast<WindowPtr>(-1), true, 0);
     if (gWin) drawProfilerWindow(gWin);
 

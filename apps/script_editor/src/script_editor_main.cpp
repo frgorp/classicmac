@@ -27,7 +27,7 @@ int main(int argc, char* argv[]) {
     int winW = script_editor_app::ScriptEditorEngine::kWinW;
     int winH = script_editor_app::ScriptEditorEngine::kWinH;
     SDL_Window* win = SDL_CreateWindow(
-        "Classic Script Editor",
+        "ClassicScript",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         winW, winH, SDL_WINDOW_SHOWN);
     if (!win) { SDL_Quit(); return 1; }

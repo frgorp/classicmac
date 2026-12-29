@@ -32,7 +32,7 @@ int main(int argc, char* argv[]) {
     int winW = system_profiler_app::SystemProfilerEngine::kWinW;
     int winH = system_profiler_app::SystemProfilerEngine::kWinH;
     SDL_Window* win = SDL_CreateWindow(
-        "Classic System Profiler",
+        "ClassicProfiler",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         winW, winH, SDL_WINDOW_SHOWN);
     if (!win) { SDL_Quit(); return 1; }

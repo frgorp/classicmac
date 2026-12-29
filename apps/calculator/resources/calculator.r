@@ -4,7 +4,7 @@
 type 'CClc' as 'STR ';
 
 resource 'CClc' (0, "Owner Resource") {
-    "Classic Calculator 1.0"
+    "ClassicCalc 1.0"
 };
 
 resource 'SIZE' (-1) {
@@ -32,7 +32,7 @@ resource 'vers' (1) {
     0x01, 0x00, final, 0x00,
     verUS,
     "1.0",
-    "Classic Calculator 1.0 (ClassicMac)"
+    "ClassicCalc 1.0 (ClassicMac)"
 };
 
 resource 'BNDL' (128) {
@@ -50,7 +50,7 @@ resource 'FREF' (128) {
     ""
 };
 
-resource 'ICN#' (128, "Calculator Icon") {
+resource 'ICN#' (128, "ClassicCalc Icon") {
     { /* [1] icon (32x32 clean-room keypad calculator) */
       $"00000000 00FFFF00 01FFFF80 01800180 01800180 01BFFC80 01A00480"
       $"01A00480 01BFFC80 01800180 019CE180 019CE180 01800180 019CE180"
@@ -73,7 +73,7 @@ resource 'MBAR' (128) {
 resource 'MENU' (128, "Apple") {
     128, textMenuProc, 0x7FFFFFFD, enabled, apple,
     {
-        "About Calculator...", noIcon, noKey, noMark, plain,
+        "About ClassicCalc...", noIcon, noKey, noMark, plain,
         "-", noIcon, noKey, noMark, plain
     }
 };

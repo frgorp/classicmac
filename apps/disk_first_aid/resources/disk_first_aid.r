@@ -4,7 +4,7 @@
 type 'CDFA' as 'STR ';
 
 resource 'CDFA' (0, "Owner Resource") {
-    "Classic Disk First Aid 1.0"
+    "ClassicDiskCheck 1.0"
 };
 
 resource 'SIZE' (-1) {
@@ -32,7 +32,7 @@ resource 'vers' (1) {
     0x01, 0x00, final, 0x00,
     verUS,
     "1.0",
-    "Classic Disk First Aid 1.0 (ClassicMac)"
+    "ClassicDiskCheck 1.0 (ClassicMac)"
 };
 
 resource 'BNDL' (128) {
@@ -50,7 +50,7 @@ resource 'FREF' (128) {
     ""
 };
 
-resource 'ICN#' (128, "Disk First Aid Icon") {
+resource 'ICN#' (128, "ClassicDiskCheck Icon") {
     { /* [1] icon (32x32 clean-room disk with medical cross) */
       $"00000000 1FFFFFF0 20700018 20700014 20700012 20700011 27FFFFF1"
       $"20000001 20018001 20018001 20018001 201FF801 201FF801 20018001"
@@ -73,7 +73,7 @@ resource 'MBAR' (128) {
 resource 'MENU' (128, "Apple") {
     128, textMenuProc, 0x7FFFFFFD, enabled, apple,
     {
-        "About Disk First Aid...", noIcon, noKey, noMark, plain,
+        "About ClassicDiskCheck...", noIcon, noKey, noMark, plain,
         "-", noIcon, noKey, noMark, plain
     }
 };

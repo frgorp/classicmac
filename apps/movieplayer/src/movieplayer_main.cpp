@@ -27,7 +27,7 @@ int main(int argc, char* argv[]) {
     int winW = movieplayer_app::MoviePlayerEngine::kWinW;
     int winH = movieplayer_app::MoviePlayerEngine::kWinH;
     SDL_Window* win = SDL_CreateWindow(
-        "Classic MoviePlayer 2.5",
+        "ClassicPlayer",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         winW, winH, SDL_WINDOW_SHOWN);
     if (!win) { SDL_Quit(); return 1; }

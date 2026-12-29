@@ -4,7 +4,7 @@
 type 'CSTx' as 'STR ';
 
 resource 'CSTx' (0, "Owner Resource") {
-    "Classic SimpleText 1.0"
+    "ClassicText 1.0"
 };
 
 resource 'SIZE' (-1) {
@@ -32,7 +32,7 @@ resource 'vers' (1) {
     0x01, 0x00, final, 0x00,
     verUS,
     "1.0",
-    "Classic SimpleText 1.0 (ClassicMac)"
+    "ClassicText 1.0 (ClassicMac)"
 };
 
 resource 'BNDL' (128) {
@@ -50,7 +50,7 @@ resource 'FREF' (128) {
     ""
 };
 
-resource 'ICN#' (128, "SimpleText Icon") {
+resource 'ICN#' (128, "ClassicText Icon") {
     { /* [1] icon (32x32 clean-room folded page with text lines) */
       $"00000000 03FFFF00 02000180 02000140 02000120 020001F0 02000010"
       $"027FF010 02000010 027FFE10 02000010 027FFE10 02000010 027FFE10"
@@ -73,7 +73,7 @@ resource 'MBAR' (128) {
 resource 'MENU' (128, "Apple") {
     128, textMenuProc, 0x7FFFFFFD, enabled, apple,
     {
-        "About SimpleText...", noIcon, noKey, noMark, plain,
+        "About ClassicText...", noIcon, noKey, noMark, plain,
         "-", noIcon, noKey, noMark, plain
     }
 };

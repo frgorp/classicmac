@@ -27,7 +27,7 @@ int main(int argc, char* argv[]) {
     int winW = calculator_app::CalculatorEngine::kWinW;
     int winH = calculator_app::CalculatorEngine::kWinH;
     SDL_Window* win = SDL_CreateWindow(
-        "Classic Calculator",
+        "ClassicCalc",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         winW, winH, SDL_WINDOW_SHOWN);
     if (!win) { SDL_Quit(); return 1; }

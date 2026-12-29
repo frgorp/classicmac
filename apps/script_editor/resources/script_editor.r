@@ -4,7 +4,7 @@
 type 'CScE' as 'STR ';
 
 resource 'CScE' (0, "Owner Resource") {
-    "Classic Script Editor 1.0"
+    "ClassicScript 1.0"
 };
 
 resource 'SIZE' (-1) {
@@ -32,7 +32,7 @@ resource 'vers' (1) {
     0x01, 0x00, final, 0x00,
     verUS,
     "1.0",
-    "Classic Script Editor 1.0 (ClassicMac)"
+    "ClassicScript 1.0 (ClassicMac)"
 };
 
 resource 'BNDL' (128) {
@@ -50,7 +50,7 @@ resource 'FREF' (128) {
     ""
 };
 
-resource 'ICN#' (128, "Script Editor Icon") {
+resource 'ICN#' (128, "ClassicScript Icon") {
     { /* [1] icon (32x32 clean-room scroll sheet) */
       $"00000000 03FFFFE0 04000010 04000010 03FFFFE0 02000020 027FF020"
       $"02000020 027FFC20 02000020 020FF820 02000020 027FFC20 02000020"
@@ -73,7 +73,7 @@ resource 'MBAR' (128) {
 resource 'MENU' (128, "Apple") {
     128, textMenuProc, 0x7FFFFFFD, enabled, apple,
     {
-        "About Script Editor...", noIcon, noKey, noMark, plain,
+        "About ClassicScript...", noIcon, noKey, noMark, plain,
         "-", noIcon, noKey, noMark, plain
     }
 };
