@@ -950,6 +950,72 @@ static bool pictureSourceTypeSupported(const std::string& typeAttr) {
     return true;
 }
 
+static std::string unescapeJsonLite(const std::string& raw) {
+    auto appendUtf8 = [](std::string& dst, unsigned cp) {
+        if (cp < 0x80u) {
+            dst.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800u) {
+            dst.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            dst.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0x10FFFFu) {
+            dst.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            dst.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    };
+    auto parseHex4 = [&](size_t pos, unsigned& outCp) -> bool {
+        if (pos + 4 > raw.size()) return false;
+        unsigned v = 0;
+        for (size_t k = 0; k < 4; ++k) {
+            char c = raw[pos + k];
+            unsigned d = 0;
+            if (c >= '0' && c <= '9') d = static_cast<unsigned>(c - '0');
+            else if (c >= 'a' && c <= 'f') d = static_cast<unsigned>(10 + c - 'a');
+            else if (c >= 'A' && c <= 'F') d = static_cast<unsigned>(10 + c - 'A');
+            else return false;
+            v = (v << 4) | d;
+        }
+        outCp = v;
+        return true;
+    };
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 1 < raw.size()) {
+            char n = raw[++i];
+            if (n == 'n') out.push_back('\n');
+            else if (n == 't') out.push_back(' ');
+            else if (n == 'r') {}
+            else if (n == '"' || n == '\\' || n == '/') out.push_back(n);
+            else if (n == 'u') {
+                unsigned cp = 0;
+                if (parseHex4(i + 1, cp)) {
+                    i += 4;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu &&
+                        i + 6 < raw.size() && raw[i + 1] == '\\' && raw[i + 2] == 'u') {
+                        unsigned lo = 0;
+                        if (parseHex4(i + 3, lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                            i += 6;
+                        }
+                    }
+                    if (cp < 0xD800u || cp > 0xDFFFu) appendUtf8(out, cp);
+                }
+            } else {
+                out.push_back(n);
+            }
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return out;
+}
+
 static std::string extractJsonStringField(const std::string& json, const std::string& key) {
     std::string needle = "\"" + key + "\"";
     size_t k = json.find(needle);
@@ -958,21 +1024,18 @@ static std::string extractJsonStringField(const std::string& json, const std::st
     if (colon == std::string::npos) return {};
     size_t q1 = json.find('"', colon + 1);
     if (q1 == std::string::npos) return {};
-    std::string out;
+    std::string raw;
     for (size_t i = q1 + 1; i < json.size(); ++i) {
         if (json[i] == '\\' && i + 1 < json.size()) {
-            char n = json[++i];
-            if (n == '"' || n == '\\' || n == '/') out.push_back(n);
-            else if (n == 'n') out.push_back('\n');
-            else if (n == 't') out.push_back('\t');
-            else out.push_back(n);
+            raw.push_back(json[i]);
+            raw.push_back(json[++i]);
         } else if (json[i] == '"') {
             break;
         } else {
-            out.push_back(json[i]);
+            raw.push_back(json[i]);
         }
     }
-    return out;
+    return unescapeJsonLite(raw);
 }
 
 struct YtVideoCard {
@@ -984,40 +1047,6 @@ struct YtVideoCard {
     std::string duration;
     std::string snippet;
 };
-
-static std::string unescapeJsonLite(const std::string& raw) {
-    std::string out;
-    out.reserve(raw.size());
-    for (size_t i = 0; i < raw.size(); ++i) {
-        if (raw[i] == '\\' && i + 1 < raw.size()) {
-            char n = raw[++i];
-            if (n == 'n') out.push_back(' ');
-            else if (n == 't') out.push_back(' ');
-            else if (n == 'r') {}
-            else if (n == '"' || n == '\\' || n == '/') out.push_back(n);
-            else if (n == 'u' && i + 4 < raw.size()) {
-                unsigned cp = 0;
-                if (std::sscanf(raw.c_str() + i + 1, "%4x", &cp) == 1) {
-                    if (cp < 0x80u) out.push_back(static_cast<char>(cp));
-                    else if (cp < 0x800u) {
-                        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-                        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                    } else if (cp < 0xD800u || cp > 0xDFFFu) {
-                        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-                        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-                        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                    }
-                    i += 4;
-                }
-            } else {
-                out.push_back(n);
-            }
-        } else {
-            out.push_back(raw[i]);
-        }
-    }
-    return out;
-}
 
 static std::string ytFindJsonObjectAt(const std::string& json, size_t openBrace) {
     if (openBrace >= json.size() || json[openBrace] != '{') return {};
@@ -1125,7 +1154,104 @@ static std::vector<YtVideoCard> parseYtInitialDataVideos(const std::string& html
             out.push_back(std::move(c));
         }
     }
+    // Modern YouTube /watch?v=... related-videos feed uses lockupViewModel
+    if (out.size() < maxItems) {
+        const char* lockTag = "\"lockupViewModel\":{";
+        size_t tlen = std::strlen(lockTag);
+        size_t pos = 0;
+        while (out.size() < maxItems && (pos = json.find(lockTag, pos)) != std::string::npos) {
+            size_t objStart = pos + tlen - 1;
+            std::string obj = ytFindJsonObjectAt(json, objStart);
+            pos = objStart + (obj.empty() ? 1u : obj.size());
+            if (obj.empty()) continue;
+            std::string id = extractJsonStringField(obj, "contentId");
+            if (id.size() < 6 || id.size() > 24 || seen.count(id)) continue;
+            size_t metaPos = obj.find("\"lockupMetadataViewModel\":{");
+            if (metaPos == std::string::npos) continue;
+            std::string meta = ytFindJsonObjectAt(obj, metaPos + 26);
+            if (meta.empty()) continue;
+            std::string title;
+            size_t tp = meta.find("\"title\":{");
+            if (tp != std::string::npos) {
+                std::string tobj = ytFindJsonObjectAt(meta, tp + 8);
+                title = extractJsonStringField(tobj, "content");
+            }
+            if (title.empty()) continue;
+            seen.insert(id);
+            YtVideoCard c;
+            c.id = id;
+            c.title = title;
+            size_t bp = obj.find("\"thumbnailBadgeViewModel\":{");
+            if (bp != std::string::npos) {
+                std::string bobj = ytFindJsonObjectAt(obj, bp + 26);
+                std::string dur = extractJsonStringField(bobj, "text");
+                if (dur.find(':') != std::string::npos) c.duration = dur;
+            }
+            size_t mrPos = meta.find("\"metadataRows\":[");
+            if (mrPos != std::string::npos) {
+                size_t cur = mrPos + 16;
+                int rowIdx = 0;
+                while (rowIdx < 2 && cur < meta.size()) {
+                    size_t rowOb = meta.find('{', cur);
+                    size_t arrEnd = meta.find(']', cur);
+                    if (rowOb == std::string::npos || (arrEnd != std::string::npos && rowOb > arrEnd)) break;
+                    std::string rowObj = ytFindJsonObjectAt(meta, rowOb);
+                    if (rowObj.empty()) break;
+                    size_t pcur = 0;
+                    std::vector<std::string> parts;
+                    while (parts.size() < 3) {
+                        size_t textOb = rowObj.find("\"text\":{", pcur);
+                        if (textOb == std::string::npos) break;
+                        std::string txObj = ytFindJsonObjectAt(rowObj, textOb + 7);
+                        std::string val = extractJsonStringField(txObj, "content");
+                        if (!val.empty()) parts.push_back(val);
+                        pcur = textOb + 8 + txObj.size();
+                    }
+                    if (rowIdx == 0 && !parts.empty()) {
+                        c.channel = parts[0];
+                    } else if (rowIdx == 1) {
+                        if (!parts.empty()) c.views = parts[0];
+                        if (parts.size() >= 2) c.published = parts[1];
+                    }
+                    cur = rowOb + rowObj.size();
+                    ++rowIdx;
+                }
+            }
+            out.push_back(std::move(c));
+        }
+    }
     return out;
+}
+
+static void parseYtWatchMetadata(const std::string& html, std::string& outViews,
+                                 std::string& outDate, std::string& outDesc) {
+    size_t marker = html.find("var ytInitialData =");
+    if (marker == std::string::npos) marker = html.find("var ytInitialData=");
+    if (marker == std::string::npos) return;
+    size_t ob = html.find('{', marker);
+    if (ob == std::string::npos) return;
+    std::string json = ytFindJsonObjectAt(html, ob);
+    if (json.empty()) return;
+    size_t pi = json.find("\"videoPrimaryInfoRenderer\":{");
+    if (pi != std::string::npos) {
+        std::string pObj = ytFindJsonObjectAt(json, pi + 27);
+        size_t vc = pObj.find("\"videoViewCountRenderer\":{");
+        if (vc != std::string::npos) {
+            std::string vObj = ytFindJsonObjectAt(pObj, vc + 25);
+            outViews = ytReadRunsOrSimple(vObj, "viewCount");
+        }
+        outDate = ytReadRunsOrSimple(pObj, "dateText");
+    }
+    size_t dp = json.find("\"attributedDescription\":{");
+    if (dp != std::string::npos) {
+        std::string dObj = ytFindJsonObjectAt(json, dp + 24);
+        outDesc = extractJsonStringField(dObj, "content");
+        if (outDesc.size() > 900) {
+            size_t cut = 900;
+            while (cut > 0 && (static_cast<unsigned char>(outDesc[cut]) & 0xC0u) == 0x80u) --cut;
+            outDesc = outDesc.substr(0, cut) + "...";
+        }
+    }
 }
 
 static std::string extractYtQueryParam(const std::string& url, const std::string& key) {
@@ -1276,9 +1402,23 @@ static std::string maybeEnhanceYouTubeWatchHtml(const std::string& url, const st
         authorUrl = extractJsonStringField(json, "author_url");
         thumb = extractJsonStringField(json, "thumbnail_url");
     }
-    auto related = parseYtInitialDataVideos(html, 8);
+    std::string watchViews, watchDate, watchDesc;
+    parseYtWatchMetadata(html, watchViews, watchDate, watchDesc);
+    auto related = parseYtInitialDataVideos(html, 12);
     if (title.empty()) title = "YouTube Video (" + vid + ")";
     if (thumb.empty()) thumb = "https://i.ytimg.com/vi/" + vid + "/hqdefault.jpg";
+
+    auto formatYtMeta = [](const std::string& views, const std::string& published) {
+        std::string m = views;
+        if (!published.empty()) {
+            if (!m.empty()) {
+                std::string lowM = toLowerASCII(m);
+                m += (lowM.find("view") == std::string::npos) ? " views · " : " · ";
+            }
+            m += published;
+        }
+        return m;
+    };
 
     std::string relHtml;
     if (!related.empty()) {
@@ -1286,13 +1426,32 @@ static std::string maybeEnhanceYouTubeWatchHtml(const std::string& url, const st
         for (const auto& rv : related) {
             if (rv.id == vid) continue;
             std::string rhref = hostOrigin + "/watch?v=" + rv.id;
+            std::string rmeta = formatYtMeta(rv.views, rv.published);
             relHtml += "<div class=\"yt-card\"><a class=\"yt-thumb-wrap\" style=\"width:168px;\" href=\"" + escapeHtml(rhref) + "\">"
                        "<img class=\"yt-thumb\" style=\"width:168px;height:94px;\" src=\"https://i.ytimg.com/vi/" + escapeHtml(rv.id) + "/mqdefault.jpg\" width=\"168\" height=\"94\">";
             if (!rv.duration.empty()) relHtml += "<span class=\"yt-dur\">" + escapeHtml(rv.duration) + "</span>";
-            relHtml += "</a><div><a class=\"yt-vtitle\" style=\"font-size:14px;\" href=\"" + escapeHtml(rhref) + "\">" + escapeHtml(rv.title) + "</a>"
-                       "<div class=\"yt-vchan\">" + escapeHtml(rv.channel) + "</div>"
-                       "<div class=\"yt-vmeta\">" + escapeHtml(rv.views) + "</div></div></div>";
+            relHtml += "</a><div style=\"flex:1;\"><a class=\"yt-vtitle\" style=\"font-size:14px;\" href=\"" + escapeHtml(rhref) + "\">" + escapeHtml(rv.title) + "</a>";
+            if (!rv.channel.empty()) relHtml += "<div class=\"yt-vchan\">" + escapeHtml(rv.channel) + "</div>";
+            if (!rmeta.empty()) relHtml += "<div class=\"yt-vmeta\">" + escapeHtml(rmeta) + "</div>";
+            relHtml += "</div></div>";
         }
+    }
+
+    std::string watchMeta = formatYtMeta(watchViews, watchDate);
+    std::string descHtml;
+    if (!watchDesc.empty()) {
+        std::string esc = escapeHtml(watchDesc);
+        std::string withBr;
+        withBr.reserve(esc.size() + 64);
+        for (char ch : esc) {
+            if (ch == '\n') withBr += "<br>";
+            else withBr.push_back(ch);
+        }
+        descHtml = "<div class=\"yt-desc\">" + (watchMeta.empty() ? std::string() : ("<b>" + escapeHtml(watchMeta) + "</b><br><br>")) +
+                   withBr + "<br><br><a href=\"" + escapeHtml(hostOrigin + "/watch?v=" + vid) + "\">Open canonical link</a></div>";
+    } else {
+        descHtml = "<div class=\"yt-desc\">" + (watchMeta.empty() ? std::string() : ("<b>" + escapeHtml(watchMeta) + "</b> &middot; ")) +
+                   "Source: <a href=\"" + escapeHtml(hostOrigin + "/watch?v=" + vid) + "\">" + escapeHtml(hostOrigin + "/watch?v=" + vid) + "</a></div>";
     }
 
     std::string watchCanonical = hostOrigin + "/watch?v=" + vid;
@@ -1307,8 +1466,7 @@ static std::string maybeEnhanceYouTubeWatchHtml(const std::string& url, const st
         "    <a class=\"yt-author\" href=\"" + escapeHtml(authorUrl.empty() ? (hostOrigin + "/") : authorUrl) + "\">" + escapeHtml(author.empty() ? "YouTube Channel" : author) + "</a>"
         "    <span class=\"yt-pill\">Watch on MacWeb</span>"
         "  </div>"
-        "  <div class=\"yt-desc\">Source: <a href=\"" + escapeHtml(watchCanonical) + "\">" + escapeHtml(watchCanonical) + "</a></div>"
-        + relHtml + "</div></body></html>";
+        + descHtml + relHtml + "</div></body></html>";
 }
 
 static std::string extractMetaContent(const std::string& html, const std::string& propName) {
@@ -7490,6 +7648,20 @@ void SummaryElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml:
     litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
     if (!owner_ || owner_->skipPaint) return;
     if (owner_->currentOpacity() <= 0.02f || css().get_visibility() != litehtml::visibility_visible) return;
+
+    // Suppress the native disclosure triangle when author CSS overrides <summary>
+    // away from block/list-item (e.g. display: flex/grid/inline) or attaches a
+    // custom ::before pseudo-element indicator (e.g. MDN sidebar chevrons).
+    litehtml::style_display disp = css().get_display();
+    if (disp == litehtml::display_flex || disp == litehtml::display_inline_flex ||
+        disp == litehtml::display_grid || disp == litehtml::display_inline_grid ||
+        disp == litehtml::display_inline || disp == litehtml::display_inline_block) {
+        return;
+    }
+    const auto& chs = children();
+    if (!chs.empty() && chs.front() && chs.front()->tag() == litehtml::__tag_before_) {
+        return;
+    }
 
     bool isOpen = false;
     if (auto p = parent()) {

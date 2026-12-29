@@ -7204,3 +7204,45 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint33) {
     EXPECT_FALSE(hasRGBNear(qd, 20, 14, 160, 34, 30, 34, 42, 12));
     EXPECT_GE(web.findFragmentY("dest"), 60);
 }
+
+TEST_F(BrowserRenderingFixture, YouTubeWatchLockupRelatedAndUnicodeSurrogateDecode) {
+    mac::WebEngine web(qd);
+    // Exercises /watch?v=... ytInitialData parsing with modern lockupViewModel related videos,
+    // videoPrimaryInfoRenderer views/date, attributedDescription, and UTF-16 surrogate pair decoding.
+    web.loadHtml("https://www.youtube.com/watch?v=abc123def45",
+        "<!DOCTYPE html><html><body><script>"
+        "var ytInitialData = {"
+        "\"videoPrimaryInfoRenderer\":{\"viewCount\":{\"videoViewCountRenderer\":{\"viewCount\":{\"simpleText\":\"4,403 views\"}}},\"dateText\":{\"simpleText\":\"Dec 27, 2026\"}},"
+        "\"attributedDescription\":{\"content\":\"Line one \\u20b935K \\ud83d\\udd25\\nLine two\"},"
+        "\"contents\":{\"lockupViewModel\":{\"contentId\":\"rel987xyz65\","
+        "\"thumbnailBadgeViewModel\":{\"text\":\"19:55\"},"
+        "\"lockupMetadataViewModel\":{\"title\":{\"content\":\"Mac \\u0026 Retro \\u20b999\"},"
+        "\"metadataRows\":[{\"metadataParts\":[{\"text\":{\"content\":\"RetroLab\"}}]},"
+        "{\"metadataParts\":[{\"text\":{\"content\":\"1.5K\"}},{\"text\":{\"content\":\"4d ago\"}}]}]}}}"
+        "};</script></body></html>", true);
+    web.render(vp, false);
+    const std::string& dump = web.pageHtml();
+    EXPECT_NE(dump.find("Related Videos"), std::string::npos);
+    EXPECT_NE(dump.find("rel987xyz65"), std::string::npos);
+    EXPECT_NE(dump.find("4,403 views"), std::string::npos);
+    EXPECT_NE(dump.find("Dec 27, 2026"), std::string::npos);
+    EXPECT_EQ(dump.find("u20b9"), std::string::npos);
+    EXPECT_EQ(dump.find("ud83d"), std::string::npos);
+}
+
+TEST_F(BrowserRenderingFixture, SummaryHidesNativeDisclosureTriangleOnFlexOrCustomBefore) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://mdn.classic.example/summary",
+        "<!DOCTYPE html><html><head><style>"
+        "summary.flexsum { display: flex; padding-left: 0; color: #ff0000; }"
+        "summary.befsum { display: block; padding-left: 14px; color: #00aa00; }"
+        "summary.befsum::before { content: '>'; color: #0000ff; }"
+        "</style></head><body style='margin:0;padding:8px;background:#ffffff;'>"
+        "<details><summary class='flexsum' style='height:20px;'><span style='margin-left:18px;'>Flex</span></summary></details>"
+        "<details><summary class='befsum' style='height:20px;'><span>Custom</span></summary></details>"
+        "</body></html>", true);
+    web.render(vp, false);
+    // Neither flex nor ::before summary should paint its native disclosure triangle pixels
+    EXPECT_FALSE(hasRGBNear(qd, 10, 10, 22, 26, 0xff, 0x00, 0x00, 12));
+    EXPECT_FALSE(hasRGBNear(qd, 10, 30, 22, 46, 0x00, 0xaa, 0x00, 12));
+}

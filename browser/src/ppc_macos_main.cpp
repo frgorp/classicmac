@@ -889,32 +889,29 @@ int main() {
     if (!win) return 1;
     SetPort(win);
 
-    // Real Mac OS Control Manager toolbar buttons + real TextEdit URL bar!
-    Rect rBack    = {6,   8, 26,  62};
-    Rect rFwd     = {6,  66, 26, 114};
-    Rect rReload  = {6, 118, 26, 178};
-    Rect rHome    = {6, 182, 26, 234};
-    Rect rAbout   = {6, 238, 26, 294};
-    Rect rConsole = {6, 298, 26, 366};
-    Rect rGo      = {32, static_cast<short>(winW - 56), 50, static_cast<short>(winW - 8)};
-    Str255 sBack, sFwd, sReload, sHome, sAbout, sConsole, sGo;
-    copyStrToPStr("Back",    sBack);
-    copyStrToPStr("Fwd",     sFwd);
-    copyStrToPStr("Reload",  sReload);
-    copyStrToPStr("Home",    sHome);
-    copyStrToPStr("About",   sAbout);
-    copyStrToPStr("Console", sConsole);
-    copyStrToPStr("Go",      sGo);
+    // Real Mac OS 1996 Navigator 3.0 toolbar: sculpted 16x16 QuickDraw pixel-art icon+label buttons + Go Control
+    Rect rGo = {47, static_cast<short>(winW - 56), 65, static_cast<short>(winW - 8)};
+    Str255 sGo;
+    copyStrToPStr("Go", sGo);
+    ControlHandle cGo = NewControl(win, &rGo, sGo, true, 0, 0, 1, pushButProc, 7);
 
-    ControlHandle cBack    = NewControl(win, &rBack,    sBack,    true, 0, 0, 1, pushButProc, 1);
-    ControlHandle cFwd     = NewControl(win, &rFwd,     sFwd,     true, 0, 0, 1, pushButProc, 2);
-    ControlHandle cReload  = NewControl(win, &rReload,  sReload,  true, 0, 0, 1, pushButProc, 3);
-    ControlHandle cHome    = NewControl(win, &rHome,    sHome,    true, 0, 0, 1, pushButProc, 4);
-    ControlHandle cAbout   = NewControl(win, &rAbout,   sAbout,   true, 0, 0, 1, pushButProc, 5);
-    ControlHandle cConsole = NewControl(win, &rConsole, sConsole, true, 0, 0, 1, pushButProc, 6);
-    ControlHandle cGo      = NewControl(win, &rGo,      sGo,      true, 0, 0, 1, pushButProc, 7);
+    struct NavIconBtn {
+        Rect r;
+        int kind;
+        const char* label;
+    };
+    auto navBtnAt = [&](int idx) -> NavIconBtn {
+        static const char* kLabels[7] = {"Back", "Fwd", "Home", "Reload", "Img", "Find", "Stop"};
+        short bw = 50;
+        short gap = 2;
+        short left = static_cast<short>(8 + idx * (bw + gap));
+        return {{3, left, 41, static_cast<short>(left + bw)}, idx, kLabels[idx]};
+    };
+    auto devPillRect = [&]() -> Rect {
+        return {11, static_cast<short>(winW - 92), 33, static_cast<short>(winW - 50)};
+    };
 
-    Rect rUrl = {34, 42, 48, static_cast<short>(winW - 64)};
+    Rect rUrl = {49, 42, 63, static_cast<short>(winW - 64)};
     TEHandle teUrl = TENew(&rUrl, &rUrl);
     std::string initUrl = web.currentUrl();
     TESetText(initUrl.data(), static_cast<long>(initUrl.size()), teUrl);
@@ -1035,7 +1032,7 @@ int main() {
     };
     recordHistory();
 
-    const short tabBarTop = 54;
+    const short tabBarTop = 70;
     const short tabBarH = 22;
     const short basePageTop = static_cast<short>(tabBarTop + tabBarH);
     const short findBarH = 24;
@@ -1064,9 +1061,9 @@ int main() {
         pageTop = findOpen ? static_cast<short>(basePageTop + findBarH) : basePageTop;
         pageH = static_cast<short>(std::max<int>(80, winH - pageTop - (showStatusBar ? statusH : 0)));
         pageDst = {pageTop, 0, static_cast<short>(pageTop + pageH), winW};
-        MoveControl(cGo, static_cast<short>(winW - 56), 32);
+        MoveControl(cGo, static_cast<short>(winW - 56), 47);
         SizeControl(cGo, 48, 18);
-        rUrl = {34, 42, 48, static_cast<short>(winW - 64)};
+        rUrl = {49, 42, 63, static_cast<short>(winW - 64)};
         (*teUrl)->destRect = rUrl;
         (*teUrl)->viewRect = rUrl;
         short findTop = static_cast<short>(basePageTop + 3);
@@ -1518,11 +1515,135 @@ int main() {
         PaintRect(&tbRect);
         RGBForeColor(&hi);
         MoveTo(0, 0); LineTo(winW, 0);
-        MoveTo(0, 29); LineTo(winW, 29);
+        MoveTo(0, 44); LineTo(winW, 44);
         RGBForeColor(&lo);
-        MoveTo(0, 28); LineTo(winW, 28);
+        MoveTo(0, 43); LineTo(winW, 43);
         MoveTo(0, static_cast<short>(tabBarTop - 1)); LineTo(winW, static_cast<short>(tabBarTop - 1));
         RGBForeColor(&black);
+
+        auto drawBevel = [&](const Rect& br, bool sunken, const ::RGBColor& fill) {
+            RGBForeColor(&fill);
+            PaintRect(&br);
+            RGBForeColor(sunken ? &lo : &hi);
+            MoveTo(br.left, br.bottom); LineTo(br.left, br.top); LineTo(br.right, br.top);
+            RGBForeColor(sunken ? &hi : &lo);
+            MoveTo(br.right, br.top); LineTo(br.right, br.bottom); LineTo(br.left, br.bottom);
+            RGBForeColor(&black);
+        };
+        auto qdRect = [&](int x0, int y0, int x1, int y1, const ::RGBColor& c) {
+            Rect pr{static_cast<short>(y0), static_cast<short>(x0),
+                    static_cast<short>(y1 + 1), static_cast<short>(x1 + 1)};
+            RGBForeColor(&c);
+            PaintRect(&pr);
+        };
+        auto drawClassicNavIcon = [&](int kind, int cx, int cy, bool enabled) {
+            ::RGBColor cBlue  = enabled ? macRgb(28, 86, 176)  : macRgb(144, 148, 156);
+            ::RGBColor cLight = enabled ? macRgb(96, 156, 232) : macRgb(176, 180, 188);
+            ::RGBColor cTeal  = enabled ? macRgb(22, 134, 118) : macRgb(144, 148, 156);
+            ::RGBColor cRed   = enabled ? macRgb(196, 36, 32)  : macRgb(152, 144, 144);
+            ::RGBColor cGold  = enabled ? macRgb(228, 176, 32) : macRgb(176, 176, 176);
+            ::RGBColor cGreen = enabled ? macRgb(44, 148, 64)  : macRgb(144, 156, 144);
+            ::RGBColor cDark  = macRgb(36, 40, 48);
+            ::RGBColor cWhite = macRgb(250, 250, 252);
+            ::RGBColor cPaper = macRgb(244, 240, 224);
+            ::RGBColor cWood  = macRgb(128, 72, 36);
+            if (kind == 0) { // Back arrow
+                for (int d = 0; d <= 5; ++d) {
+                    qdRect(cx - 6 + d, cy - d, cx - 4 + d, cy - d, cBlue);
+                    qdRect(cx - 6 + d, cy + d, cx - 4 + d, cy + d, cBlue);
+                }
+                qdRect(cx - 5, cy - 2, cx + 6, cy + 2, cBlue);
+                qdRect(cx - 4, cy - 1, cx + 5, cy - 1, cLight);
+            } else if (kind == 1) { // Forward arrow
+                for (int d = 0; d <= 5; ++d) {
+                    qdRect(cx + 4 - d, cy - d, cx + 6 - d, cy - d, cBlue);
+                    qdRect(cx + 4 - d, cy + d, cx + 6 - d, cy + d, cBlue);
+                }
+                qdRect(cx - 6, cy - 2, cx + 5, cy + 2, cBlue);
+                qdRect(cx - 5, cy - 1, cx + 4, cy - 1, cLight);
+            } else if (kind == 2) { // Home cottage
+                for (int r = 0; r <= 5; ++r) {
+                    qdRect(cx - r - 1, cy - 6 + r, cx + r + 1, cy - 6 + r, cRed);
+                }
+                qdRect(cx - 5, cy, cx + 5, cy + 6, cPaper);
+                qdRect(cx - 5, cy, cx - 5, cy + 6, cDark);
+                qdRect(cx + 5, cy, cx + 5, cy + 6, cDark);
+                qdRect(cx - 5, cy + 6, cx + 5, cy + 6, cDark);
+                qdRect(cx - 1, cy + 2, cx + 1, cy + 6, cWood);
+                qdRect(cx + 2, cy + 1, cx + 4, cy + 3, macRgb(118, 182, 236));
+            } else if (kind == 3) { // Reload circular arrows
+                qdRect(cx - 4, cy - 5, cx + 4, cy - 4, cTeal);
+                qdRect(cx - 4, cy + 4, cx + 4, cy + 5, cTeal);
+                qdRect(cx - 5, cy - 3, cx - 4, cy + 3, cTeal);
+                qdRect(cx + 4, cy - 3, cx + 5, cy + 3, cTeal);
+                qdRect(cx + 2, cy - 7, cx + 4, cy - 3, cTeal);
+                qdRect(cx + 5, cy - 5, cx + 6, cy - 5, cTeal);
+                qdRect(cx - 4, cy + 3, cx - 2, cy + 7, cTeal);
+                qdRect(cx - 6, cy + 5, cx - 5, cy + 5, cTeal);
+            } else if (kind == 4) { // Images framed landscape
+                qdRect(cx - 6, cy - 5, cx + 6, cy + 5, cDark);
+                qdRect(cx - 5, cy - 4, cx + 5, cy + 4, macRgb(128, 198, 248));
+                qdRect(cx - 3, cy - 3, cx - 1, cy - 1, cGold);
+                for (int r = 0; r <= 4; ++r) {
+                    qdRect(cx - 5 + r, cy + 4 - r, cx + 3 - r, cy + 4 - r, cGreen);
+                }
+                for (int r = 0; r <= 3; ++r) {
+                    qdRect(cx + r, cy + 4 - r, cx + 5, cy + 4 - r, macRgb(32, 108, 48));
+                }
+            } else if (kind == 5) { // Find magnifying glass
+                qdRect(cx - 5, cy - 5, cx + 1, cy + 1, macRgb(198, 228, 250));
+                qdRect(cx - 4, cy - 6, cx, cy - 6, cDark);
+                qdRect(cx - 4, cy + 2, cx, cy + 2, cDark);
+                qdRect(cx - 6, cy - 4, cx - 6, cy, cDark);
+                qdRect(cx + 2, cy - 4, cx + 2, cy, cDark);
+                for (int d = 2; d <= 6; ++d) {
+                    qdRect(cx + d, cy + d, cx + d, cy + d, cWood);
+                    qdRect(cx + d - 1, cy + d, cx + d - 1, cy + d, cDark);
+                }
+            } else if (kind == 6) { // Stop octagon
+                qdRect(cx - 3, cy - 6, cx + 3, cy + 6, cRed);
+                qdRect(cx - 6, cy - 3, cx + 6, cy + 3, cRed);
+                qdRect(cx - 5, cy - 4, cx + 5, cy + 4, cRed);
+                qdRect(cx - 4, cy - 5, cx + 4, cy + 5, cRed);
+                for (int d = -3; d <= 3; ++d) {
+                    qdRect(cx + d, cy + d, cx + d + (d < 3 ? 1 : 0), cy + d, cWhite);
+                    qdRect(cx + d, cy - d, cx + d + (d < 3 ? 1 : 0), cy - d, cWhite);
+                }
+            }
+            RGBForeColor(&black);
+        };
+
+        // Draw 7 colorful 16x16 pixel-art icon + label Navigator buttons
+        short maxBtnRight = static_cast<short>(winW >= 440 ? (winW - 48) : (winW - 6));
+        for (int bi = 0; bi < 7; ++bi) {
+            NavIconBtn btn = navBtnAt(bi);
+            if (btn.r.right > maxBtnRight) break;
+            bool enabled = true;
+            if (bi == 0) enabled = web.canGoBack();
+            else if (bi == 1) enabled = web.canGoForward();
+            else if (bi == 6) enabled = web.isLoading();
+            bool pressed = (bi == 4 && web.loadImages());
+            drawBevel(btn.r, pressed, pressed ? macRgb(192, 198, 212) : plat);
+            int cx = (btn.r.left + btn.r.right) / 2;
+            drawClassicNavIcon(btn.kind, cx, btn.r.top + 13, enabled);
+            const char* lblText = (bi == 4) ? (web.loadImages() ? "Img" : "Text") : btn.label;
+            int lw = static_cast<int>(std::strlen(lblText)) * 6;
+            ::RGBColor txtC = enabled ? black : macRgb(120, 120, 128);
+            RGBForeColor(&txtC);
+            MoveTo(static_cast<short>(cx - lw / 2), static_cast<short>(btn.r.bottom - 5));
+            Str255 lps;
+            copyStrToPStr(lblText, lps);
+            DrawString(lps);
+            RGBForeColor(&black);
+        }
+        if (winW >= 468) {
+            Rect dp = devPillRect();
+            drawBevel(dp, false, plat);
+            MoveTo(static_cast<short>(dp.left + 9), static_cast<short>(dp.bottom - 6));
+            Str255 dps;
+            copyStrToPStr("Dev", dps);
+            DrawString(dps);
+        }
 
         DrawControls(win);
 
@@ -1552,11 +1673,11 @@ int main() {
         }
 
         // Location: label + sunken 3D white TextEdit box
-        MoveTo(6, 45);
+        MoveTo(6, 60);
         Str255 lbl;
         copyStrToPStr("Loc:", lbl);
         DrawString(lbl);
-        Rect urlFrame = {31, 39, 51, static_cast<short>(winW - 61)};
+        Rect urlFrame = {46, 39, 66, static_cast<short>(winW - 61)};
         ::RGBColor white = macRgb(255, 255, 255);
         RGBForeColor(&white);
         PaintRect(&urlFrame);
@@ -1811,13 +1932,7 @@ int main() {
                         ControlHandle hitCtrl = nullptr;
                         if (FindControl(localPt, win, &hitCtrl) != 0 && hitCtrl) {
                             if (TrackControl(hitCtrl, localPt, nullptr) != 0) {
-                                if (hitCtrl == cBack)         { web.goBack(); syncUrlBar(); }
-                                else if (hitCtrl == cFwd)     { web.goForward(); syncUrlBar(); }
-                                else if (hitCtrl == cReload)  { web.reload(); }
-                                else if (hitCtrl == cHome)    { web.navigate(prefs.homeUrl, true); syncUrlBar(); }
-                                else if (hitCtrl == cAbout)   { web.navigate("about:version", true); syncUrlBar(); }
-                                else if (hitCtrl == cConsole) { web.navigate("about:console", true); syncUrlBar(); }
-                                else if (hitCtrl == cGo) {
+                                if (hitCtrl == cGo) {
                                     Handle h = TEGetText(teUrl);
                                     std::string target(*h, static_cast<size_t>((*teUrl)->teLength));
                                     TEDeactivate(teUrl);
@@ -1827,6 +1942,37 @@ int main() {
                                     syncUrlBar();
                                 }
                                 needRedraw = true;
+                            }
+                        } else if (localPt.v >= 3 && localPt.v <= 42) {
+                            short maxBtnRight = static_cast<short>(winW >= 440 ? (winW - 48) : (winW - 6));
+                            for (int bi = 0; bi < 7; ++bi) {
+                                NavIconBtn btn = navBtnAt(bi);
+                                if (btn.r.right > maxBtnRight) break;
+                                if (PtInRect(localPt, &btn.r)) {
+                                    if (bi == 0) { web.goBack(); syncUrlBar(); }
+                                    else if (bi == 1) { web.goForward(); syncUrlBar(); }
+                                    else if (bi == 2) { web.navigate(prefs.homeUrl, true); syncUrlBar(); }
+                                    else if (bi == 3) { web.reload(); }
+                                    else if (bi == 4) {
+                                        prefs.loadImages = !prefs.loadImages;
+                                        web.setLoadImages(prefs.loadImages);
+                                        web.reload();
+                                    } else if (bi == 5) {
+                                        openFindBar();
+                                    } else if (bi == 6) {
+                                        web.stopAllMedia();
+                                    }
+                                    needRedraw = true;
+                                    break;
+                                }
+                            }
+                            if (winW >= 468) {
+                                Rect dp = devPillRect();
+                                if (PtInRect(localPt, &dp)) {
+                                    web.navigate("about:console", true);
+                                    syncUrlBar();
+                                    needRedraw = true;
+                                }
                             }
                         } else if (PtInRect(localPt, &rUrl)) {
                             web.blurFocusedInput();

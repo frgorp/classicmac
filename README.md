@@ -12,6 +12,14 @@ Just build and run `./classicmac` (Linux) or `classicmac.exe` (Windows x64) to b
 | :---: | :---: |
 | ![Intel Mac UEFI Bare-Metal OS](docs/screenshots/baremetal_uefi_mac.png) | ![Raspberry Pi AArch64 Bare-Metal OS](docs/screenshots/baremetal_rpi_aarch64.png) |
 
+| MacWeb Navigator 3.0 — Live Wikipedia (`Macintosh`, Vector 2022) | MacWeb Navigator 3.0 — Live YouTube `/watch` (Poster, Surrogates & Related) |
+| :---: | :---: |
+| ![MacWeb Live Wikipedia Macintosh](docs/screenshots/macweb_wikipedia_macintosh.png) | ![MacWeb Live YouTube Watch](docs/screenshots/macweb_youtube_watch.png) |
+
+| MacWeb Navigator 3.0 — Live MDN HTML Docs (3-Column + Fixed `<summary>`) | Packaged HFS `.dsk` Mounted on ClassicMac (`tools/macpkg` + `HelloPPC`) |
+| :---: | :---: |
+| ![MacWeb Live MDN HTML Docs](docs/screenshots/macweb_mdn_html.png) | ![Packaged HFS Disk Mounted](docs/screenshots/hfs_packaged_disk.png) |
+
 | Native PowerPC G4 Bare-Metal OS (`ofw_ppc` — Zero PPC Emulation!) | MacWeb Navigator 3.0 Chrome + Live DuckDuckGo HTML |
 | :---: | :---: |
 | ![Native PowerPC G4 Bare-Metal OS](docs/screenshots/baremetal_ofw_ppc_g4.png) | ![MacWeb Navigator 3.0 DuckDuckGo](docs/screenshots/macweb_navigator_duckduckgo.png) |
