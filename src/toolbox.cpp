@@ -240,6 +240,7 @@ void Toolbox::reset() {
     colorQD_.reset();
     windows_.clear();
     menus_.clear();
+    savedMenuBars_.clear();
     controls_.clear();
     dialogs_.clear();
     lists_.clear();
@@ -514,6 +515,7 @@ void Toolbox::stopApplication() {
     cpu_.halted = true;
     windows_.clear();
     menus_.clear();
+    savedMenuBars_.clear();
     controls_.clear();
     dialogs_.clear();
     lists_.clear();
@@ -1232,8 +1234,27 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA938: return "_HiliteMenu";
         case 0xA939: return "_EnableItem";
         case 0xA93A: return "_DisableItem";
+        case 0xA93B: return "_GetMenuBar";
+        case 0xA93C: return "_SetMenuBar";
         case 0xA93D: return "_MenuSelect";
         case 0xA93E: return "_MenuKey";
+        case 0xA9C0: return "_GetNewMBar";
+        case 0xAA1E: return "_GetCIcon";
+        case 0xAE71: return "_FinishSndCallBack";
+        case 0xAE72: return "_StdFilterProc";
+        case 0xAE73: return "_FinishGuestProc";
+        case 0xAE74: return "_FinishLDEF";
+        case 0xAE75: return "_FinishNM";
+        case 0xAE76: return "_FinishAE";
+        case 0xAE77: return "_FinishWDEF";
+        case 0xAE78: return "_FinishTM";
+        case 0xAE79: return "_FinishAction";
+        case 0xAE7A: return "_FinishMDEF";
+        case 0xAE7B: return "_FinishMixedMode";
+        case 0xAE7C: return "_FinishUserItem";
+        case 0xAE7D: return "_FinishDoubleBack";
+        case 0xAE7E: return "_FinishCDEF";
+        case 0xAE7F: return "_FinishLoadSeg";
         case 0xA945: return "_CheckItem";
         case 0xA949: return "_GetMHandle";
         case 0xA94D: return "_AddResMenu";
@@ -8552,8 +8573,76 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             mem_.write32(cpu_.a[7], result);
             return true;
         }
-        case 0xA93B: { mem_.write32(cpu_.a[7], mem_.newHandle(8, true)); return true; } // _GetMenuBar() -> Handle
-        case 0xA93C: { cpu_.pop32(); return true; } // _SetMenuBar(menuList)
+        case 0xA93B: { // _GetMenuBar() -> Handle (real Mac OS menuList header + entries)
+            uint32_t sz = static_cast<uint32_t>(6u + menus_.size() * 6u);
+            uint32_t h = mem_.newHandle(sz, true);
+            if (h) {
+                if (uint32_t p = mem_.derefHandle(h) & 0x00FFFFFFu) {
+                    uint16_t lastMenuOff = static_cast<uint16_t>(menus_.size() * 6u);
+                    mem_.write16(p + 0, lastMenuOff);
+                    mem_.write16(p + 2, static_cast<uint16_t>(10u + menus_.size() * 44u)); // lastRight
+                    mem_.write16(p + 4, 0); // current resID
+                    for (size_t i = 0; i < menus_.size(); ++i) {
+                        uint32_t off = static_cast<uint32_t>(6u + i * 6u);
+                        mem_.write32(p + off + 0, menus_[i].handle);
+                        mem_.write16(p + off + 4, static_cast<uint16_t>(menus_[i].menuID));
+                    }
+                }
+                savedMenuBars_[h] = menus_;
+            }
+            mem_.write32(cpu_.a[7], h);
+            return true;
+        }
+        case 0xA93C: { // _SetMenuBar(menuList)
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            if (!h) {
+                menus_.clear();
+                return true;
+            }
+            auto it = savedMenuBars_.find(h);
+            if (it != savedMenuBars_.end()) {
+                menus_ = it->second;
+                return true;
+            }
+            uint32_t p = mem_.derefHandle(h) & 0x00FFFFFFu;
+            uint32_t sz = mem_.getHandleSize(h);
+            if (p && sz >= 6u) {
+                uint16_t lastMenuOff = mem_.read16(p + 0);
+                uint16_t count = static_cast<uint16_t>(lastMenuOff / 6u);
+                std::vector<HLEMenu> restored;
+                for (uint16_t i = 0; i < count && (6u + static_cast<uint32_t>(i + 1u) * 6u) <= sz; ++i) {
+                    uint32_t off = 6u + static_cast<uint32_t>(i) * 6u;
+                    uint32_t mh = mem_.read32(p + off + 0) & 0x00FFFFFFu;
+                    int16_t mid = static_cast<int16_t>(mem_.read16(p + off + 4));
+                    bool matched = false;
+                    for (const auto& em : menus_) {
+                        if ((mh && em.handle == mh) || (mid != 0 && em.menuID == mid)) {
+                            restored.push_back(em);
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched && mh) {
+                        HLEMenu m;
+                        m.handle = mh;
+                        m.menuID = mid;
+                        m.inMenuBar = true;
+                        uint32_t mp = mem_.derefHandle(mh) & 0x00FFFFFFu;
+                        uint32_t msz = mem_.getHandleSize(mh);
+                        if (mp && msz >= 15u) {
+                            std::vector<uint8_t> mbuf(msz);
+                            mem_.readBytes(mp, mbuf.data(), msz);
+                            parseMenuResourceBytes(mbuf.data(), mbuf.size(), m);
+                        }
+                        restored.push_back(std::move(m));
+                    }
+                }
+                if (!restored.empty() || count == 0) {
+                    menus_ = std::move(restored);
+                }
+            }
+            return true;
+        }
         case 0xA9C0: { // _GetNewMBar(menuBarID) -> Handle
             int16_t mbarID = static_cast<int16_t>(cpu_.pop16());
             menus_.clear();
@@ -8599,7 +8688,22 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
                     menus_.push_back(std::move(m));
                 }
             }
-            mem_.write32(cpu_.a[7], mem_.newHandle(8, true));
+            uint32_t sz = static_cast<uint32_t>(6u + menus_.size() * 6u);
+            uint32_t mbarH = mem_.newHandle(sz, true);
+            if (mbarH) {
+                if (uint32_t p = mem_.derefHandle(mbarH) & 0x00FFFFFFu) {
+                    mem_.write16(p + 0, static_cast<uint16_t>(menus_.size() * 6u));
+                    mem_.write16(p + 2, static_cast<uint16_t>(10u + menus_.size() * 44u));
+                    mem_.write16(p + 4, static_cast<uint16_t>(mbarID));
+                    for (size_t i = 0; i < menus_.size(); ++i) {
+                        uint32_t off = static_cast<uint32_t>(6u + i * 6u);
+                        mem_.write32(p + off + 0, menus_[i].handle);
+                        mem_.write16(p + off + 4, static_cast<uint16_t>(menus_[i].menuID));
+                    }
+                }
+                savedMenuBars_[mbarH] = menus_;
+            }
+            mem_.write32(cpu_.a[7], mbarH);
             return true;
         }
         case 0xA943: { // _GetItemMark(theMenu, item, VAR markChar)

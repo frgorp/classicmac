@@ -7057,3 +7057,76 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint31) {
     web.navigate("https://smoke31.classic.example/#dest", true);
     EXPECT_GT(web.scrollY(), 0);
 }
+
+TEST_F(BrowserRenderingFixture, ColorSchemeDarkFalsePositiveOnMultiThemeSite) {
+    mac::WebEngine web(qd);
+    // Multi-theme stylesheet (like GitHub Primer) defines color-scheme: dark under [data-color-mode="dark"]
+    // while the actual page is in light mode. Inputs MUST stay light, never dark charcoal (30,34,42).
+    web.loadHtml("https://github.classic.example/repo",
+        "<!DOCTYPE html><html data-color-mode='light'><head><style>"
+        "[data-color-mode='dark'] { color-scheme: dark; }"
+        "body { margin:0; padding:12px; background:#ffffff; }"
+        "input.gh { width:160px; height:28px; background-color:#0000; border:1px solid #d0d7de; border-radius:6px; }"
+        "</style></head><body>"
+        "<div style='background:#ffffff;padding:8px;'><input class='gh' type='text' placeholder='Go to file'/></div>"
+        "</body></html>", true);
+    web.render(vp, false);
+    // Inside the input box (25..150, 26..42): must NOT contain dark charcoal RGB(30,34,42)
+    EXPECT_FALSE(hasRGBNear(qd, 30, 28, 120, 40, 30, 34, 42, 12));
+    EXPECT_TRUE(hasRGBNear(qd, 30, 28, 120, 40, 255, 255, 255, 10));
+}
+
+TEST_F(BrowserRenderingFixture, EmptyTableRowHeightSpacerExpansion) {
+    mac::WebEngine web(qd);
+    // Hacker News pattern: <tr style='height:10px'/> and <tr class="spacer" style="height:5px"></tr>
+    web.loadHtml("https://news.classic.example/",
+        "<!DOCTYPE html><html><body style='margin:0;padding:0;background:#f6f6ef;'>"
+        "<table cellpadding='0' cellspacing='0'>"
+        "<tr><td><div id='row1' style='width:200px;height:16px;background:#ef4444;'>A</div></td></tr>"
+        "<tr style='height:10px'/>"
+        "<tr><td><div id='row2' style='width:200px;height:16px;background:#3b82f6;'>B</div></td></tr>"
+        "<tr class='spacer' style='height:18px'></tr>"
+        "<tr><td><div id='row3' style='width:200px;height:16px;background:#10b981;'>C</div></td></tr>"
+        "</table></body></html>", true);
+    web.render(vp, false);
+    int y1 = web.findFragmentY("row1");
+    int y2 = web.findFragmentY("row2");
+    int y3 = web.findFragmentY("row3");
+    EXPECT_GE(y2 - y1, 24); // 16px row + >=8px from 10px spacer
+    EXPECT_GE(y3 - y2, 32); // 16px row + >=16px from 18px spacer
+}
+
+TEST_F(BrowserRenderingFixture, BackgroundImageUrlSpacesPercentEncoded) {
+    mac::WebEngine web(qd);
+    // Macintosh Repository pattern: unencoded spaces inside CSS background-image url(...)
+    web.loadHtml("https://mr.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        "html { background-image: url('http://mr.classic.example/img/Mac OS 8/French Blue Dark.png'); }"
+        ".card { width:160px; height:32px; background:#22c55e; }"
+        "</style></head><body><div class='card'>OK</div></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 16, 16, 120, 36, 0x22, 0xc5, 0x5e, 16));
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint32) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://smoke32.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        "[data-color-mode='dark'] { color-scheme: dark; }"
+        ".ok { width:140px; height:24px; background:#0ea5e9; }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<table><tr><td><div class='ok'></div></td></tr><tr class='spacer' style='height:12px'></tr>"
+        "<tr><td><input type='text' style='width:120px;height:24px;background-color:#0000;' placeholder='Go'/></td></tr></table>"
+        "<form action='/search'><textarea rows='1' name='q'>mac</textarea></form>"
+        "<div style='height:480px;'></div><h2 id='dest'>Dest</h2>"
+        "<script>"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 20, 8, 120, 22, 0x0e, 0xa5, 0xe9, 16));
+    EXPECT_FALSE(hasRGBNear(qd, 20, 42, 110, 62, 30, 34, 42, 12));
+    EXPECT_GT(web.findFragmentY("dest"), 420);
+    web.navigate("https://smoke32.classic.example/#dest", true);
+    EXPECT_GT(web.scrollY(), 0);
+}

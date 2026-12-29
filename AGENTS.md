@@ -1,0 +1,119 @@
+# AGENTS.md — ClassicMac Architecture, Design Decisions & Agent Handoff Guide
+
+> **Standing rule for every agent working on this repository:** Before making non-trivial edits, read this file to preserve architectural invariants. Before finishing a milestone or significant change, append any new design decisions, invariants, build quirks, or gotchas to the **Architectural Decision Log** at the bottom.
+
+---
+
+## 1. Repository Layout & Modular Boundaries
+
+Do **not** bake new standalone applications, games, or unrelated utilities into the core OS files (`src/mac_desktop.cpp` or `src/ppc_toolbox.cpp`). Keep each layer in its proper directory:
+
+```text
+classicmac/
+├── CMakeLists.txt              # Root emulator build (macweb_engine + classicmac_core + optional apps/ppc_demos)
+├── Makefile                    # Convenience build/test targets across all platforms & standalone apps
+├── resources/                  # ClassicMac Win32 .ico/.rc icons (embedded via windres)
+├── wallpapers/                 # Clean-room Classic Macintosh wallpapers (auto-copied next to classicmac & auto-discovered)
+├── shaders/                    # Optional GLSL CRT/phosphor shaders
+├── cmake/                      # Cross-compile toolchains (MinGW-w64, m68k, PPC Linux, Retro68 PPC/68k)
+├── src/                        # PURE Mac OS 7.5.5 Emulator & Toolbox Core (zero browser engine sources!)
+│   ├── m68k.{h,cpp}, m68k_asm.{h,cpp}         # Motorola 68000/68020 CPU core (computed-goto + switch fallback)
+│   ├── ppc.{h,cpp}, pef_loader.{h,cpp}        # 32-bit BE PowerPC G3 CPU + Apple PEF/'cfrg'/ELF32 loader
+│   ├── memory.{h,cpp}, resource_mgr.{h,cpp}   # Big-endian Mac RAM/VRAM/CLUT, Low-Memory Globals, Resource Forks
+│   ├── quickdraw.{h,cpp}, color_qd.{h,cpp}, pict_decoder.{h,cpp}, fonts.{h,cpp}
+│   ├── toolbox.{h,cpp}                        # 68k Mac OS 7.5.5 Toolbox HLE & Mixed Mode bridge
+│   ├── ppc_toolbox.{h,cpp}                    # Pure PowerPC Mac OS 7.5.5 CFM/InterfaceLib HLE (no baked-in demos)
+│   ├── mac_desktop.{h,cpp}                    # Finder, Window Manager, Menu Bar, Control Strip, Event Routing
+│   ├── desktop_wallpapers.cpp                 # Procedural + wallpapers/ pack + stb_image custom wallpapers
+│   ├── desktop_control_panels.cpp             # Mac OS 7.5.5 Control Panels & Extensions Manager
+│   ├── desktop_accessories.cpp                # Desk Accessories & desktop utility hosts
+│   ├── mac_vfs.{h,cpp}, host_volume.{h,cpp}, disk_loader.{h,cpp}, archive_extractor.{h,cpp}
+│   ├── mac_audio.{h,cpp}, sane_fp.{h,cpp}, emulator_config.{h,cpp}
+│   ├── sdl_app.{h,cpp}, file_dialog.{h,cpp}, shader_pipeline.{h,cpp}, mem_inspector.{h,cpp}, app_icon.h, main.cpp
+├── browser/                    # Self-contained MacWeb Browser (Linux, Win64, m68k, PPC, Real Mac OS)
+│   ├── CMakeLists.txt, README.md
+│   ├── resources/              # macweb.ico/.rc (Win32) & macweb.r (Retro68 Classic Mac Rez resources)
+│   └── src/                    # ALL browser sources live here!
+│       ├── web_engine.{h,cpp}, web_internal.h # Core litehtml + QuickJS-ng DOM/Canvas/Media engine
+│       ├── web_css_preprocess.cpp             # Modern CSS preprocessor & Color Level 4 engine
+│       ├── web_svg_math.cpp                   # Clean-room SVG & MathML Core rasterizer
+│       ├── web_crypto.cpp                     # Pure-C++ Web Crypto (SHA/HMAC/PBKDF2/HKDF/AES-GCM/CBC/CTR/KW) & gzip/deflate
+│       ├── http_client.{h,cpp}, macweb_config.h, macweb_sync.h
+│       ├── ui_widget_adapter.{h,cpp}, mac_toolbox_ui.{h,cpp}, macweb_icon.h
+│       ├── macweb_main.cpp                    # Standalone SDL2 / Headless CLI entrypoint
+│       └── ppc_macos_main.cpp                 # Real Classic Mac OS 7.5.5-9.2.2 (MACWEB_REAL_MACOS=1) entrypoint
+├── apps/                       # Standalone cross-platform apps (Linux, Win64, Real Classic Mac OS PPC/68k)
+│   ├── ppc_demos/              # Extracted PowerPC demos (optional via -DCLASSICMAC_WITH_PPC_DEMOS=ON|OFF)
+│   ├── ppc_sdk/                # Freestanding C++ PowerPC SDK header & compiled ELF32 samples
+│   ├── macpaint/               # Standalone 16-color MacPaint (+ resources/macpaint.r)
+│   ├── simpletext/             # Standalone SimpleText (+ resources/simpletext.r)
+│   ├── calculator/             # Standalone Standard/Scientific Calculator (+ resources/calculator.r)
+│   ├── movieplayer/            # Standalone QuickTime 2.5 MoviePlayer (+ resources/movieplayer.r)
+│   ├── script_editor/          # Standalone AppleScript Editor (+ resources/script_editor.r)
+│   ├── disk_first_aid/         # Standalone HFS/MFS Disk First Aid (+ resources/disk_first_aid.r)
+│   └── system_profiler/        # Standalone Apple System Profiler (+ resources/system_profiler.r)
+├── baremetal/                  # Experimental bare-metal x86_64 QEMU OS target with preemptive app sandboxing
+└── tests/                      # GoogleTest suite (646+ tests across CPU, ColorQD, PPC, Toolbox, OS 7.5.5, Browser)
+```
+
+---
+
+## 2. Hard Architectural Invariants & Rules
+
+1. **100% Clean-Room & ROM-Free**: Never include proprietary Apple ROMs, System disk images, copyrighted artwork, fonts, or sound samples. All icons, wallpapers, MacRoman bitmap fonts, MACE/IMA4 decoders, and Toolbox HLE are original clean-room implementations.
+2. **Real Classic Mac Compatibility (`MACWEB_REAL_MACOS=1` & `*_REAL_MACOS=1`)**:
+   - Browser and standalone apps must continue compiling cleanly for big-endian Motorola `m68k` and 32-bit `powerpc` targets, including `MACWEB_REAL_MACOS=1` (single-threaded, no SDL2/POSIX sockets/pthreads).
+   - Never bundle FFmpeg into the emulator or browser (keep web video zero-bloat).
+   - Keep `src/ppc.cpp` warning-free under BOTH computed-goto AND MSVC switch-loop (`-DPPC_FORCE_SWITCH_LOOP`).
+3. **Zero Project Warnings Across All Platforms**:
+   - All project files (`src/`, `browser/`, `apps/`, `tests/`, `baremetal/`) must compile with **0 warnings** under `-O3 -Wall -Wextra -Wno-unused-parameter -Werror` across Linux x64, Win64 MinGW-w64, m68k, PowerPC BE, `REAL_MACOS=1`, and `-DPPC_FORCE_SWITCH_LOOP`.
+   - Use portable C++17 (avoid POSIX-only APIs like `localtime_r` without `#ifdef _WIN32` `localtime_s` guards, avoid non-ASCII characters in source files, and use `std::filesystem::temp_directory_path()` instead of hardcoded `/tmp/...` paths in tests).
+4. **Display, Color & Window Hygiene**:
+   - **Clean App Exit State**: Exiting any 68k or PowerPC app (`stopApplication()`, `ExitToShell`, clean `main()` return, or Force Quit) MUST always exit 8-bit indexed mode (`indexedColorMode() == false`), restore the standard Mac II 256-color system CLUT, reset `DrawSprocket` gamma, reset `qd.setOrigin(0, 0)`, clip rect, pen, fore/back colors, and restore the saved desktop resolution + re-sync unlocked host window size.
+   - **PPC Demo HUD Origin Guard**: Every PPC app drawing into a window must call `SetPort(kWinPtr)` at render entry so `qd.setOrigin(0, 0)` never shifts HUD coordinates.
+   - **Centered Windows & Unlocked Resize**: Desktop windows and apps open centered relative to live `(screenW, screenH)` accounting for the 20 px menu bar and bottom Control Strip. Host window resizing (`auto_fit_resolution = true`) is unlocked by default on the desktop and only constrains aspect ratio while a fixed-resolution guest app is active.
+   - **Framebuffer Capture Gotcha**: `qd.renderIndexedToRGBA()` only applies when `mem.indexedColorMode()` is true; 24-bit RGB desktop/MacWeb frames live in `qd.colorFramebuffer()`.
+   - **Random Number Generator**: QuickDraw `_Random` (`qd.randSeed`) MUST use 64-bit Park-Miller math `(uint64_t(seed) * 16807ULL) % 2147483647ULL` (32-bit multiplication overflows at step 2).
+5. **Standalone App CMake Pattern**:
+   - Every standalone app in `apps/<name>/CMakeLists.txt` MUST use self-contained static SDL2 `FetchContent` (checking `.deps/sdl2` and `../../build-linux/_deps/sdl2-src`) — never bare `find_package(SDL2)` — plus Win32 `resources/classicmac.rc` and Retro68 `resources/<name>.r` inside `if(COMMAND add_application)`.
+6. **Visual Verification**: Always inspect rendered screenshots before claiming UI or web-rendering changes are complete.
+
+---
+
+## 3. Standard Build & Verification Commands
+
+```bash
+make linux              # Build ClassicMac Linux x64 (build-linux/classicmac)
+make test               # Build & run all GoogleTests (ctest --test-dir build-linux)
+make win64              # Cross-compile static Win64 classicmac.exe (with embedded classicmac.ico)
+make macweb-linux       # Standalone MacWeb Linux x64 (Mode 3 TLS)
+make macweb-proxy       # Standalone MacWeb Linux x64 (Mode 1 Proxy)
+make macweb-win64       # Standalone MacWeb Win64 (with embedded macweb.ico)
+make macweb-m68k-linux  # Motorola 68020 big-endian MacWeb cross-build
+make macweb-ppc-linux   # PowerPC 32-bit big-endian MacWeb cross-build
+make apps               # All 7 standalone apps in apps/ (Linux x64 & Win64)
+make check-all          # Full multi-platform verification matrix
+# Lean build (zero built-in PPC demos):
+cmake -S . -B build-lean -DCLASSICMAC_WITH_PPC_DEMOS=OFF && cmake --build build-lean --target classicmac
+```
+
+---
+
+## 4. Architectural Decision Log (Updated by Agents)
+
+- **Milestones 1–21 (Core Emulation & Real Software Compatibility)**:
+  - Established dual ROM-free 68020 + 32-bit BE PowerPC G3 cores with computed-goto fast dispatch (`300–475 MIPS`) and bi-directional Mixed Mode (`PPC ↔ 68k`) enabling Wolfenstein 3D PPC's 68k `MDRV #11` audio callbacks.
+  - Verified 5 real Macintosh Repository apps end-to-end: DinoPark Tycoon, Wolfenstein 3D (PPC & 68k), Speedometer 4.02 (PPC & 68k), Shufflepuck Café 1.0, and MacPaint 2.0.
+  - Added Color QuickDraw (1/8/16/32-bit direct), PICT v1/v2, 80-bit SANE, clean-room Apple MACE 3:1/6:1 & IMA4 ADPCM audio, virtual HFS + host persistence, dual 68k/PPC ImGui debuggers, 4K dynamic resolutions, and Fullscreen Immersive Mode (` → Exit Immersive Mode`).
+- **Milestones 22–32 (Mac OS 7.5.5 Fidelity & MacWeb Web Standards)**:
+  - Implemented full Mac OS 7.5.5 Control Panels, Extensions Manager, Control Strip, Finder list sorting, Type-Select, live mountable RAM Disk, and extensive 68k + PowerPC CFM Toolbox parity.
+  - Built out MacWeb (`litehtml` + `QuickJS-ng` + `stb_truetype`) with modern CSS (Grid, Flexbox, `@scope`, `@layer`, `@container`, Color 4 `oklch`/`oklab`, relative colors, `color-mix()`, `background-clip: text`, `-webkit-text-stroke`, `clip-path`, MathML Core), pure-C++ Web Crypto (`SHA-1..512`, `HMAC`, `PBKDF2`, `HKDF`, `AES-GCM/CBC/CTR/KW` + JWK), Canvas 2D / `OffscreenCanvas`, WebVTT `<track>`, Web Audio FFT, IndexedDB, Constructable Stylesheets, and Real-Mac `MACWEB_REAL_MACOS=1` modal dialogs & printing.
+- **Milestones 33–35 (Modularization, Wallpapers, Icons & User Bug Fixes)**:
+  - Moved all browser sources into `browser/src/` (`macweb_engine` target) and extracted all 17 built-in PPC demos out of `src/ppc_toolbox.cpp` (shrinking it from 28.8k → 14.5k lines) into `apps/ppc_demos/`.
+  - Split 6 standalone cross-platform apps into `apps/` (`macpaint`, `simpletext`, `calculator`, `movieplayer`, `script_editor`, `disk_first_aid`) + `apps/ppc_sdk/` freestanding PowerPC ELF32 SDK.
+  - Added clean-room multi-resolution Classic Mac `.ico` icons (Win32 `.rc`/`windres` + `SDL_SetWindowIcon`), `Desktop Patterns & Pictures` procedural + custom wallpapers, PPC/68k exit CLUT/indexed-mode restoration, resolution-aware centered windows, and unlocked host resizing (`auto_fit_resolution = true`).
+- **Milestone 36 (Deep Split, Real-Site Fidelity, `wallpapers/` Pack & Retro68 `.r` Packaging)**:
+  - Split `src/mac_desktop.cpp` (26.3k → 13.8k lines) into 4 TUs (`mac_desktop.cpp`, `desktop_wallpapers.cpp`, `desktop_control_panels.cpp`, `desktop_accessories.cpp`) and `browser/src/web_engine.cpp` (41.6k → 30.8k lines) into 4 TUs (`web_engine.cpp`, `web_css_preprocess.cpp`, `web_svg_math.cpp`, `web_crypto.cpp`).
+  - Added `-DCLASSICMAC_WITH_PPC_DEMOS=ON|OFF` lean build option, 6 high-res clean-room wallpapers in `wallpapers/` with CMake post-build copy & scrollable picker auto-discovery, 7th standalone app `apps/system_profiler/`, Retro68 `.r` Rez files across `browser/` and all 7 `apps/`, real `_GetMenuBar`/`_SetMenuBar`/`_GetNewMBar` snapshots from the 5-app MR trap audit, and live Chromium-fidelity fixes on GitHub (strict `color-scheme: dark` scoping), Hacker News (empty `<tr style="height:...">` spacers), and Macintosh Repository (percent-encoding URL spaces).
+- **Upcoming — Milestone 37 (Bare-Metal x86_64 QEMU OS + Preemptive App Isolation, `--single-app` & Drag-and-Drop Launch)**:
+  - Adding `baremetal/` Multiboot1 x86_64 kernel running ClassicMac directly in QEMU with Bochs VBE framebuffer, PS/2 input, PIT/IRQ0 preemptive watchdog & x86_64 IDT exception recovery (`AppSandbox` freeze/crash isolation without complex IPC), plus `--single-app` app-only mode and universal drag-and-drop app launching.

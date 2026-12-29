@@ -3,6 +3,7 @@
 #include "ppc_toolbox.h"
 #include "ppc_demo_apps.h"
 #include "../apps/ppc_sdk/classicmac_ppc_sdk.h"
+#include "../apps/ppc_sdk/qd_demo_ppc.cpp"
 #include "web_engine.h"
 #include "memory.h"
 #include "quickdraw.h"
@@ -10292,6 +10293,107 @@ TEST(PPCToolboxTest, RealCompiledPPCSdkElf32Execution) {
     EXPECT_EQ(runStart(1u),  base + 1u);
     EXPECT_EQ(runStart(10u), base + 55u);
     EXPECT_EQ(runStart(20u), base + 6765u);
+}
+
+TEST(PPCToolboxTest, OptionalPPCDemosCompileGuardBehavior) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+#ifdef CLASSICMAC_WITH_PPC_DEMOS
+    ASSERT_TRUE(tb.launchDemo("bounce-ppc", err)) << err;
+    EXPECT_TRUE(tb.isAppRunning());
+    tb.stopApplication();
+    EXPECT_FALSE(tb.isAppRunning());
+#else
+    EXPECT_FALSE(tb.launchDemo("bounce-ppc", err));
+    EXPECT_NE(err.find("CLASSICMAC_WITH_PPC_DEMOS=OFF"), std::string::npos);
+#endif
+}
+
+TEST(PPCToolboxTest, PPCSdkGuiToolboxTableAndCenteredGeometry) {
+    struct MockState {
+        int newWinCalls = 0, setPortCalls = 0, paintRectCalls = 0, paintOvalCalls = 0;
+        int drawStrCalls = 0, exitCalls = 0;
+        CMRect lastWinBounds{};
+        std::string lastTitle, lastText;
+    };
+    static MockState s;
+    s = MockState{};
+
+    CMToolboxTable tbl{};
+    tbl.InitCursor = []() {};
+    tbl.NewCWindow = [](void*, const CMRect* b, const uint8_t* title, uint8_t, int16_t, void*, uint8_t, uint32_t) -> void* {
+        s.newWinCalls++;
+        if (b) s.lastWinBounds = *b;
+        if (title) s.lastTitle.assign(reinterpret_cast<const char*>(title + 1), title[0]);
+        return reinterpret_cast<void*>(0x12345678u);
+    };
+    tbl.SetPort = [](void* p) { if (p) s.setPortCalls++; };
+    tbl.SetRect = [](CMRect* r, int16_t l, int16_t t, int16_t ri, int16_t bo) {
+        r->left = l; r->top = t; r->right = ri; r->bottom = bo;
+    };
+    tbl.EraseRect = [](const CMRect*) {};
+    tbl.RGBForeColor = [](const CMRGBColor*) {};
+    tbl.ForeColor = [](int32_t) {};
+    tbl.PaintRect = [](const CMRect*) { s.paintRectCalls++; };
+    tbl.PaintOval = [](const CMRect*) { s.paintOvalCalls++; };
+    tbl.MoveTo = [](int16_t, int16_t) {};
+    tbl.DrawString = [](const uint8_t* ps) {
+        s.drawStrCalls++;
+        if (ps) s.lastText.assign(reinterpret_cast<const char*>(ps + 1), ps[0]);
+    };
+    tbl.WaitNextEvent = [](uint16_t, CMEventRecord* ev, uint32_t, void*) -> uint8_t {
+        ev->what = cm_keyDown;
+        return 1u;
+    };
+    tbl.ExitToShell = []() { s.exitCalls++; };
+
+    EXPECT_EQ(cmRunQDDemoPPC(&tbl, 1400, 684), cm_noErr);
+    EXPECT_EQ(s.newWinCalls, 1);
+    EXPECT_EQ(s.lastWinBounds.left, 490);  // (1400 - 420) / 2
+    EXPECT_EQ(s.lastWinBounds.top, 222);   // 20 + (664 - 260) / 2
+    EXPECT_EQ(s.lastWinBounds.right, 910);
+    EXPECT_EQ(s.lastWinBounds.bottom, 482);
+    EXPECT_EQ(s.lastTitle, "ClassicMac PPC GUI");
+    EXPECT_EQ(s.setPortCalls, 1);
+    EXPECT_EQ(s.paintRectCalls, 1);
+    EXPECT_EQ(s.paintOvalCalls, 1);
+    EXPECT_EQ(s.drawStrCalls, 1);
+    EXPECT_EQ(s.lastText, "Hello from PowerPC SDK");
+    EXPECT_EQ(s.exitCalls, 1);
+    EXPECT_EQ(cmRunQDDemoPPC(nullptr, 640, 480), cm_paramErr);
+}
+
+TEST(PPCToolboxTest, PPCDemoExitRestoresFullSystemClutAfterMutation) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(1024, 684, 1);
+    std::array<uint32_t, 256> origClut{};
+    std::memcpy(origClut.data(), mem.clutRGBA(), sizeof(origClut));
+
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+#ifdef CLASSICMAC_WITH_PPC_DEMOS
+    ASSERT_TRUE(tb.launchDemo("raytrace-ppc", err)) << err;
+    for (int i = 0; i < 4; ++i) tb.tickFrame(4000000u);
+    qd.setDisplayMode(640, 480, 8);
+    for (int i = 0; i < 256; ++i) {
+        mem.setClutEntry(static_cast<uint8_t>(i), static_cast<uint8_t>(i), static_cast<uint8_t>(255 - i), 0x77u);
+    }
+    tb.stopApplication();
+    EXPECT_FALSE(mem.indexedColorMode());
+    EXPECT_EQ(mem.screenWidth(), 1024u);
+    EXPECT_EQ(mem.screenHeight(), 684u);
+    EXPECT_EQ(qd.state().origin.h, 0);
+    EXPECT_EQ(qd.state().origin.v, 0);
+    for (int i = 0; i < 256; ++i) {
+        EXPECT_EQ(mem.clutRGBA()[static_cast<size_t>(i)], origClut[static_cast<size_t>(i)]) << "idx=" << i;
+    }
+#endif
 }
 
 } // namespace

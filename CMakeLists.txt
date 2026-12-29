@@ -189,6 +189,8 @@ else()
     set(MACWEB_WIDGET_DEF 1)
 endif()
 
+option(CLASSICMAC_WITH_PPC_DEMOS "Build and register modular PowerPC showcase/arcade demos (apps/ppc_demos)" ON)
+
 # =========================================================================
 # MacWeb Browser Engine Library (self-contained in browser/src/)
 # =========================================================================
@@ -196,6 +198,9 @@ add_library(macweb_engine STATIC
     browser/src/mac_toolbox_ui.cpp
     browser/src/ui_widget_adapter.cpp
     browser/src/http_client.cpp
+    browser/src/web_svg_math.cpp
+    browser/src/web_crypto.cpp
+    browser/src/web_css_preprocess.cpp
     browser/src/web_engine.cpp
 )
 target_include_directories(macweb_engine PUBLIC browser/src src PRIVATE "${STB_INC_DIR}")
@@ -239,14 +244,21 @@ add_library(classicmac_core STATIC
     src/toolbox.cpp
     src/m68k_asm.cpp
     src/mac_desktop.cpp
+    src/desktop_wallpapers.cpp
+    src/desktop_control_panels.cpp
+    src/desktop_accessories.cpp
     src/mem_inspector.cpp
     src/shader_pipeline.cpp
     src/mac_audio.cpp
 )
-target_include_directories(classicmac_core PUBLIC src browser/src apps/ppc_demos PRIVATE "${STB_INC_DIR}")
+target_include_directories(classicmac_core PUBLIC src browser/src PRIVATE "${STB_INC_DIR}")
 target_link_libraries(classicmac_core PUBLIC macweb_engine SDL2::SDL2-static)
-add_subdirectory(apps/ppc_demos)
-target_link_libraries(classicmac_core PUBLIC classicmac_ppc_apps)
+if(CLASSICMAC_WITH_PPC_DEMOS)
+    add_subdirectory(apps/ppc_demos)
+    target_include_directories(classicmac_core PUBLIC apps/ppc_demos)
+    target_link_libraries(classicmac_core PUBLIC classicmac_ppc_apps)
+    target_compile_definitions(classicmac_core PUBLIC CLASSICMAC_WITH_PPC_DEMOS=1)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(classicmac_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
@@ -270,6 +282,14 @@ endif()
 add_executable(classicmac ${CLASSICMAC_APP_SOURCES})
 target_include_directories(classicmac PRIVATE src browser/src)
 target_link_libraries(classicmac PRIVATE classicmac_core imgui SDL2::SDL2-static)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/wallpapers")
+    add_custom_command(TARGET classicmac POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/wallpapers"
+            "$<TARGET_FILE_DIR:classicmac>/wallpapers"
+        COMMENT "Copying Classic Macintosh wallpapers/ next to classicmac executable"
+    )
+endif()
 if(_CLASSICMAC_IPO_OK)
     set_property(TARGET macweb_engine classicmac_core classicmac PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 endif()
@@ -308,6 +328,7 @@ add_executable(test_classicmac
     apps/movieplayer/src/movieplayer_core.cpp
     apps/script_editor/src/script_editor_core.cpp
     apps/disk_first_aid/src/disk_first_aid_core.cpp
+    apps/system_profiler/src/system_profiler_core.cpp
 )
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(test_classicmac PRIVATE -Wall -Wextra -Wno-unused-parameter)

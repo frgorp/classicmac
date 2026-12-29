@@ -9,7 +9,7 @@ set(CLASSICMAC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
 if(MOVIEPLAYER_REAL_MACOS)
     if(COMMAND add_application)
-        add_application(movieplayer src/movieplayer_core.cpp src/movieplayer_macos_main.cpp)
+        add_application(movieplayer src/movieplayer_core.cpp src/movieplayer_macos_main.cpp resources/movieplayer.r)
     else()
         add_executable(movieplayer src/movieplayer_core.cpp src/movieplayer_macos_main.cpp)
     endif()

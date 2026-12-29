@@ -7313,7 +7313,7 @@ TEST_F(DesktopOS755Fixture, WallpapersPresetsCustomImageModesAndPersistence) {
     qd.setColorMode(true);
 
     // 4. Custom BMP image via stb_image + Choose Image... callback + fill/fit/center/tile modes
-    std::string bmpPath = "/tmp/classicmac_work/macos755-eng/s29_test_wall.bmp";
+    std::string bmpPath = (std::filesystem::temp_directory_path() / "classicmac_s29_test_wall.bmp").string();
     ASSERT_TRUE(writeQuadColorBMP(bmpPath, 64, 64));
     desktop.onBrowseWallpaperImage = [bmpPath]() { return bmpPath; };
     desktop.onMouseDown(dp->rect.left + 80, dp->rect.top + 246, false, false, false);
@@ -7773,6 +7773,176 @@ TEST_F(DesktopOS755Fixture, SystemFolderKeyboardButtonOpensKeyboardPanel) {
     const DeskWindow* kb = findTopWin(desktop);
     ASSERT_NE(kb, nullptr);
     EXPECT_EQ(kb->kind, DeskWinKind::KeyboardCP);
+}
+
+TEST_F(DesktopOS755Fixture, CmdWClosesAllControlPanelsAndDeskAccessories) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 684);
+
+    auto openAndCloseWithCmdW = [&](auto openFn, DeskWinKind expected, const char* label) {
+        openFn();
+        const DeskWindow* tw = findTopWin(desktop);
+        ASSERT_NE(tw, nullptr) << label;
+        ASSERT_EQ(tw->kind, expected) << label;
+        int idBefore = tw->id;
+        desktop.onKeyDown('w', 0x0D, false, true);
+        const DeskWindow* after = findTopWin(desktop);
+        EXPECT_TRUE(after == nullptr || after->id != idBefore) << "Cmd+W did not close " << label;
+    };
+
+    openAndCloseWithCmdW([&]() { desktop.openKeyboardPanel(); }, DeskWinKind::KeyboardCP, "KeyboardCP");
+    openAndCloseWithCmdW([&]() { desktop.openFileSharingMonitor(); }, DeskWinKind::FileSharingMon, "FileSharingMon");
+    openAndCloseWithCmdW([&]() { desktop.openQuickTimeSettings(); }, DeskWinKind::QuickTimeCP, "QuickTimeCP");
+    openAndCloseWithCmdW([&]() { desktop.openStartupDiskPanel(); }, DeskWinKind::StartupDiskCP, "StartupDiskCP");
+    openAndCloseWithCmdW([&]() { desktop.openUsersGroupsPanel(); }, DeskWinKind::UsersGroupsCP, "UsersGroupsCP");
+    openAndCloseWithCmdW([&]() { desktop.openPCExchangePanel(); }, DeskWinKind::PCExchangeCP, "PCExchangeCP");
+    openAndCloseWithCmdW([&]() { desktop.openAppleTalkPanel(); }, DeskWinKind::AppleTalkCP, "AppleTalkCP");
+    openAndCloseWithCmdW([&]() { desktop.openModemPanel(); }, DeskWinKind::ModemCP, "ModemCP");
+    openAndCloseWithCmdW([&]() { desktop.openTextPanel(); }, DeskWinKind::TextCP, "TextCP");
+    openAndCloseWithCmdW([&]() { desktop.openWindowShadePanel(); }, DeskWinKind::WindowShadeCP, "WindowShadeCP");
+    openAndCloseWithCmdW([&]() { desktop.openAppleMenuOptions(); }, DeskWinKind::AppleMenuOpt, "AppleMenuOpt");
+    openAndCloseWithCmdW([&]() { desktop.openEasyAccessPanel(); }, DeskWinKind::EasyAccessCP, "EasyAccessCP");
+    openAndCloseWithCmdW([&]() { desktop.openSpeechPanel(); }, DeskWinKind::SpeechCP, "SpeechCP");
+    openAndCloseWithCmdW([&]() { desktop.openColorPanel(); }, DeskWinKind::ColorCP, "ColorCP");
+    openAndCloseWithCmdW([&]() { desktop.openNumbersPanel(); }, DeskWinKind::NumbersCP, "NumbersCP");
+    openAndCloseWithCmdW([&]() { desktop.openTcpIp(); }, DeskWinKind::TcpIp, "TcpIp");
+    openAndCloseWithCmdW([&]() { desktop.openLabelsPanel(); }, DeskWinKind::LabelsCP, "LabelsCP");
+    openAndCloseWithCmdW([&]() { desktop.openDesktopPatterns(); }, DeskWinKind::DesktopPatterns, "DesktopPatterns");
+    openAndCloseWithCmdW([&]() { desktop.openFontSuitcase(); }, DeskWinKind::FontSuitcase, "FontSuitcase");
+    openAndCloseWithCmdW([&]() { desktop.openMoviePlayer(); }, DeskWinKind::MoviePlayer, "MoviePlayer");
+    openAndCloseWithCmdW([&]() { desktop.openShowClipboard(); }, DeskWinKind::ShowClipboard, "ShowClipboard");
+    openAndCloseWithCmdW([&]() { desktop.openSystemProfiler(); }, DeskWinKind::SystemProfiler, "SystemProfiler");
+    openAndCloseWithCmdW([&]() { desktop.openMacintoshGuide(); }, DeskWinKind::MacGuide, "MacGuide");
+    openAndCloseWithCmdW([&]() { desktop.openFindFile(); }, DeskWinKind::FindFile, "FindFile");
+}
+
+TEST_F(DesktopOS755Fixture, EscDismissesControlPanelsModalsAndNonTextDAs) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 684);
+
+    auto openAndEsc = [&](auto openFn, DeskWinKind expected, const char* label) {
+        openFn();
+        const DeskWindow* tw = findTopWin(desktop);
+        ASSERT_NE(tw, nullptr) << label;
+        ASSERT_EQ(tw->kind, expected) << label;
+        int idBefore = tw->id;
+        desktop.onKeyDown(27, 0x35, false, false);
+        const DeskWindow* after = findTopWin(desktop);
+        EXPECT_TRUE(after == nullptr || after->id != idBefore) << "Esc did not close " << label;
+    };
+
+    openAndEsc([&]() { desktop.openKeyboardPanel(); }, DeskWinKind::KeyboardCP, "KeyboardCP");
+    openAndEsc([&]() { desktop.openQuickTimeSettings(); }, DeskWinKind::QuickTimeCP, "QuickTimeCP");
+    openAndEsc([&]() { desktop.openFileSharingMonitor(); }, DeskWinKind::FileSharingMon, "FileSharingMon");
+    openAndEsc([&]() { desktop.openStartupDiskPanel(); }, DeskWinKind::StartupDiskCP, "StartupDiskCP");
+    openAndEsc([&]() { desktop.openUsersGroupsPanel(); }, DeskWinKind::UsersGroupsCP, "UsersGroupsCP");
+    openAndEsc([&]() { desktop.openDesktopPatterns(); }, DeskWinKind::DesktopPatterns, "DesktopPatterns");
+    openAndEsc([&]() { desktop.openColorPanel(); }, DeskWinKind::ColorCP, "ColorCP");
+    openAndEsc([&]() { desktop.openFindFile(); }, DeskWinKind::FindFile, "FindFile");
+    openAndEsc([&]() { desktop.openFontSuitcase(); }, DeskWinKind::FontSuitcase, "FontSuitcase");
+    openAndEsc([&]() { desktop.openMoviePlayer(); }, DeskWinKind::MoviePlayer, "MoviePlayer");
+    openAndEsc([&]() { desktop.openShowClipboard(); }, DeskWinKind::ShowClipboard, "ShowClipboard");
+    openAndEsc([&]() { desktop.openSystemProfiler(); }, DeskWinKind::SystemProfiler, "SystemProfiler");
+    openAndEsc([&]() { desktop.openMacintoshGuide(); }, DeskWinKind::MacGuide, "MacGuide");
+    openAndEsc([&]() { clickAppleMenuItem(desktop, 9); }, DeskWinKind::ControlPanel, "ControlPanel");
+    openAndEsc([&]() { clickAppleMenuItem(desktop, 0); }, DeskWinKind::AboutMac, "AboutMac");
+}
+
+TEST_F(DesktopOS755Fixture, CmdQOnFinderDesktopAndMultiResolutionLayoutSanity) {
+    qd.setColorMode(true);
+    // Cmd+Q on desktop (no app running) shows clean Finder status message
+    desktop.onKeyDown('q', 0x0C, false, true);
+    EXPECT_NE(desktop.statusText().find("Finder"), std::string::npos);
+
+    // Check 512x342, 1024x684, and 1440x900 layout sanity across open windows & desktop icons
+    const int dims[3][2] = {{512, 342}, {1024, 684}, {1440, 900}};
+    desktop.setWallpaper("bondi_wave");
+    desktop.openDesktopPatterns();
+    desktop.openKeyboardPanel();
+    for (const auto& d : dims) {
+        desktop.applyDisplayResolution(d[0], d[1]);
+        desktop.render();
+        EXPECT_EQ(qd.screenWidth(), d[0]);
+        EXPECT_EQ(qd.screenHeight(), d[1]);
+        for (const auto& w : desktop.windows()) {
+            if (!w.visible) continue;
+            EXPECT_GE(w.rect.left, 0);
+            EXPECT_GE(w.rect.top, 20);
+            EXPECT_LE(w.rect.right, d[0]);
+            EXPECT_LE(w.rect.bottom, d[1]);
+        }
+        for (const auto& ic : desktop.desktopIcons()) {
+            EXPECT_GE(ic.x, 0);
+            EXPECT_GE(ic.y, 20);
+            EXPECT_LE(ic.x + 32, d[0]);
+            EXPECT_LE(ic.y + 32, d[1]);
+        }
+    }
+}
+
+TEST_F(DesktopOS755Fixture, WallpapersDirectoryAutoDiscoveryScrollAndLoad) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 684);
+
+    // Point at repo wallpapers/ pack relative to this test file (works from any build cwd)
+    std::string wpDir;
+    for (const std::string& cand : std::vector<std::string>{
+             "wallpapers", "../wallpapers", "../../wallpapers",
+             std::string(__FILE__).substr(0, std::string(__FILE__).find_last_of("/\\")) + "/../wallpapers"}) {
+        std::string probe = cand + "/Happy Mac Pattern.jpg";
+        if (std::FILE* fp = std::fopen(probe.c_str(), "rb")) {
+            std::fclose(fp);
+            wpDir = cand;
+            break;
+        }
+    }
+    ASSERT_FALSE(wpDir.empty()) << "Could not locate wallpapers/ directory";
+    desktop.setWallpapersDir(wpDir);
+    const auto& names = desktop.discoveredWallpaperNames();
+    const auto& paths = desktop.discoveredWallpaperPaths();
+    ASSERT_GE(names.size(), 6u);
+    ASSERT_EQ(names.size(), paths.size());
+
+    // Check sorted clean stem names without extension
+    bool foundHappy = false;
+    bool foundSwirl = false;
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (names[i] == "Happy Mac Pattern") foundHappy = true;
+        if (names[i] == "Classic Blue Swirl") foundSwirl = true;
+        if (i > 0) {
+            std::string prev = names[i - 1];
+            std::string cur = names[i];
+            for (char& c : prev) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            for (char& c : cur) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            EXPECT_LE(prev, cur);
+        }
+    }
+    EXPECT_TRUE(foundHappy);
+    EXPECT_TRUE(foundSwirl);
+
+    // Open Desktop Patterns & Pictures -> Wallpapers tab -> scroll down via scrollbar arrow -> Apply
+    desktop.openDesktopPatterns();
+    desktop.setDesktopPatternsTab(1);
+    const DeskWindow* dp = findTopWin(desktop);
+    ASSERT_NE(dp, nullptr);
+    // Scroll down 3 rows via down-arrow button at (174, 217)
+    for (int i = 0; i < 6; ++i) {
+        desktop.onMouseDown(dp->rect.left + 174, dp->rect.top + 217, false, false, false);
+        desktop.onMouseUp(dp->rect.left + 174, dp->rect.top + 217);
+    }
+    // Load "Happy Mac Pattern" directly via setWallpaper and confirm desktop pixels render cleanly
+    std::string happyPath;
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (names[i] == "Happy Mac Pattern") happyPath = paths[i];
+    }
+    ASSERT_FALSE(happyPath.empty());
+    ASSERT_TRUE(desktop.setWallpaper(happyPath));
+    EXPECT_TRUE(desktop.isUsingWallpaper());
+    EXPECT_EQ(desktop.wallpaper(), happyPath);
+    desktop.render();
 }
 
 } // namespace

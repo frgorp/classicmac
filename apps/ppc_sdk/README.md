@@ -57,3 +57,19 @@ Load and execute it on `PPCCPU` using `PEFLoader::loadELF32()`. Calling
 `_start(10)` computes `cmCenterRect(500, 340, 1400, 800)` -> `(left=450, top=240)`,
 XORs with `CM_FOURCC('C','M','P','C')`, and adds `fib(10) = 55`, returning the
 exact big-endian 32-bit result in `r3`.
+
+## Freestanding GUI Sample (`qd_demo_ppc.cpp`)
+
+Compile a standalone freestanding PowerPC QuickDraw/Windows/Events GUI sample
+using the `CMToolboxTable` TVector dispatch table:
+
+```bash
+powerpc-linux-gnu-g++ -O2 -mcpu=603e -ffreestanding -nostdlib -static \
+  -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
+  -Wall -Wextra -Werror -Iapps/ppc_sdk \
+  -c apps/ppc_sdk/qd_demo_ppc.cpp -o /tmp/qd_demo_ppc.o
+```
+
+`cmRunQDDemoPPC()` creates a centered window via `cmCenterRect()`, renders RGB
+banner/oval shapes and Pascal text via `InterfaceLib` TVectors, polls
+`WaitNextEvent`, and exits cleanly via `ExitToShell`.

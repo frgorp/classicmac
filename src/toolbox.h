@@ -391,6 +391,7 @@ private:
     // Window / Menu / Control / Dialog / List tables
     std::vector<HLEWindow> windows_;
     std::vector<HLEMenu> menus_;
+    std::unordered_map<uint32_t, std::vector<HLEMenu>> savedMenuBars_;
     std::vector<HLEControl> controls_;
     std::vector<HLEDialog> dialogs_;
     std::vector<HLEList> lists_;

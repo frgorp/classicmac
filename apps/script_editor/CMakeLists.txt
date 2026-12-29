@@ -9,7 +9,7 @@ set(CLASSICMAC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
 if(SCRIPTEDITOR_REAL_MACOS)
     if(COMMAND add_application)
-        add_application(script_editor src/script_editor_core.cpp src/script_editor_macos_main.cpp)
+        add_application(script_editor src/script_editor_core.cpp src/script_editor_macos_main.cpp resources/script_editor.r)
     else()
         add_executable(script_editor src/script_editor_core.cpp src/script_editor_macos_main.cpp)
     endif()

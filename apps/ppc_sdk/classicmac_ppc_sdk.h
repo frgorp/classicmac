@@ -127,8 +127,84 @@ enum {
     cm_badUnit  = -21
 };
 
+/* Classic QuickDraw 8-color constants (ForeColor / BackColor) */
+enum {
+    cm_blackColor   = 33,
+    cm_whiteColor   = 30,
+    cm_redColor     = 205,
+    cm_greenColor   = 341,
+    cm_blueColor    = 409,
+    cm_cyanColor    = 273,
+    cm_magentaColor = 137,
+    cm_yellowColor  = 69
+};
+
+/* Event mask & event types (WaitNextEvent) */
+enum {
+    cm_nullEvent   = 0,
+    cm_mouseDown   = 1,
+    cm_keyDown     = 3,
+    cm_everyEvent  = 0xFFFF
+};
+
+typedef struct CMEventRecord {
+    uint16_t what;
+    uint32_t message;
+    uint32_t when;
+    CMPoint  where;
+    uint16_t modifiers;
+} CMEventRecord;
+
+/* Function-pointer dispatch table for freestanding C++ PowerPC GUI apps (TVector/CFM ABI).
+ * A loader or CFM startup shim populates these slots with InterfaceLib function pointers.
+ */
+typedef struct CMToolboxTable {
+    void     (*InitGraf)(void* globalPtr);
+    void     (*InitFonts)(void);
+    void     (*InitWindows)(void);
+    void     (*InitMenus)(void);
+    void     (*TEInit)(void);
+    void     (*InitDialogs)(void* resumeProc);
+    void     (*InitCursor)(void);
+    void*    (*NewCWindow)(void* wStorage, const CMRect* bounds, const uint8_t* title,
+                           uint8_t visible, int16_t procID, void* behind,
+                           uint8_t goAwayFlag, uint32_t refCon);
+    void     (*SetPort)(void* port);
+    void     (*SetRect)(CMRect* r, int16_t left, int16_t top, int16_t right, int16_t bottom);
+    void     (*EraseRect)(const CMRect* r);
+    void     (*ForeColor)(int32_t color);
+    void     (*RGBForeColor)(const CMRGBColor* color);
+    void     (*PaintRect)(const CMRect* r);
+    void     (*PaintOval)(const CMRect* r);
+    void     (*MoveTo)(int16_t h, int16_t v);
+    void     (*DrawString)(const uint8_t* pstr);
+    uint8_t  (*WaitNextEvent)(uint16_t eventMask, CMEventRecord* theEvent, uint32_t sleep, void* mouseRgn);
+    void     (*ExitToShell)(void);
+} CMToolboxTable;
+
 /* Common PowerPC Mac OS 7.5.5 CFM entrypoints (declared for external PPC apps) */
 #if defined(__powerpc__) || defined(__PPC__)
+extern void    InitGraf(void* globalPtr);
+extern void    InitFonts(void);
+extern void    InitWindows(void);
+extern void    InitMenus(void);
+extern void    TEInit(void);
+extern void    InitDialogs(void* resumeProc);
+extern void    InitCursor(void);
+extern void*   NewCWindow(void* wStorage, const CMRect* bounds, const uint8_t* title,
+                          uint8_t visible, int16_t procID, void* behind,
+                          uint8_t goAwayFlag, uint32_t refCon);
+extern void    SetPort(void* port);
+extern void    SetRect(CMRect* r, int16_t left, int16_t top, int16_t right, int16_t bottom);
+extern void    EraseRect(const CMRect* r);
+extern void    ForeColor(int32_t color);
+extern void    RGBForeColor(const CMRGBColor* color);
+extern void    PaintRect(const CMRect* r);
+extern void    PaintOval(const CMRect* r);
+extern void    MoveTo(int16_t h, int16_t v);
+extern void    DrawString(const uint8_t* pstr);
+extern uint8_t WaitNextEvent(uint16_t eventMask, CMEventRecord* theEvent, uint32_t sleep, void* mouseRgn);
+
 extern long    GetScriptManagerVariable(short selector);
 extern short   SetScriptManagerVariable(short selector, long param);
 extern long    GetScriptVariable(short script, short selector);

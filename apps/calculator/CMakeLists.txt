@@ -9,7 +9,7 @@ set(CLASSICMAC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
 if(CALCULATOR_REAL_MACOS)
     if(COMMAND add_application)
-        add_application(calculator src/calculator_core.cpp src/calculator_macos_main.cpp)
+        add_application(calculator src/calculator_core.cpp src/calculator_macos_main.cpp resources/calculator.r)
     else()
         add_executable(calculator src/calculator_core.cpp src/calculator_macos_main.cpp)
     endif()

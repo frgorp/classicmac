@@ -12,6 +12,7 @@
 #include "../apps/movieplayer/src/movieplayer_core.h"
 #include "../apps/script_editor/src/script_editor_core.h"
 #include "../apps/disk_first_aid/src/disk_first_aid_core.h"
+#include "../apps/system_profiler/src/system_profiler_core.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -12566,6 +12567,165 @@ TEST(ToolboxAppsTest, HelpManagerPack14BalloonsLifecycle68kS31) {
     EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(B_IS_UP2)), 0x0000u);
     EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(ERR_REM2))), -853);
     EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(ERR_SHOW_OFF))), -850);
+}
+
+TEST(ToolboxAppsTest, StandaloneSystemProfilerCoreTabsAndReportExportS32) {
+    system_profiler_app::SystemProfilerEngine eng;
+    eng.populateDemoState();
+    EXPECT_EQ(eng.activeTab(), system_profiler_app::ProfilerTab::Overview);
+    EXPECT_GE(eng.overviewRows().size(), 8u);
+    EXPECT_GE(eng.memoryRows().size(), 4u);
+    EXPECT_GE(eng.volumes().size(), 3u);
+    EXPECT_GE(eng.extensions().size(), 8u);
+
+    eng.setOverviewRow("MACHINE", "POWER MAC 8500/120");
+    std::string report = eng.formatTextReport();
+    EXPECT_NE(report.find("POWER MAC 8500/120"), std::string::npos);
+    EXPECT_NE(report.find("[Memory]"), std::string::npos);
+    EXPECT_NE(report.find("[Volumes]"), std::string::npos);
+    EXPECT_NE(report.find("[Extensions]"), std::string::npos);
+
+    std::string txtPath = "/tmp/s32_test_sysprof.txt";
+    ASSERT_TRUE(eng.exportTextReport(txtPath));
+    EXPECT_GT(std::filesystem::file_size(txtPath), 200u);
+    std::filesystem::remove(txtPath);
+
+    EXPECT_TRUE(eng.handleUIClick(200, 56)); // Memory tab
+    EXPECT_EQ(eng.activeTab(), system_profiler_app::ProfilerTab::Memory);
+    EXPECT_TRUE(eng.handleUIClick(350, 56)); // Volumes tab
+    EXPECT_EQ(eng.activeTab(), system_profiler_app::ProfilerTab::Volumes);
+    EXPECT_TRUE(eng.handleUIClick(500, 56)); // Extensions tab
+    EXPECT_EQ(eng.activeTab(), system_profiler_app::ProfilerTab::Extensions);
+    EXPECT_TRUE(eng.handleUIClick(50, 390)); // Copy Report
+    EXPECT_TRUE(eng.lastReportCopied());
+
+    std::string pngPath = "/tmp/s32_test_sysprof.png";
+    ASSERT_TRUE(eng.exportUIScreenshotPNG(pngPath));
+    EXPECT_GT(std::filesystem::file_size(pngPath), 1000u);
+    std::filesystem::remove(pngPath);
+}
+
+TEST(ToolboxAppsTest, Retro68RezResourcesAllSevenStandaloneAppsS32) {
+    namespace fs = std::filesystem;
+    const char* apps[] = {
+        "macpaint", "simpletext", "calculator", "movieplayer",
+        "script_editor", "disk_first_aid", "system_profiler"
+    };
+    const char* sigs[] = {
+        "'CMPt'", "'CSTx'", "'CClc'", "'CMvP'", "'CScE'", "'CDFA'", "'CSyP'"
+    };
+    std::set<std::string> seen;
+    for (size_t i = 0; i < 7; ++i) {
+        fs::path p = fs::path("apps") / apps[i] / "resources" / (std::string(apps[i]) + ".r");
+        if (!fs::exists(p)) {
+            p = fs::path("/usr/local/google/home/ffred/workspace-pub/classicmac") / p;
+        }
+        ASSERT_TRUE(fs::exists(p)) << p.string();
+        std::ifstream ifs(p);
+        std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        EXPECT_NE(txt.find(sigs[i]), std::string::npos) << p.string();
+        EXPECT_NE(txt.find("'SIZE' (-1)"), std::string::npos) << p.string();
+        EXPECT_NE(txt.find("'vers' (1)"), std::string::npos) << p.string();
+        EXPECT_NE(txt.find("'BNDL' (128)"), std::string::npos) << p.string();
+        EXPECT_NE(txt.find("'FREF' (128)"), std::string::npos) << p.string();
+        EXPECT_NE(txt.find("'ICN#' (128"), std::string::npos) << p.string();
+        EXPECT_NE(txt.find("'MBAR' (128)"), std::string::npos) << p.string();
+        EXPECT_NE(txt.find("'MENU' (128"), std::string::npos) << p.string();
+        EXPECT_TRUE(seen.insert(sigs[i]).second) << "Duplicate signature " << sigs[i];
+    }
+}
+
+TEST(ToolboxAppsTest, MenuBarGetSetAndGetNewMBarSnapshot68kS32) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t MBAR_H      = -200;
+    constexpr int16_t SAVED_H     = -204;
+    constexpr int16_t MH_CLEARED  = -208;
+    constexpr int16_t MH_RESTORED = -212;
+    constexpr int16_t ITEM_CNT    = -216;
+    constexpr int16_t LAST_OFF    = -218;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+    a.trap(0xA930); // _InitMenus
+
+    // GetNewMBar(128) -> MBAR_H
+    a.clrL_to_sp(); a.moveW_imm_to_sp(128); a.trap(0xA9C0);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, MBAR_H);
+
+    // GetMenuBar() -> SAVED_H
+    a.clrL_to_sp(); a.trap(0xA93B);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, SAVED_H);
+
+    // ClearMenuBar(), GetMHandle(128) -> MH_CLEARED (expect 0)
+    a.trap(0xA934);
+    a.clrL_to_sp(); a.moveW_imm_to_sp(128); a.trap(0xA949);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, MH_CLEARED);
+
+    // SetMenuBar(SAVED_H), GetMHandle(128) -> MH_RESTORED (expect nonzero), CountMItems -> ITEM_CNT
+    a.moveL_a5_to_sp(SAVED_H); a.trap(0xA93C);
+    a.clrL_to_sp(); a.moveW_imm_to_sp(128); a.trap(0xA949);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, MH_RESTORED);
+
+    a.clrW_to_sp(); a.moveL_a5_to_sp(MH_RESTORED); a.trap(0xA950);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ITEM_CNT);
+
+    // Deref **SAVED_H -> lastMenuOff (2 * 6 = 12)
+    a.moveL_a5_a(SAVED_H, 0);
+    a.emit16(0x2050); // MOVEA.L (A0), A0
+    a.emit16(0x3B50); a.emit16(static_cast<uint16_t>(LAST_OFF)); // MOVE.W (A0), LAST_OFF(A5)
+
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    // Add MBAR 128 referencing menus 128 and 129
+    std::vector<uint8_t> mbar = {0x00, 0x02, 0x00, 0x80, 0x00, 0x81};
+    rf.addResource(fourCC("MBAR"), 128, mbar);
+    auto makeMenu = [](int16_t id, const std::string& title, const std::vector<std::string>& items) {
+        std::vector<uint8_t> d(14, 0);
+        d[0] = static_cast<uint8_t>((id >> 8) & 0xFF);
+        d[1] = static_cast<uint8_t>(id & 0xFF);
+        d[10] = 0xFF; d[11] = 0xFF; d[12] = 0xFF; d[13] = 0xFF;
+        d.push_back(static_cast<uint8_t>(title.size()));
+        d.insert(d.end(), title.begin(), title.end());
+        for (const auto& it : items) {
+            d.push_back(static_cast<uint8_t>(it.size()));
+            d.insert(d.end(), it.begin(), it.end());
+            d.push_back(0); d.push_back(0); d.push_back(0); d.push_back(0);
+        }
+        d.push_back(0);
+        return d;
+    };
+    rf.addResource(fourCC("MENU"), 128, makeMenu(128, "File", {"Open", "Quit"}));
+    rf.addResource(fourCC("MENU"), 129, makeMenu(129, "Edit", {"Copy"}));
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("MBarS32Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    EXPECT_NE(mem.read32(a5 + static_cast<uint32_t>(MBAR_H)), 0u);
+    EXPECT_NE(mem.read32(a5 + static_cast<uint32_t>(SAVED_H)), 0u);
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(MH_CLEARED)), 0u);
+    EXPECT_NE(mem.read32(a5 + static_cast<uint32_t>(MH_RESTORED)), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(ITEM_CNT))), 2);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(LAST_OFF))), 12);
+}
+
+TEST(ToolboxAppsTest, TrapNameAuditCoverageForMR68kTrapsS32) {
+    EXPECT_STREQ(Toolbox::trapName(0xAA1E), "_GetCIcon");
+    EXPECT_STREQ(Toolbox::trapName(0xA93B), "_GetMenuBar");
+    EXPECT_STREQ(Toolbox::trapName(0xA93C), "_SetMenuBar");
+    EXPECT_STREQ(Toolbox::trapName(0xA9C0), "_GetNewMBar");
+    for (uint16_t op = 0xAE71; op <= 0xAE7F; ++op) {
+        std::string nm = Toolbox::trapName(op);
+        EXPECT_NE(nm, "_UnknownTrap") << "trap 0x" << std::hex << op;
+    }
 }
 
 } // namespace

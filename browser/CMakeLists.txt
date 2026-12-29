@@ -126,6 +126,9 @@ add_library(macweb_core STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/mac_toolbox_ui.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/ui_widget_adapter.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/http_client.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/web_svg_math.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/web_crypto.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/web_css_preprocess.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/web_engine.cpp"
 )
 target_include_directories(macweb_core PUBLIC

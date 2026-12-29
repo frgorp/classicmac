@@ -14,7 +14,9 @@
 
 namespace mac {
 
+#ifdef CLASSICMAC_WITH_PPC_DEMOS
 bool launchModularPPCDemo(PPCToolbox& tb, const std::string& demoId, std::string& errorMsg);
+#endif
 
 namespace {
 
@@ -520,10 +522,16 @@ bool PPCToolbox::launchPEF(const std::string& appName,
 }
 
 bool PPCToolbox::launchDemo(const std::string& name, std::string& errorMsg) {
+#ifdef CLASSICMAC_WITH_PPC_DEMOS
     centerDemoWindows_ = true;
     bool ok = launchModularPPCDemo(*this, name, errorMsg);
     if (!ok) centerDemoWindows_ = false;
     return ok;
+#else
+    (void)name;
+    errorMsg = "Built without optional PowerPC demo apps (-DCLASSICMAC_WITH_PPC_DEMOS=OFF)";
+    return false;
+#endif
 }
 
 void PPCToolbox::restoreDesktopStateOnExit() {

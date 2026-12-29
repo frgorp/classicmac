@@ -9,7 +9,7 @@ set(CLASSICMAC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
 if(MACPAINT_REAL_MACOS)
     if(COMMAND add_application)
-        add_application(macpaint src/macpaint_core.cpp src/macpaint_macos_main.cpp)
+        add_application(macpaint src/macpaint_core.cpp src/macpaint_macos_main.cpp resources/macpaint.r)
     else()
         add_executable(macpaint src/macpaint_core.cpp src/macpaint_macos_main.cpp)
     endif()

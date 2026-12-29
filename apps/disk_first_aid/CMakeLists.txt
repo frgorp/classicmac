@@ -9,7 +9,7 @@ set(CLASSICMAC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
 if(DISKFIRSTAID_REAL_MACOS)
     if(COMMAND add_application)
-        add_application(disk_first_aid src/disk_first_aid_core.cpp src/disk_first_aid_macos_main.cpp)
+        add_application(disk_first_aid src/disk_first_aid_core.cpp src/disk_first_aid_macos_main.cpp resources/disk_first_aid.r)
     else()
         add_executable(disk_first_aid src/disk_first_aid_core.cpp src/disk_first_aid_macos_main.cpp)
     endif()

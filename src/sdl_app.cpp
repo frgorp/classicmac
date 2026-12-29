@@ -738,6 +738,10 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     desktop_.setGuestAccessEnabled(cfg.guestAccessEnabled);
     desktop_.setExtraUsers(cfg.extraUsers);
     // [desktop] Classic Mac wallpapers & scaling mode
+    if (char* basePath = SDL_GetBasePath()) {
+        desktop_.setWallpapersDir(std::string(basePath) + "wallpapers");
+        SDL_free(basePath);
+    }
     if (!cfg.wallpaper.empty()) desktop_.setWallpaper(cfg.wallpaper);
     if (!cfg.wallpaperMode.empty()) desktop_.setWallpaperMode(cfg.wallpaperMode);
     desktop_.reset(opts_.fastBoot);

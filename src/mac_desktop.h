@@ -928,6 +928,11 @@ public:
     int desktopPatternsTab() const { return patternsTab_; }
     void setDesktopPatternsTab(int tab);
     int wallpaperBrowserIndex() const { return wallpaperBrowserIdx_; }
+    void setWallpapersDir(const std::string& dir);
+    const std::string& wallpapersDir() const { return wallpapersDir_; }
+    void refreshDiscoveredWallpapers();
+    const std::vector<std::string>& discoveredWallpaperPaths() const { return discoveredWallpaperPaths_; }
+    const std::vector<std::string>& discoveredWallpaperNames() const { return discoveredWallpaperNames_; }
 
     // Mac OS 7.5.5 General Controls Folder Protection & Preferences
     bool protectSystemFolder() const { return protectSystemFolder_; }
@@ -1529,6 +1534,11 @@ private:
     int customWallpaperW_ = 0;
     int customWallpaperH_ = 0;
     std::string customWallpaperPath_;
+    std::string wallpapersDir_;
+    std::vector<std::string> discoveredWallpaperPaths_;
+    std::vector<std::string> discoveredWallpaperNames_;
+    bool wallpapersScanned_ = false;
+    int wallpaperListScroll_ = 0;
     bool appDisplaySaved_ = false;
     int savedAppDisplayW_ = 512;
     int savedAppDisplayH_ = 342;
@@ -2116,5 +2126,63 @@ private:
     int hitTestFinderItem(const DeskWindow& w, int lx, int ly) const;
     void showToast(const std::string& msg);
 };
+
+// Internal shared helpers across mac_desktop.cpp, desktop_wallpapers.cpp,
+// desktop_control_panels.cpp, and desktop_accessories.cpp.
+namespace desk_internal {
+
+struct Icon32 {
+    uint8_t img[128];
+    uint8_t mask[128];
+};
+
+const Icon32& iconHappyMac();
+const Icon32& iconHardDisk();
+const Icon32& iconFloppy();
+const Icon32& iconTrash();
+const Icon32& iconAppDiamond();
+const Icon32& iconPaintApp();
+const Icon32& icon68kChip();
+const Icon32& iconDocument();
+const Icon32& iconFolder();
+const Icon32& iconTrashFull();
+const Icon32& iconTextClipping();
+
+const char* const* colorArtHappyMac();
+const char* const* colorArtHardDisk();
+const char* const* colorArtFloppy();
+const char* const* colorArtTrash();
+const char* const* colorArtPaintApp();
+const char* const* colorArt68kChip();
+const char* const* colorArtAppDiamond();
+const char* const* colorArtDocument();
+const char* const* colorArtFolder();
+const char* const* colorArtTrashFull();
+const char* const* colorArtTextClipping();
+
+std::string toLowerCopy(const std::string& s);
+std::string formatWithCommas(uint64_t v);
+std::string formatSizeK(uint32_t bytes, bool isFolder, bool calcFolderSizes = false);
+extern const int kPaintPalette16[16];
+int finderModDays(const std::string& name);
+std::string finderModDateString(const std::string& name);
+void desktopPatternColors(int idx, RGBColor& fg, RGBColor& bg);
+
+struct DeskPatternPreset {
+    const char* name;
+    uint8_t rows[8][8];
+    RGBColor pal[4];
+};
+const DeskPatternPreset& deskPatternPresetAt(int idx);
+void fillDeskPatternPreset(QuickDraw& qd, const MacRect& r, const DeskPatternPreset& p);
+
+extern const RGBColor kLabelSwatchPalette[8];
+extern std::array<std::string, 7> gLiveLabelNames;
+extern std::array<uint8_t, 7> gLiveLabelColors;
+void drawTintedColorIcon32(QuickDraw& qd, const char* const* art, const Icon32& mono,
+                           int x, int y, bool selected, uint8_t labelIdx);
+void selectWordAtPos(const std::string& doc, size_t pos, size_t& outStart, size_t& outEnd);
+
+} // namespace desk_internal
 
 } // namespace mac

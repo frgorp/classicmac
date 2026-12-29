@@ -22,6 +22,8 @@ BUILD_SCRIPT_LINUX     ?= build-script-editor-linux
 BUILD_SCRIPT_WIN64     ?= build-script-editor-win64
 BUILD_DFA_LINUX        ?= build-disk-first-aid-linux
 BUILD_DFA_WIN64        ?= build-disk-first-aid-win64
+BUILD_PROF_LINUX       ?= build-system-profiler-linux
+BUILD_PROF_WIN64       ?= build-system-profiler-win64
 MACWEB_PROXY_URL   ?= http://127.0.0.1:8080
 MACWEB_MODE        ?= STANDALONE
 MACWEB_WIDGETS     ?= TOOLBOX_EMU
@@ -31,7 +33,8 @@ JOBS               ?= $(shell nproc 2>/dev/null || echo 4)
         macweb-m68k-linux macweb-ppc-linux macpaint-linux macpaint-win64 \
         simpletext-linux simpletext-win64 calculator-linux calculator-win64 \
         movieplayer-linux movieplayer-win64 script-editor-linux script-editor-win64 \
-        disk-first-aid-linux disk-first-aid-win64 apps test check-all clean
+        disk-first-aid-linux disk-first-aid-win64 system-profiler-linux system-profiler-win64 \
+        apps test check-all clean
 
 all: linux win64
 
@@ -164,9 +167,21 @@ disk-first-aid-win64:
 	$(CMAKE) --build $(BUILD_DFA_WIN64) -j$(JOBS)
 	@ls -lh $(BUILD_DFA_WIN64)/disk_first_aid.exe
 
+system-profiler-linux:
+	$(CMAKE) -S apps/system_profiler -B $(BUILD_PROF_LINUX) -DCMAKE_BUILD_TYPE=Release
+	$(CMAKE) --build $(BUILD_PROF_LINUX) -j$(JOBS)
+	@ls -lh $(BUILD_PROF_LINUX)/system_profiler
+
+system-profiler-win64:
+	$(CMAKE) -S apps/system_profiler -B $(BUILD_PROF_WIN64) -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
+	$(CMAKE) --build $(BUILD_PROF_WIN64) -j$(JOBS)
+	@ls -lh $(BUILD_PROF_WIN64)/system_profiler.exe
+
 apps: macpaint-linux macpaint-win64 simpletext-linux simpletext-win64 \
       calculator-linux calculator-win64 movieplayer-linux movieplayer-win64 \
-      script-editor-linux script-editor-win64 disk-first-aid-linux disk-first-aid-win64
+      script-editor-linux script-editor-win64 disk-first-aid-linux disk-first-aid-win64 \
+      system-profiler-linux system-profiler-win64
 
 test: linux
 	$(CTEST) --test-dir $(BUILD_LINUX) --output-on-failure
@@ -179,4 +194,5 @@ clean:
 		$(BUILD_MACWEB_WIN64) $(BUILD_MACWEB_PPC) $(BUILD_MACWEB_M68K) $(BUILD_MACWEB_PPCL) \
 		$(BUILD_MACPAINT_LINUX) $(BUILD_MACPAINT_WIN64) $(BUILD_SIMPLETEXT_LINUX) $(BUILD_SIMPLETEXT_WIN64) \
 		$(BUILD_CALC_LINUX) $(BUILD_CALC_WIN64) $(BUILD_MOVIE_LINUX) $(BUILD_MOVIE_WIN64) \
-		$(BUILD_SCRIPT_LINUX) $(BUILD_SCRIPT_WIN64) $(BUILD_DFA_LINUX) $(BUILD_DFA_WIN64) build
+		$(BUILD_SCRIPT_LINUX) $(BUILD_SCRIPT_WIN64) $(BUILD_DFA_LINUX) $(BUILD_DFA_WIN64) \
+		$(BUILD_PROF_LINUX) $(BUILD_PROF_WIN64) build

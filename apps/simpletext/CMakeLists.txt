@@ -9,7 +9,7 @@ set(CLASSICMAC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
 if(SIMPLETEXT_REAL_MACOS)
     if(COMMAND add_application)
-        add_application(simpletext src/simpletext_core.cpp src/simpletext_macos_main.cpp)
+        add_application(simpletext src/simpletext_core.cpp src/simpletext_macos_main.cpp resources/simpletext.r)
     else()
         add_executable(simpletext src/simpletext_core.cpp src/simpletext_macos_main.cpp)
     endif()
