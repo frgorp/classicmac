@@ -300,6 +300,8 @@ ClassicMac unpacks `.sit` (StuffIt 1.5–5.0, including LZ/Huffman/Arsenic), `.h
 | **Speedometer 4.02** | **PowerPC** & **68020** (Fat Binary) | Full Power Mac 8100/80 emulation; all 4 benchmark suites pass (**6.73 billion** live PPC instructions: CPU `24.6×`, Graphics `12.1×`, Math `2,674×`, 8-bit Color QD `30.7×` Quadra 605) + System Comparison bar charts | **`<0.001 ms/f`** idle / **406–466 MIPS** peak |
 | **Shufflepuck Café 1.0** (Brøderbund) | Motorola 68000 | Self-decrypting `CODE 4` loader, animated rain spaceport intro, crisp B&W Aliens Café Bar opponent select, live 3D air-hockey rallies, and live Classic `.Sound` (`ioRefNum = -4`) ambience & SFX | **`0.051 ms/f`** (~157 MIPS) |
 | **MacPaint 2.0** (Claris) | Motorola 68000 | Splash screen, `"“Untitled-1” at 100%"` MacRoman window, interactive 68k custom `MDEF` tear-off **Tools** & **Patterns** floating palettes (`WDEF #34`), and live canvas drawing | **`0.002 ms/f`** idle |
+| **Glider PRO** (John Calhoun, 1994) | Motorola 68020 (`--arch 68k`) | StuffIt 5 extraction (`3.45 MB` rsrc), 256-color sunset title → `Welcome to Slumberland!` → live flying paper airplane gameplay with vents, wind chimes, doors & parallax | **`14.9M` insns** live |
+| **SimCity 1.11** (Maxis, 1989) | Motorola 68000 (`--mono --classic-res`) | HFS 800 KB auto-launch, all 8 scenarios (`San Francisco 1906` .. `Rio 2047`), live procedural terrain generator (`Generate New Terrain` / `Use This Map`) | **`9.05M` insns** live |
 
 ---
 
@@ -365,7 +367,7 @@ Dependencies (`SDL2`, `Dear ImGui`, `GoogleTest`, `litehtml`, `QuickJS-ng`) are 
 
 ```bash
 make linux             # -> build-linux/classicmac (Linux x64)
-make test              # -> builds & runs all 659 GoogleTest unit & emulator tests
+make test              # -> builds & runs all 665 GoogleTest unit & emulator tests
 make win64             # -> build-win64/classicmac.exe (static MinGW-w64 x64 binary)
 make macweb-linux      # -> build-macweb-linux/macweb (Standalone TLS browser)
 make macweb-proxy      # -> build-macweb-proxy/macweb (Companion proxy browser)

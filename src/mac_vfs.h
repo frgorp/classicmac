@@ -276,7 +276,7 @@ private:
     uint32_t nodeResForkLength(const VfsNode& node) const;
 
     // HFS ParamBlock sub-handlers
-    int16_t handleHFSDispatch(M68kCPU& cpu, Memory& mem);
+    int16_t handleHFSDispatch(M68kCPU& cpu, Memory& mem, bool isHFS = true);
     int16_t pbOpenWD(uint32_t pb, Memory& mem);
     int16_t pbCloseWD(uint32_t pb, Memory& mem);
     int16_t pbGetWDInfo(uint32_t pb, Memory& mem);

@@ -797,7 +797,8 @@ int16_t MacVFS::resolveParentAndName(int16_t vRefNum, int32_t dirID, const std::
             outLeafName = volumeName_;
             return noErr;
         }
-        if (!findNodeById(baseDir)) return dirNFErr;
+        const VfsNode* baseNode = findNodeById(baseDir);
+        if (!baseNode || !baseNode->isDir) return dirNFErr;
         outParentDirId = baseDir;
         outLeafName = p;
         return noErr;
@@ -2780,7 +2781,7 @@ int16_t MacVFS::pbSetVol(uint32_t pb, bool isHFS, Memory& mem) {
     return noErr;
 }
 
-int16_t MacVFS::handleHFSDispatch(M68kCPU& cpu, Memory& mem) {
+int16_t MacVFS::handleHFSDispatch(M68kCPU& cpu, Memory& mem, bool isHFS) {
     uint32_t pb = cpu.a[0] & 0x00FFFFFFu;
     if (!pb) return paramErr;
     uint16_t sel = static_cast<uint16_t>(cpu.d[0] & 0xFFFFu);
@@ -2795,7 +2796,7 @@ int16_t MacVFS::handleHFSDispatch(M68kCPU& cpu, Memory& mem) {
         case 0x0009: return pbGetCatInfo(pb, mem);
         case 0x000A: return pbSetCatInfo(pb, mem);
         case 0x000B: return noErr; // PBSetVolInfo
-        case 0x001A: return pbOpenFork(pb, true, false, mem); // PBHOpenDF
+        case 0x001A: return pbOpenFork(pb, isHFS, false, mem); // PBOpenDF (0xA060) vs PBHOpenDF (0xA260)
         case 0x0018: return pbCatSearch(pb, mem);             // PBCatSearch
         case 0x001B: return pbMakeFSSpec(pb, mem);            // FSMakeFSSpec
         case 0x0030: return pbGetVolParms(pb, mem);           // PBHGetVolParms
@@ -2960,7 +2961,7 @@ bool MacVFS::handleOSTrap(uint16_t op, M68kCPU& cpu, Memory& mem) {
             return finish(err);
         }
         case 0xA060: // _HFSDispatch / _FSDispatch
-            return finish(handleHFSDispatch(cpu, mem));
+            return finish(handleHFSDispatch(cpu, mem, isHFS));
         default:
             return false;
     }

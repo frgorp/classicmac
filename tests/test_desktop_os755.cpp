@@ -8159,5 +8159,77 @@ TEST_F(DesktopOS755Fixture, SingleAppModeCleanExitCallbackOn68kAndPPC) {
     EXPECT_EQ(exitCalls, 3);
 }
 
+TEST_F(DesktopOS755Fixture, MacVFSOpenDFNonHFSReusedParamBlockAfterGetFInfo) {
+    // Regression test discovered running Prince of Persia (Macintosh):
+    // Calling _GetFileInfo (0xA00C) populates ioFlNum at pb+48, which overlaps
+    // ioDirID in HParamBlockRec. Reusing that same ParamBlockRec for non-HFS
+    // _OpenDF (0xA060, d0=0x001A) MUST ignore pb+48 instead of failing -120 (dirNFErr),
+    // while HFS _HOpenDF (0xA260, d0=0x001A) MUST still honor ioDirID at pb+48!
+    MountedVolume vol;
+    vol.name = "TestVol";
+    vol.format = "HFS";
+    MacFileRecord rec;
+    rec.name = "SubFolder/DataFile";
+    rec.fileType = fourCC("DATA");
+    rec.creator = fourCC("TEST");
+    rec.dataFork = {'O', 'K', '!', '7'};
+    vol.files.push_back(rec);
+
+    auto& vfs = tb.vfs();
+    vfs.mountVolume(vol, MacVFS::APP_DIR_ID);
+
+    int16_t wd = 0;
+    int32_t subDirID = 0;
+    ASSERT_EQ(vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::APP_DIR_ID, ":SubFolder")->isDir, true);
+    subDirID = vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::APP_DIR_ID, ":SubFolder")->id;
+    ASSERT_EQ(vfs.openWD(MacVFS::DEFAULT_VREFNUM, subDirID, fourCC("TEST"), wd), MacVFS::noErr);
+
+    const uint32_t pb = mem.newPtr(128, true);
+    const uint32_t nameAddr = mem.newPtr(64, true);
+    ASSERT_NE(pb, 0u);
+    ASSERT_NE(nameAddr, 0u);
+    mem.writePString(nameAddr, "DataFile", 31);
+    mem.write32(pb + 18, nameAddr);
+    mem.write16(pb + 22, static_cast<uint16_t>(wd));
+    mem.write8(pb + 27, 1); // fsRdPerm
+
+    // 1. _GetFileInfo (0xA00C) populates ioFlNum (file CNID) at pb+48
+    cpu.a[0] = pb;
+    cpu.d[0] = 0;
+    ASSERT_TRUE(vfs.handleOSTrap(0xA00Cu, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(pb + 16)), MacVFS::noErr);
+    uint32_t fileCnid = mem.read32(pb + 48);
+    EXPECT_NE(fileCnid, 0u);
+    EXPECT_NE(static_cast<int32_t>(fileCnid), subDirID);
+
+    // 2. Non-HFS _OpenDF (0xA060, d0=0x001A) reusing pb MUST ignore pb+48 and succeed!
+    cpu.a[0] = pb;
+    cpu.d[0] = 0x001Au;
+    ASSERT_TRUE(vfs.handleOSTrap(0xA060u, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(pb + 16)), MacVFS::noErr);
+    int16_t refNum = static_cast<int16_t>(mem.read16(pb + 24));
+    EXPECT_GT(refNum, 0);
+    EXPECT_EQ(vfs.closeFork(refNum), MacVFS::noErr);
+
+    // 3. HFS _HOpenDF (0xA260, d0=0x001A) with the file CNID still in pb+48 MUST return dirNFErr (-120)!
+    cpu.a[0] = pb;
+    cpu.d[0] = 0x001Au;
+    ASSERT_TRUE(vfs.handleOSTrap(0xA260u, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(pb + 16)), MacVFS::dirNFErr);
+
+    // 4. HFS _HOpenDF (0xA260, d0=0x001A) with the real directory ID MUST succeed!
+    mem.write32(pb + 48, static_cast<uint32_t>(subDirID));
+    cpu.a[0] = pb;
+    cpu.d[0] = 0x001Au;
+    ASSERT_TRUE(vfs.handleOSTrap(0xA260u, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(pb + 16)), MacVFS::noErr);
+    refNum = static_cast<int16_t>(mem.read16(pb + 24));
+    EXPECT_GT(refNum, 0);
+    EXPECT_EQ(vfs.closeFork(refNum), MacVFS::noErr);
+
+    mem.disposePtr(pb);
+    mem.disposePtr(nameAddr);
+}
+
 } // namespace
 } // namespace mac
