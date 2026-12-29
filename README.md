@@ -295,7 +295,7 @@ Just build and run `./classicmac` (Linux) or `classicmac.exe` (Windows x64) to b
 
 ## Verified Real Classic Macintosh Software Compatibility
 
-ClassicMac unpacks `.sit` (StuffIt 1.5–5.0, including LZ/Huffman/Arsenic), `.hqx` (BinHex 4.0), `.bin` (MacBinary I–III), `.dsk`/`.img` (HFS, MFS, Disk Copy 4.2), and `.rsrc` directly and runs real commercial and shareware Classic Mac applications:
+ClassicMac unpacks `.sit` (StuffIt 1.5–5.0, including LZ/Huffman/Arsenic), `.hqx` (BinHex 4.0), `.bin` (MacBinary I–III), `.dsk`/`.img`/`.moof` (HFS, MFS, Disk Copy 4.2, Disk Copy 6.x NDIF `bcem`+ADC, Applesauce `.moof` GCR), and `.rsrc` directly and runs real commercial and shareware Classic Mac applications:
 
 | Application | Architecture | Verified Gameplay & Subsystem Coverage | Avg Frame Time (`60 FPS` = `16.67 ms`) |
 | :--- | :--- | :--- | ---: |

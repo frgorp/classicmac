@@ -769,21 +769,18 @@ int16_t MacVFS::resolveParentAndName(int16_t vRefNum, int32_t dirID, const std::
                                      int32_t& outParentDirId, std::string& outLeafName) const {
     int16_t realVol = DEFAULT_VREFNUM;
     int32_t baseDir = ROOT_DIR_ID;
-    // Strip trailing colons (directory syntax like ":Levels:" or "Macintosh HD:Preferences:")
+    bool wdOk = resolveWD(vRefNum, realVol, baseDir);
+    if (wdOk && dirID > 0) baseDir = dirID;
+
+    // Strip trailing colons (directory syntax like ":Levels:", "Demo Data:", or "Macintosh HD:Preferences:")
     std::string p = macPath;
     while (p.size() > 1 && p.back() == ':') p.pop_back();
 
     bool hasColon = (p.find(':') != std::string::npos);
-    bool isFullPath = hasColon && !p.empty() && p[0] != ':';
-
-    if (!isFullPath) {
-        if (!resolveWD(vRefNum, realVol, baseDir)) {
-            return nsvErr;
-        }
-        if (dirID > 0) baseDir = dirID;
-    }
+    bool startsWithColon = !p.empty() && p[0] == ':';
 
     if (macPath.empty()) {
+        if (!wdOk) return nsvErr;
         const VfsNode* n = findNodeById(baseDir);
         if (!n) return dirNFErr;
         outParentDirId = n->parentId;
@@ -792,6 +789,7 @@ int16_t MacVFS::resolveParentAndName(int16_t vRefNum, int32_t dirID, const std::
     }
 
     if (!hasColon) {
+        if (!wdOk) return nsvErr;
         if (!macPath.empty() && macPath.back() == ':' && macNameEq(p, volumeName_)) {
             outParentDirId = 1;
             outLeafName = volumeName_;
@@ -807,24 +805,29 @@ int16_t MacVFS::resolveParentAndName(int16_t vRefNum, int32_t dirID, const std::
     int32_t curDir = baseDir;
     size_t pos = 0;
 
-    if (isFullPath) {
-        // Full path: "VolumeName:Dir1:Dir2:Leaf"
+    if (!startsWithColon) {
         size_t firstColon = p.find(':');
-        if (firstColon == std::string::npos) {
-            outParentDirId = 1;
-            outLeafName = p;
-            return noErr;
-        }
-        // Start from root directory of virtual volume
-        curDir = ROOT_DIR_ID;
-        pos = firstColon + 1;
-        if (pos >= p.size()) {
-            outParentDirId = 1;
-            outLeafName = volumeName_;
-            return noErr;
+        std::string firstComp = p.substr(0, firstColon);
+        if (macNameEq(firstComp, volumeName_)) {
+            // Full volume pathname: "Macintosh HD:Dir1:Dir2:Leaf"
+            curDir = ROOT_DIR_ID;
+            pos = firstColon + 1;
+            if (pos >= p.size()) {
+                outParentDirId = 1;
+                outLeafName = volumeName_;
+                return noErr;
+            }
+        } else {
+            // Relative colon pathname without leading ':' (e.g. "sub:file" or "Demo Data:Levels:1")
+            if (!wdOk) return nsvErr;
+            const VfsNode* baseNode = findNodeById(baseDir);
+            if (!baseNode || !baseNode->isDir) return dirNFErr;
+            curDir = baseDir;
+            pos = 0;
         }
     } else {
         // Relative path starting with ':' (extra colons ascend to parent)
+        if (!wdOk) return nsvErr;
         pos = 1;
         while (pos < p.size() && p[pos] == ':') {
             const VfsNode* cn = findNodeById(curDir);
@@ -2800,7 +2803,7 @@ int16_t MacVFS::pbSetVol(uint32_t pb, bool isHFS, Memory& mem) {
 }
 
 int16_t MacVFS::handleHFSDispatch(M68kCPU& cpu, Memory& mem, bool isHFS) {
-    uint32_t pb = cpu.a[0] & 0x00FFFFFFu;
+    uint32_t pb = mem.maskAddr(cpu.a[0]);
     if (!pb) return paramErr;
     uint16_t sel = static_cast<uint16_t>(cpu.d[0] & 0xFFFFu);
 
@@ -2833,7 +2836,7 @@ bool MacVFS::handleOSTrap(uint16_t op, M68kCPU& cpu, Memory& mem) {
     // Strip async bit (0x0400); check HFS bit (0x0200)
     bool isHFS = (op & 0x0200u) != 0;
     uint16_t base = op & 0xF9FFu; // Clears bits 9 (HFS) and 10 (async)
-    uint32_t pb = cpu.a[0] & 0x00FFFFFFu;
+    uint32_t pb = mem.maskAddr(cpu.a[0]);
 
     auto finish = [&](int16_t err) -> bool {
         if (pb) mem.write16(pb + 16, static_cast<uint16_t>(err)); // ioResult
@@ -3001,7 +3004,7 @@ bool MacVFS::handleResourceTrap(uint16_t op, M68kCPU& cpu, Memory& mem, bool& re
             return true;
         }
         case 0xA997: { // _OpenResFile(fileName: Str255) -> int16
-            uint32_t namePtr = cpu.pop32() & 0x00FFFFFFu;
+            uint32_t namePtr = mem.maskAddr(cpu.pop32());
             std::string path = namePtr ? mem.readPString(namePtr) : "";
             int16_t ref = openResFile(path, &mem);
             mem.write16(cpu.a[7], static_cast<uint16_t>(ref));
@@ -3010,7 +3013,7 @@ bool MacVFS::handleResourceTrap(uint16_t op, M68kCPU& cpu, Memory& mem, bool& re
         case 0xA9C4: { // _OpenRFPerm(fileName: Str255, vRefNum: int16, perm: SignedByte) -> int16
             uint16_t permWord = cpu.pop16();
             int16_t vRefNum   = static_cast<int16_t>(cpu.pop16());
-            uint32_t namePtr  = cpu.pop32() & 0x00FFFFFFu;
+            uint32_t namePtr  = mem.maskAddr(cpu.pop32());
             int8_t perm = static_cast<int8_t>((permWord >> 8) ? (permWord >> 8) : (permWord & 0xFF));
             std::string path = namePtr ? mem.readPString(namePtr) : "";
             int16_t ref = openRFPerm(path, vRefNum, perm, &mem);
@@ -3019,7 +3022,7 @@ bool MacVFS::handleResourceTrap(uint16_t op, M68kCPU& cpu, Memory& mem, bool& re
         }
         case 0xA81A: { // _HOpenResFile(vRefNum: int16, dirID: int32, fileName: Str255, perm: SignedByte) -> int16
             uint16_t permWord = cpu.pop16();
-            uint32_t namePtr  = cpu.pop32() & 0x00FFFFFFu;
+            uint32_t namePtr  = mem.maskAddr(cpu.pop32());
             int32_t dirID     = static_cast<int32_t>(cpu.pop32());
             int16_t vRefNum   = static_cast<int16_t>(cpu.pop16());
             int8_t perm = static_cast<int8_t>((permWord >> 8) ? (permWord >> 8) : (permWord & 0xFF));
@@ -3029,12 +3032,12 @@ bool MacVFS::handleResourceTrap(uint16_t op, M68kCPU& cpu, Memory& mem, bool& re
             return true;
         }
         case 0xA9B1: { // _CreateResFile(fileName: Str255)
-            uint32_t namePtr = cpu.pop32() & 0x00FFFFFFu;
+            uint32_t namePtr = mem.maskAddr(cpu.pop32());
             createResFile(namePtr ? mem.readPString(namePtr) : "", &mem);
             return true;
         }
         case 0xA81B: { // _HCreateResFile(vRefNum: int16, dirID: int32, fileName: Str255)
-            uint32_t namePtr = cpu.pop32() & 0x00FFFFFFu;
+            uint32_t namePtr = mem.maskAddr(cpu.pop32());
             int32_t dirID    = static_cast<int32_t>(cpu.pop32());
             int16_t vRefNum  = static_cast<int16_t>(cpu.pop16());
             hCreateResFile(vRefNum, dirID, namePtr ? mem.readPString(namePtr) : "", &mem);
@@ -3087,7 +3090,7 @@ bool MacVFS::handleResourceTrap(uint16_t op, M68kCPU& cpu, Memory& mem, bool& re
         case 0xA99F: // _GetIndType(VAR theType, index)
         case 0xA80F: { // _Get1IndType(VAR theType, index)
             int16_t idx = static_cast<int16_t>(cpu.pop16());
-            uint32_t typePtr = cpu.pop32() & 0x00FFFFFFu;
+            uint32_t typePtr = mem.maskAddr(cpu.pop32());
             uint32_t t = getIndType(idx, op == 0xA80F);
             if (typePtr) mem.write32(typePtr, t);
             setResErr(t ? noErr : resNotFound, &mem);
@@ -3103,7 +3106,7 @@ bool MacVFS::handleResourceTrap(uint16_t op, M68kCPU& cpu, Memory& mem, bool& re
         }
         case 0xA9A1: // _GetNamedResource(theType, name) -> Handle
         case 0xA820: { // _Get1NamedResource(theType, name) -> Handle
-            uint32_t namePtr = cpu.pop32() & 0x00FFFFFFu;
+            uint32_t namePtr = mem.maskAddr(cpu.pop32());
             uint32_t type = cpu.pop32();
             std::string name = namePtr ? mem.readPString(namePtr) : "";
             uint32_t h = loadNamedResourceHandle(mem, type, name, op == 0xA820, resLoadEnabled);
@@ -3151,9 +3154,9 @@ bool MacVFS::handleResourceTrap(uint16_t op, M68kCPU& cpu, Memory& mem, bool& re
             return true;
         }
         case 0xA9A8: { // _GetResInfo(theResource, VAR theID, VAR theType, VAR name)
-            uint32_t namePtr = cpu.pop32() & 0x00FFFFFFu;
-            uint32_t typePtr = cpu.pop32() & 0x00FFFFFFu;
-            uint32_t idPtr   = cpu.pop32() & 0x00FFFFFFu;
+            uint32_t namePtr = mem.maskAddr(cpu.pop32());
+            uint32_t typePtr = mem.maskAddr(cpu.pop32());
+            uint32_t idPtr   = mem.maskAddr(cpu.pop32());
             uint32_t h       = cpu.pop32();
             int16_t id = 0;
             uint32_t type = 0;
@@ -3166,7 +3169,7 @@ bool MacVFS::handleResourceTrap(uint16_t op, M68kCPU& cpu, Memory& mem, bool& re
             return true;
         }
         case 0xA9A9: { // _SetResInfo(theResource, theID, name)
-            uint32_t namePtr = cpu.pop32() & 0x00FFFFFFu;
+            uint32_t namePtr = mem.maskAddr(cpu.pop32());
             int16_t id = static_cast<int16_t>(cpu.pop16());
             uint32_t h = cpu.pop32();
             std::string newName;
@@ -3186,7 +3189,7 @@ bool MacVFS::handleResourceTrap(uint16_t op, M68kCPU& cpu, Memory& mem, bool& re
             return true;
         }
         case 0xA9AB: { // _AddResource(theData, theType, theID, name)
-            uint32_t namePtr = cpu.pop32() & 0x00FFFFFFu;
+            uint32_t namePtr = mem.maskAddr(cpu.pop32());
             int16_t id = static_cast<int16_t>(cpu.pop16());
             uint32_t type = cpu.pop32();
             uint32_t h = cpu.pop32();

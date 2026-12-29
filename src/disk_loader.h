@@ -48,6 +48,11 @@ public:
     static bool parseHFS(const std::vector<uint8_t>& raw, MountedVolume& outVol);
     static bool parseMFS(const std::vector<uint8_t>& raw, MountedVolume& outVol);
     static bool unwrapDiskCopy42(const std::vector<uint8_t>& raw, std::vector<uint8_t>& outDiskData);
+    static bool unwrapNDIF(const std::vector<uint8_t>& dataFork, const std::vector<uint8_t>& resFork,
+                           std::vector<uint8_t>& outDiskData);
+    static bool unwrapMoof(const std::vector<uint8_t>& raw, std::vector<uint8_t>& outDiskData);
+    static bool decompressADC(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out,
+                              size_t maxOut = 128u * 1024u * 1024u);
 };
 
 } // namespace mac

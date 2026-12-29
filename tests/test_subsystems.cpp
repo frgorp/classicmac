@@ -946,6 +946,107 @@ TEST(MacVFSTest, SystemResourceFileRefNum1FallbackAndReadOnly) {
     EXPECT_NE(vfs.loadResourceHandle(mem, fourCC("CURS"), 4, true, true), 0u);
 }
 
+TEST(MacVFSTest, RelativeColonPathsWithAndWithoutLeadingColonAnd32BitAddresses) {
+    Memory mem;
+    MemoryProfile prof;
+    prof.addressing32Bit = true;
+    prof.extHeapMB = 64;
+    mem.configureMemoryProfile(prof);
+    M68kCPU cpu{mem};
+    MacVFS vfs;
+
+    ResourceFork appRf;
+    appRf.addResource(fourCC("CODE"), 0, {0, 0, 0, 0});
+    vfs.initApplication("StrategyGame/GameApp", appRf, {}, fourCC("GAME"));
+
+    // Create nested subdirectories inside appDirID: "Demo Data/Rules"
+    int32_t demoDirID = 0;
+    int32_t rulesDirID = 0;
+    ASSERT_EQ(vfs.createDir(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "Demo Data", demoDirID), MacVFS::noErr);
+    ASSERT_EQ(vfs.createDir(MacVFS::DEFAULT_VREFNUM, demoDirID, "Rules", rulesDirID), MacVFS::noErr);
+    ASSERT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, rulesDirID, "RULES.TXT", fourCC("TEXT"), fourCC("ttxt")),
+              MacVFS::noErr);
+    ASSERT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, demoDirID, "data.bin", fourCC("DATA"), fourCC("GAME")),
+              MacVFS::noErr);
+
+    // 1. Both ":sub:file" and "sub:file" (no leading colon) resolve relative to appDirID
+    int16_t err = MacVFS::noErr;
+    const auto* n1 = vfs.resolveNode(MacVFS::APP_WD_REFNUM, 0, ":Demo Data:Rules:RULES.TXT", &err);
+    ASSERT_NE(n1, nullptr);
+    EXPECT_EQ(err, MacVFS::noErr);
+    EXPECT_EQ(n1->name, "RULES.TXT");
+
+    const auto* n2 = vfs.resolveNode(MacVFS::APP_WD_REFNUM, 0, "Demo Data:Rules:RULES.TXT", &err);
+    ASSERT_NE(n2, nullptr);
+    EXPECT_EQ(err, MacVFS::noErr);
+    EXPECT_EQ(n2->id, n1->id);
+
+    const auto* n3 = vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "Demo Data:data.bin", &err);
+    ASSERT_NE(n3, nullptr);
+    EXPECT_EQ(n3->name, "data.bin");
+
+    // 2. Trailing colon on relative directory path without leading colon resolves the directory
+    const auto* d1 = vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "Demo Data:Rules:", &err);
+    ASSERT_NE(d1, nullptr);
+    EXPECT_TRUE(d1->isDir);
+    EXPECT_EQ(d1->id, rulesDirID);
+
+    // 3. Full volume path starting with volumeName_ still resolves from ROOT_DIR_ID
+    const auto* prefs = vfs.resolveNode(MacVFS::APP_WD_REFNUM, 0, "Macintosh HD:System Folder:Preferences", &err);
+    ASSERT_NE(prefs, nullptr);
+    EXPECT_EQ(prefs->id, MacVFS::PREFS_DIR_ID);
+
+    // 4. Relative path under ROOT_DIR_ID without volumeName_ also resolves from root
+    const auto* prefs2 = vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, "System Folder:Preferences", &err);
+    ASSERT_NE(prefs2, nullptr);
+    EXPECT_EQ(prefs2->id, MacVFS::PREFS_DIR_ID);
+
+    // 5. Missing subdirectory without leading colon returns dirNFErr instead of leaking into root
+    int32_t badParent = 0;
+    std::string badLeaf;
+    EXPECT_EQ(vfs.resolveParentAndName(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "MissingSub:file.txt", badParent, badLeaf),
+              MacVFS::dirNFErr);
+
+    // 6. Traversing through a non-directory file returns dirNFErr
+    EXPECT_EQ(vfs.resolveParentAndName(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "Demo Data:data.bin:child", badParent, badLeaf),
+              MacVFS::dirNFErr);
+
+    // 7. Ascending parent with "::" from inside Demo Data works
+    const auto* up = vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, rulesDirID, "::data.bin", &err);
+    ASSERT_NE(up, nullptr);
+    EXPECT_EQ(up->name, "data.bin");
+
+    // 8. 32-bit EXT_RAM ParamBlock and string pointers work through handleOSTrap / handleHFSDispatch
+    uint32_t pb = EXT_RAM_BASE + 0x1000u;
+    uint32_t nm = EXT_RAM_BASE + 0x1200u;
+    uint32_t sp = EXT_RAM_BASE + 0x1300u;
+    ASSERT_NE(mem.rawWritableSlice(pb, 256), nullptr);
+    mem.zeroBytes(pb, 128);
+    mem.writePString(nm, "Demo Data:Rules:RULES.TXT");
+    mem.write32(pb + 18, nm);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write32(pb + 28, sp);
+    mem.write32(pb + 48, static_cast<uint32_t>(vfs.appDirID()));
+    cpu.a[0] = pb;
+    cpu.d[0] = 0x001B; // FSMakeFSSpec
+    ASSERT_TRUE(vfs.handleOSTrap(0xA260, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), MacVFS::noErr);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(sp + 2)), rulesDirID);
+    EXPECT_EQ(mem.readPString(sp + 6), "RULES.TXT");
+
+    // Open data fork via PBHOpenDF using EXT_RAM ParamBlock
+    mem.zeroBytes(pb, 128);
+    mem.write32(pb + 18, nm);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write8(pb + 27, 1);
+    mem.write32(pb + 48, static_cast<uint32_t>(vfs.appDirID()));
+    cpu.a[0] = pb;
+    cpu.d[0] = 0x001A;
+    ASSERT_TRUE(vfs.handleOSTrap(0xA260, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), MacVFS::noErr);
+    EXPECT_GT(static_cast<int16_t>(mem.read16(pb + 24)), 0);
+}
+
 // =========================================================================
 // MacAudio Multi-Channel PCM 'snd ' Mixer Tests
 // =========================================================================
@@ -1325,6 +1426,7 @@ TEST(DiskLoaderSubsysTest, HFSMultiExtentOverflowSubfoldersDC42AndAPM) {
 
     // Populate Catalog Header Node (blk 2) & Leaf Node (blk 3)
     size_t ct0 = blkOff(2);
+    img[ct0 + 8] = 0x01;      // header node (ndHdrNode)
     wr32(ct0 + 14 + 10, 1);   // firstLeaf = 1
     wr16(ct0 + 14 + 18, 512); // nodeSize = 512
 
@@ -1518,6 +1620,208 @@ TEST(DiskLoaderSubsysTest, MFS12BitFATMultiBlockForks) {
     ASSERT_EQ(f.resourceFork.size(), 1200u);
     EXPECT_EQ(f.resourceFork[0], 0xB1u);
     EXPECT_EQ(f.resourceFork[1024], 0xB2u);
+}
+
+TEST(DiskLoaderSubsysTest, NDIFbcemADCAndCorruptHFSCatalogGuard) {
+    // 1. Direct ADC decompression round-trip: literal run + 2-byte match + 3-byte match
+    std::vector<uint8_t> adcStream;
+    // Literal 4 bytes: 'A', 'B', 'C', 'D' (0x83 = 3+1 literals)
+    adcStream.push_back(0x83u);
+    adcStream.insert(adcStream.end(), {'A', 'B', 'C', 'D'});
+    // 2-byte match: count = 4 ( ((0x04 & 0x3C)>>2) + 3 ), offset = 4 ( ((0x00)<<8 | 0x03) + 1 )
+    adcStream.push_back(0x04u);
+    adcStream.push_back(0x03u);
+    // 3-byte match: count = 6 ( (0x02) + 4 ), offset = 8 ( 0x0007 + 1 )
+    adcStream.push_back(0x42u);
+    adcStream.push_back(0x00u);
+    adcStream.push_back(0x07u);
+
+    std::vector<uint8_t> dec;
+    ASSERT_TRUE(DiskLoader::decompressADC(adcStream.data(), adcStream.size(), dec, 1024));
+    EXPECT_EQ(std::string(dec.begin(), dec.end()), "ABCDABCDABCDAB");
+
+    // Truncated / out-of-range back-reference cleanly fails
+    std::vector<uint8_t> badAdc = {0x00u, 0x05u};
+    EXPECT_FALSE(DiskLoader::decompressADC(badAdc.data(), badAdc.size(), dec, 1024));
+
+    // 2. Build a minimal 8-sector (4096 B) valid HFS image, wrap it in NDIF 'bcem' v11 + MacBinary II
+    std::vector<uint8_t> disk(4096, 0);
+    auto wr16 = [&](std::vector<uint8_t>& buf, size_t off, uint16_t v) {
+        buf[off] = static_cast<uint8_t>(v >> 8);
+        buf[off + 1] = static_cast<uint8_t>(v & 0xFF);
+    };
+    auto wr32 = [&](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+        wr16(buf, off, static_cast<uint16_t>(v >> 16));
+        wr16(buf, off + 2, static_cast<uint16_t>(v & 0xFFFF));
+    };
+    wr16(disk, 1024 + 0, 0x4244u);          // 'BD'
+    wr16(disk, 1024 + 18, 4);               // numAlBlks
+    wr32(disk, 1024 + 20, 512);             // alBlkSiz
+    wr16(disk, 1024 + 28, 4);               // alBlSt = sector 4 (byte 2048)
+    disk[1024 + 36] = 8;
+    std::memcpy(&disk[1024 + 37], "NDIFTest", 8);
+    wr32(disk, 1024 + 146, 512);            // catLen = 512
+    wr16(disk, 1024 + 150, 0);              // cat start blk = 0
+    wr16(disk, 1024 + 152, 1);              // cat blk cnt = 1
+    // Valid B-Tree header node at byte 2048 (kind = 1, nodeSize = 512)
+    disk[2048 + 8] = 0x01u;
+    wr16(disk, 2048 + 14 + 18, 512);
+
+    // Stripped/corrupt catalog header (kind != 1) must be rejected instead of mounting 0-item HFS
+    {
+        std::vector<uint8_t> corrupt = disk;
+        corrupt[2048 + 8] = 0x55u;
+        MountedVolume badVol;
+        EXPECT_FALSE(DiskLoader::parseHFS(corrupt, badVol));
+    }
+
+    // Build NDIF dataFork: chunk 0 = raw first 2048 B, chunk 1 = ADC literal runs for 512 B (sector 4),
+    // chunk 2 = zero sectors 5..8 (3 sectors)
+    std::vector<uint8_t> dataFork(disk.begin(), disk.begin() + 2048);
+    uint32_t adcOff = static_cast<uint32_t>(dataFork.size());
+    for (size_t off = 0; off < 512; off += 128) {
+        dataFork.push_back(0xFFu); // 128 literal bytes
+        dataFork.insert(dataFork.end(), disk.begin() + 2048 + static_cast<ptrdiff_t>(off),
+                        disk.begin() + 2048 + static_cast<ptrdiff_t>(off + 128));
+    }
+    uint32_t adcLen = static_cast<uint32_t>(dataFork.size()) - adcOff;
+
+    std::vector<uint8_t> bcem(128 + 4 * 12, 0);
+    wr32(bcem, 0, 0x000B0000u);
+    wr32(bcem, 68, 8u);                     // totalSectors = 8
+    wr32(bcem, 124, 4u);                    // 4 chunk entries
+    wr32(bcem, 128 + 0,  (0u << 8) | 0x02u); wr32(bcem, 128 + 4, 0u);      wr32(bcem, 128 + 8, 2048u);
+    wr32(bcem, 128 + 12, (4u << 8) | 0x83u); wr32(bcem, 128 + 16, adcOff); wr32(bcem, 128 + 20, adcLen);
+    wr32(bcem, 128 + 24, (5u << 8) | 0x00u); wr32(bcem, 128 + 28, 0u);     wr32(bcem, 128 + 32, 0u);
+    wr32(bcem, 128 + 36, (8u << 8) | 0xFFu);
+
+    ResourceFork rf;
+    rf.addResource(fourCC("bcem"), 128, bcem, "NDIFMap");
+    std::vector<uint8_t> rsrcFork = rf.serialize();
+
+    // Wrap into MacBinary II and load through DiskLoader::loadBuffer
+    std::vector<uint8_t> mb(128 + ((dataFork.size() + 127u) & ~127u) + rsrcFork.size(), 0);
+    mb[1] = 12;
+    std::memcpy(&mb[2], "NDIFTest.img", 12);
+    wr32(mb, 65, fourCC("rohd"));
+    wr32(mb, 69, fourCC("ddsk"));
+    wr32(mb, 83, static_cast<uint32_t>(dataFork.size()));
+    wr32(mb, 87, static_cast<uint32_t>(rsrcFork.size()));
+    std::memcpy(&mb[128], dataFork.data(), dataFork.size());
+    std::memcpy(&mb[128 + ((dataFork.size() + 127u) & ~127u)], rsrcFork.data(), rsrcFork.size());
+
+    MountedVolume vol;
+    std::string err;
+    ASSERT_TRUE(DiskLoader::loadBuffer(mb, "NDIFTest.img.bin", vol, err)) << err;
+    EXPECT_EQ(vol.format, "HFS");
+    EXPECT_EQ(vol.name, "NDIFTest");
+}
+
+TEST(DiskLoaderSubsysTest, MoofGCR6And2UnwrapToMFS) {
+    static const uint8_t kGcrOrder[64] = {
+        0x96,0x97,0x9A,0x9B,0x9D,0x9E,0x9F,0xA6,0xA7,0xAB,0xAC,0xAD,0xAE,0xAF,0xB2,0xB3,
+        0xB4,0xB5,0xB6,0xB7,0xB9,0xBA,0xBB,0xBC,0xBD,0xBE,0xBF,0xCB,0xCD,0xCE,0xCF,0xD3,
+        0xD6,0xD7,0xD9,0xDA,0xDB,0xDC,0xDD,0xDE,0xDF,0xE5,0xE6,0xE7,0xE9,0xEA,0xEB,0xEC,
+        0xED,0xEE,0xEF,0xF2,0xF3,0xF4,0xF5,0xF6,0xF7,0xF9,0xFA,0xFB,0xFC,0xFD,0xFE,0xFF,
+    };
+    auto encodeSectorNibbles = [&](uint8_t trk, uint8_t sec, const std::array<uint8_t, 512>& data) {
+        std::vector<uint8_t> nibs;
+        auto pushAddr = [&]() {
+            uint8_t tLo = trk & 0x3Fu;
+            uint8_t side = (trk >> 6) & 1u;
+            uint8_t fmt = 0x12u;
+            uint8_t csum = static_cast<uint8_t>((tLo ^ sec ^ side ^ fmt) & 0x3Fu);
+            nibs.insert(nibs.end(), {0xD5, 0xAA, 0x96, kGcrOrder[tLo], kGcrOrder[sec],
+                                     kGcrOrder[side], kGcrOrder[fmt], kGcrOrder[csum], 0xDE, 0xAA});
+        };
+        pushAddr();
+        nibs.insert(nibs.end(), {0xFF, 0xFF, 0xD5, 0xAA, 0xAD, kGcrOrder[sec]});
+        std::array<uint8_t, 524> raw{};
+        std::memcpy(raw.data() + 12, data.data(), 512);
+        uint8_t c0 = 0, c1 = 0, c2 = 0;
+        for (size_t g = 0; g < 175; ++g) {
+            uint8_t v0 = raw[g * 3 + 0];
+            uint8_t v1 = raw[g * 3 + 1];
+            uint8_t v2 = (g < 174) ? raw[g * 3 + 2] : 0;
+            uint16_t cr = static_cast<uint16_t>((c0 >> 7) & 1u);
+            c0 = static_cast<uint8_t>((c0 << 1) | cr);
+            uint8_t b0 = static_cast<uint8_t>(v0 ^ c0);
+            uint16_t s = static_cast<uint16_t>(c1 + v0 + cr); c1 = static_cast<uint8_t>(s & 0xFFu); cr = s >> 8;
+            uint8_t b1 = static_cast<uint8_t>(v1 ^ c1);
+            s = static_cast<uint16_t>(c2 + v1 + cr); c2 = static_cast<uint8_t>(s & 0xFFu); cr = s >> 8;
+            uint8_t b2 = static_cast<uint8_t>(v2 ^ c2);
+            if (g < 174) { s = static_cast<uint16_t>(c0 + v2 + cr); c0 = static_cast<uint8_t>(s & 0xFFu); }
+            uint8_t w = static_cast<uint8_t>(((b0 >> 2) & 0x30u) | ((b1 >> 4) & 0x0Cu) | ((b2 >> 6) & 0x03u));
+            nibs.push_back(kGcrOrder[w]);
+            nibs.push_back(kGcrOrder[b0 & 0x3Fu]);
+            nibs.push_back(kGcrOrder[b1 & 0x3Fu]);
+            if (g < 174) nibs.push_back(kGcrOrder[b2 & 0x3Fu]);
+        }
+        uint8_t cw = static_cast<uint8_t>(((c1 >> 2) & 0x30u) | ((c2 >> 4) & 0x0Cu) | ((c0 >> 6) & 0x03u));
+        nibs.insert(nibs.end(), {kGcrOrder[cw], kGcrOrder[c1 & 0x3Fu], kGcrOrder[c2 & 0x3Fu], kGcrOrder[c0 & 0x3Fu], 0xDE, 0xAA, 0xFF});
+        return nibs;
+    };
+
+    // Build sector 2 (offset 1024 = MFS MDB) on track 0
+    std::array<uint8_t, 512> mdb{};
+    mdb[0] = 0xD2u; mdb[1] = 0xD7u;
+    mdb[15] = 4; mdb[17] = 1; // dirStart=4, dirBlocks=1
+    mdb[22] = 0x04;           // allocBlockSize = 1024
+    mdb[36] = 8;
+    std::memcpy(&mdb[37], "MoofDisk", 8);
+    std::vector<uint8_t> trkBytes = encodeSectorNibbles(0, 2, mdb);
+    uint32_t bitCnt = static_cast<uint32_t>(trkBytes.size() * 8u);
+    size_t trkBlkCnt = (trkBytes.size() + 511u) / 512u;
+    trkBytes.resize(trkBlkCnt * 512u, 0xFFu);
+
+    // Assemble MOOF v1 container: header(12) + INFO(68) + TMAP(168) + TRKS(648 + track)
+    auto push32LE = [](std::vector<uint8_t>& v, uint32_t x) {
+        v.push_back(static_cast<uint8_t>(x & 0xFFu));
+        v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+        v.push_back(static_cast<uint8_t>((x >> 16) & 0xFFu));
+        v.push_back(static_cast<uint8_t>((x >> 24) & 0xFFu));
+    };
+    auto push16LE = [](std::vector<uint8_t>& v, uint16_t x) {
+        v.push_back(static_cast<uint8_t>(x & 0xFFu));
+        v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+    };
+
+    std::vector<uint8_t> moof = {'M', 'O', 'O', 'F', 0xFF, 0x0A, 0x0D, 0x0A, 0, 0, 0, 0};
+    moof.insert(moof.end(), {'I', 'N', 'F', 'O'}); push32LE(moof, 60);
+    size_t infoPos = moof.size(); moof.resize(infoPos + 60, 0);
+    moof[infoPos] = 1; moof[infoPos + 1] = 1; // v1, 400K SSDD
+    moof.insert(moof.end(), {'T', 'M', 'A', 'P'}); push32LE(moof, 160);
+    size_t tmapPos = moof.size(); moof.resize(tmapPos + 160, 0xFFu);
+    moof[tmapPos] = 0; // track 0 side 0 -> TRKS[0]
+    moof.insert(moof.end(), {'T', 'R', 'K', 'S'}); push32LE(moof, static_cast<uint32_t>(1280u + trkBytes.size()));
+    size_t trksPos = moof.size();
+    moof.resize(trksPos + 1280u, 0);
+    // Track 0 starts at absolute 512-byte block 3 (1536)
+    size_t pad = 1536u - moof.size();
+    moof.resize(1536u, 0);
+    // Patch TRKS chunk size if pad shifted it
+    push16LE(moof, 0); // dummy placeholder replaced below
+    moof.resize(1536u);
+    uint32_t trksPayload = static_cast<uint32_t>(1536u - trksPos + trkBytes.size());
+    moof[trksPos - 4] = static_cast<uint8_t>(trksPayload & 0xFFu);
+    moof[trksPos - 3] = static_cast<uint8_t>((trksPayload >> 8) & 0xFFu);
+    moof[trksPos - 2] = static_cast<uint8_t>((trksPayload >> 16) & 0xFFu);
+    moof[trksPos - 1] = static_cast<uint8_t>((trksPayload >> 24) & 0xFFu);
+    (void)pad;
+    moof[trksPos + 0] = 3; moof[trksPos + 1] = 0;
+    moof[trksPos + 2] = static_cast<uint8_t>(trkBlkCnt & 0xFFu);
+    moof[trksPos + 3] = static_cast<uint8_t>((trkBlkCnt >> 8) & 0xFFu);
+    moof[trksPos + 4] = static_cast<uint8_t>(bitCnt & 0xFFu);
+    moof[trksPos + 5] = static_cast<uint8_t>((bitCnt >> 8) & 0xFFu);
+    moof[trksPos + 6] = static_cast<uint8_t>((bitCnt >> 16) & 0xFFu);
+    moof[trksPos + 7] = static_cast<uint8_t>((bitCnt >> 24) & 0xFFu);
+    moof.insert(moof.end(), trkBytes.begin(), trkBytes.end());
+
+    MountedVolume vol;
+    std::string err;
+    ASSERT_TRUE(DiskLoader::loadBuffer(moof, "MoofDisk.moof", vol, err)) << err;
+    EXPECT_EQ(vol.format, "MFS");
+    EXPECT_EQ(vol.name, "MoofDisk");
 }
 
 TEST(DiskLoaderSubsysTest, AladdinInstallerMakerMultiSegmentStitch) {

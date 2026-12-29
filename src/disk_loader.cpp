@@ -218,11 +218,16 @@ bool parseHFSRaw(const std::vector<uint8_t>& raw, size_t volOff, size_t volLen, 
     // 2. Read Catalog B-Tree file (CNID = 4, data fork = 0x00)
     uint32_t catLen = r32(raw, mdb + 146);
     std::vector<uint8_t> catalog = readFullFork(4u, 0x00u, readExtentRec(raw, mdb + 150), catLen);
-    if (catalog.size() < 512) return true;
+    if (catalog.size() < 512) return false;
 
-    // B-Tree Header Node is node 0
+    // Validate B-Tree Header Node (node 0, kind == 1) so compressed/NDIF-stripped .img
+    // files that happen to expose an uncompressed MDB do not falsely mount as 0-item HFS.
+    if (catalog[8] != 0x01u) return false;
     uint16_t nodeSize = r16(catalog, 14 + 18);
-    if (nodeSize == 0 || (nodeSize & 511u) != 0) nodeSize = 512;
+    if (nodeSize != 512u && nodeSize != 1024u && nodeSize != 2048u &&
+        nodeSize != 4096u && nodeSize != 8192u) {
+        return false;
+    }
     uint32_t firstLeaf = r32(catalog, 14 + 10);
 
     // Collect directories (cdrType == 1) and files (cdrType == 2) so nested folder paths are preserved
@@ -435,6 +440,299 @@ bool DiskLoader::unwrapDiskCopy42(const std::vector<uint8_t>& raw, std::vector<u
     return true;
 }
 
+bool DiskLoader::decompressADC(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out,
+                               size_t maxOut) {
+    out.clear();
+    size_t i = 0;
+    while (i < srcLen) {
+        uint8_t c = src[i++];
+        if (c & 0x80u) {
+            // Literal run: 1..128 bytes
+            size_t cnt = static_cast<size_t>(c & 0x7Fu) + 1u;
+            if (i + cnt > srcLen || out.size() + cnt > maxOut) return false;
+            out.insert(out.end(), src + i, src + i + cnt);
+            i += cnt;
+        } else if (c & 0x40u) {
+            // 3-byte back-reference: 4..67 bytes, 16-bit BE offset (+1)
+            if (i + 2u > srcLen) return false;
+            size_t cnt = static_cast<size_t>(c & 0x3Fu) + 4u;
+            size_t off = (static_cast<size_t>(src[i]) << 8 | src[i + 1u]) + 1u;
+            i += 2u;
+            if (off > out.size() || out.size() + cnt > maxOut) return false;
+            for (size_t k = 0; k < cnt; ++k) {
+                out.push_back(out[out.size() - off]);
+            }
+        } else {
+            // 2-byte back-reference: 3..18 bytes, 10-bit offset (+1)
+            if (i + 1u > srcLen) return false;
+            size_t cnt = static_cast<size_t>((c & 0x3Cu) >> 2) + 3u;
+            size_t off = ((static_cast<size_t>(c & 0x03u) << 8) | src[i]) + 1u;
+            i += 1u;
+            if (off > out.size() || out.size() + cnt > maxOut) return false;
+            for (size_t k = 0; k < cnt; ++k) {
+                out.push_back(out[out.size() - off]);
+            }
+        }
+    }
+    return true;
+}
+
+bool DiskLoader::unwrapNDIF(const std::vector<uint8_t>& dataFork, const std::vector<uint8_t>& resFork,
+                            std::vector<uint8_t>& outDiskData) {
+    static constexpr uint32_t kMaxSectors = 262144u; // 128 MB cap
+    ResourceFork rf;
+    if (resFork.empty() || !rf.parse(resFork)) return false;
+
+    const ResourceEntry* bcem = rf.getIndResource(fourCC("bcem"), 1);
+    if (!bcem || bcem->data.size() < 128u) return false;
+    const auto& b = bcem->data;
+
+    // NDIF 'bcem' v11 header: version 0x000B0000 at +0, total sectors at +68, chunk count at +124
+    if (r32(b, 0) != 0x000B0000u) return false;
+    uint32_t totalSectors = r32(b, 68);
+    uint32_t numChunks = r32(b, 124);
+    if (totalSectors < 4u || totalSectors > kMaxSectors || numChunks == 0u) return false;
+    if (128u + static_cast<uint64_t>(numChunks) * 12u > b.size()) return false;
+
+    outDiskData.clear();
+    outDiskData.reserve(static_cast<size_t>(totalSectors) * 512u);
+
+    std::vector<uint8_t> tmp;
+    for (uint32_t j = 0; j < numChunks; ++j) {
+        size_t o = 128u + static_cast<size_t>(j) * 12u;
+        uint32_t val = r32(b, o);
+        uint32_t zsec = val >> 8;
+        uint8_t ctype = static_cast<uint8_t>(val & 0xFFu);
+        uint32_t coff = r32(b, o + 4u);
+        uint32_t clen = r32(b, o + 8u);
+
+        if (ctype == 0xFFu) break;
+        if (zsec > totalSectors || outDiskData.size() != static_cast<size_t>(zsec) * 512u) {
+            outDiskData.clear();
+            return false;
+        }
+        if (ctype == 0x00u) {
+            // Zero-filled sector run up to next chunk's starting sector (or totalSectors)
+            uint32_t nextSec = totalSectors;
+            if (j + 1u < numChunks) {
+                nextSec = r32(b, o + 12u) >> 8;
+            }
+            if (nextSec < zsec || nextSec > totalSectors) {
+                outDiskData.clear();
+                return false;
+            }
+            outDiskData.insert(outDiskData.end(), static_cast<size_t>(nextSec - zsec) * 512u, 0u);
+        } else if (ctype == 0x02u) {
+            // Uncompressed raw sector bytes
+            if (static_cast<uint64_t>(coff) + clen > dataFork.size() ||
+                outDiskData.size() + clen > static_cast<size_t>(totalSectors) * 512u) {
+                outDiskData.clear();
+                return false;
+            }
+            outDiskData.insert(outDiskData.end(),
+                               dataFork.begin() + static_cast<ptrdiff_t>(coff),
+                               dataFork.begin() + static_cast<ptrdiff_t>(coff + clen));
+        } else if (ctype == 0x83u) {
+            // Apple Data Compression (ADC)
+            if (static_cast<uint64_t>(coff) + clen > dataFork.size()) {
+                outDiskData.clear();
+                return false;
+            }
+            size_t rem = static_cast<size_t>(totalSectors) * 512u - outDiskData.size();
+            if (!decompressADC(dataFork.data() + coff, clen, tmp, rem)) {
+                outDiskData.clear();
+                return false;
+            }
+            outDiskData.insert(outDiskData.end(), tmp.begin(), tmp.end());
+        } else {
+            outDiskData.clear();
+            return false;
+        }
+    }
+
+    if (outDiskData.size() != static_cast<size_t>(totalSectors) * 512u) {
+        outDiskData.clear();
+        return false;
+    }
+    return true;
+}
+
+bool DiskLoader::unwrapMoof(const std::vector<uint8_t>& raw, std::vector<uint8_t>& outDiskData) {
+    // Applesauce MOOF v1 bitstream floppy image (400K SSDD & 800K DSDD Sony 3.5" GCR)
+    static const uint8_t kMagic[8] = {'M', 'O', 'O', 'F', 0xFF, 0x0A, 0x0D, 0x0A};
+    if (raw.size() < 256u || std::memcmp(raw.data(), kMagic, 8u) != 0) return false;
+
+    auto r16LE = [&](size_t off) -> uint16_t {
+        if (off + 2u > raw.size()) return 0u;
+        return static_cast<uint16_t>(raw[off] | (static_cast<uint16_t>(raw[off + 1u]) << 8));
+    };
+    auto r32LE = [&](size_t off) -> uint32_t {
+        if (off + 4u > raw.size()) return 0u;
+        return static_cast<uint32_t>(raw[off]) |
+               (static_cast<uint32_t>(raw[off + 1u]) << 8) |
+               (static_cast<uint32_t>(raw[off + 2u]) << 16) |
+               (static_cast<uint32_t>(raw[off + 3u]) << 24);
+    };
+
+    size_t infoOff = 0, infoLen = 0;
+    size_t tmapOff = 0, tmapLen = 0;
+    size_t trksOff = 0, trksLen = 0;
+    size_t pos = 12u;
+    while (pos + 8u <= raw.size()) {
+        uint32_t csz = r32LE(pos + 4u);
+        size_t body = pos + 8u;
+        if (body + csz > raw.size()) break;
+        if (std::memcmp(&raw[pos], "INFO", 4u) == 0) { infoOff = body; infoLen = csz; }
+        else if (std::memcmp(&raw[pos], "TMAP", 4u) == 0) { tmapOff = body; tmapLen = csz; }
+        else if (std::memcmp(&raw[pos], "TRKS", 4u) == 0) { trksOff = body; trksLen = csz; }
+        pos = body + csz;
+    }
+    if (infoLen < 4u || tmapLen < 160u || trksLen < 8u) return false;
+
+    uint8_t diskType = raw[infoOff + 1u]; // 1 = 400K SSDD, 2 = 800K DSDD
+    if (diskType != 1u && diskType != 2u) return false;
+    uint32_t numSides = (diskType == 2u) ? 2u : 1u;
+
+    static const uint8_t kGcrOrder[64] = {
+        0x96,0x97,0x9A,0x9B,0x9D,0x9E,0x9F,0xA6,0xA7,0xAB,0xAC,0xAD,0xAE,0xAF,0xB2,0xB3,
+        0xB4,0xB5,0xB6,0xB7,0xB9,0xBA,0xBB,0xBC,0xBD,0xBE,0xBF,0xCB,0xCD,0xCE,0xCF,0xD3,
+        0xD6,0xD7,0xD9,0xDA,0xDB,0xDC,0xDD,0xDE,0xDF,0xE5,0xE6,0xE7,0xE9,0xEA,0xEB,0xEC,
+        0xED,0xEE,0xEF,0xF2,0xF3,0xF4,0xF5,0xF6,0xF7,0xF9,0xFA,0xFB,0xFC,0xFD,0xFE,0xFF,
+    };
+    int8_t gcrLut[256];
+    std::fill_n(gcrLut, 256, static_cast<int8_t>(-1));
+    for (int i = 0; i < 64; ++i) gcrLut[kGcrOrder[i]] = static_cast<int8_t>(i);
+
+    // Linear sector storage indexed by (track, side, sector)
+    std::vector<uint8_t> sectorPresent(80u * numSides * 12u, 0u);
+    outDiskData.assign(static_cast<size_t>(numSides) * 800u * 512u, 0u);
+    auto sectorLinearIndex = [&](uint32_t trk, uint32_t side, uint32_t sec) -> size_t {
+        size_t idx = 0;
+        for (uint32_t t = 0; t < trk; ++t) {
+            idx += static_cast<size_t>(12u - (t / 16u)) * numSides;
+        }
+        idx += static_cast<size_t>(side) * (12u - (trk / 16u)) + sec;
+        return idx;
+    };
+
+    size_t decodedCount = 0;
+    size_t checksumOk = 0;
+    std::vector<uint8_t> nibs;
+    std::array<uint8_t, 524> secBuf{};
+
+    for (uint32_t trk = 0; trk < 80u; ++trk) {
+        uint32_t nsec = 12u - (trk / 16u);
+        for (uint32_t side = 0; side < numSides; ++side) {
+            uint8_t tIdx = raw[tmapOff + trk * 2u + side];
+            if (tIdx == 0xFFu) continue;
+            size_t tEnt = trksOff + static_cast<size_t>(tIdx) * 8u;
+            if (tEnt + 8u > raw.size()) continue;
+            uint16_t startBlk = r16LE(tEnt + 0u);
+            uint16_t blkCnt   = r16LE(tEnt + 2u);
+            uint32_t bitCnt   = r32LE(tEnt + 4u);
+            size_t byteStart  = static_cast<size_t>(startBlk) * 512u;
+            size_t byteLen    = static_cast<size_t>(blkCnt) * 512u;
+            if (bitCnt == 0u || byteStart + byteLen > raw.size() || (bitCnt + 7u) / 8u > byteLen) {
+                continue;
+            }
+
+            // MSB-first nibble sync (wrap once around track to catch split sectors)
+            nibs.clear();
+            nibs.reserve((bitCnt * 2u) / 8u + 64u);
+            uint8_t acc = 0u;
+            for (uint32_t bi = 0; bi < bitCnt * 2u; ++bi) {
+                uint32_t wb = (bi < bitCnt) ? bi : (bi - bitCnt);
+                uint8_t bit = static_cast<uint8_t>((raw[byteStart + (wb >> 3)] >> (7u - (wb & 7u))) & 1u);
+                acc = static_cast<uint8_t>((acc << 1) | bit);
+                if (acc & 0x80u) {
+                    nibs.push_back(acc);
+                    acc = 0u;
+                }
+            }
+
+            for (size_t i = 0; i + 10u < nibs.size(); ++i) {
+                if (nibs[i] != 0xD5u || nibs[i + 1u] != 0xAAu || nibs[i + 2u] != 0x96u) continue;
+                int tLo  = gcrLut[nibs[i + 3u]];
+                int sec  = gcrLut[nibs[i + 4u]];
+                int sByt = gcrLut[nibs[i + 5u]];
+                int fmt  = gcrLut[nibs[i + 6u]];
+                int csum = gcrLut[nibs[i + 7u]];
+                if (tLo < 0 || sec < 0 || sByt < 0 || fmt < 0 || csum < 0) continue;
+                if (((tLo ^ sec ^ sByt ^ fmt) & 0x3F) != csum) continue;
+
+                uint32_t tNum = static_cast<uint32_t>(tLo | ((sByt & 1) << 6));
+                uint32_t sNum = static_cast<uint32_t>((sByt >> 5) & 1);
+                if (tNum >= 80u || sNum >= numSides || static_cast<uint32_t>(sec) >= nsec) continue;
+                size_t flagIdx = (tNum * numSides + sNum) * 12u + static_cast<uint32_t>(sec);
+                if (sectorPresent[flagIdx]) continue;
+
+                for (size_t j = i + 10u; j + 706u < nibs.size() && j < i + 80u; ++j) {
+                    if (nibs[j] != 0xD5u || nibs[j + 1u] != 0xAAu || nibs[j + 2u] != 0xADu) continue;
+                    if (gcrLut[nibs[j + 3u]] != sec) break;
+                    size_t p = j + 4u;
+                    uint8_t c0 = 0, c1 = 0, c2 = 0;
+                    size_t outPos = 0;
+                    bool ok = true;
+                    for (int g = 0; g < 175; ++g) {
+                        int w = gcrLut[nibs[p + static_cast<size_t>(g) * 4u + 0u]];
+                        int x = gcrLut[nibs[p + static_cast<size_t>(g) * 4u + 1u]];
+                        int y = gcrLut[nibs[p + static_cast<size_t>(g) * 4u + 2u]];
+                        int z = (g < 174) ? gcrLut[nibs[p + static_cast<size_t>(g) * 4u + 3u]] : 0;
+                        if (w < 0 || x < 0 || y < 0 || z < 0) { ok = false; break; }
+                        uint8_t b0 = static_cast<uint8_t>(((w << 2) & 0xC0) | x);
+                        uint8_t b1 = static_cast<uint8_t>(((w << 4) & 0xC0) | y);
+                        uint8_t b2 = static_cast<uint8_t>(((w << 6) & 0xC0) | z);
+                        uint16_t cr = static_cast<uint16_t>((c0 >> 7) & 1u);
+                        c0 = static_cast<uint8_t>((c0 << 1) | cr);
+                        uint8_t v0 = static_cast<uint8_t>(b0 ^ c0);
+                        uint16_t s = static_cast<uint16_t>(c1 + v0 + cr);
+                        c1 = static_cast<uint8_t>(s & 0xFFu);
+                        cr = s >> 8;
+                        uint8_t v1 = static_cast<uint8_t>(b1 ^ c1);
+                        s = static_cast<uint16_t>(c2 + v1 + cr);
+                        c2 = static_cast<uint8_t>(s & 0xFFu);
+                        cr = s >> 8;
+                        secBuf[outPos++] = v0;
+                        secBuf[outPos++] = v1;
+                        if (g < 174) {
+                            uint8_t v2 = static_cast<uint8_t>(b2 ^ c2);
+                            s = static_cast<uint16_t>(c0 + v2 + cr);
+                            c0 = static_cast<uint8_t>(s & 0xFFu);
+                            secBuf[outPos++] = v2;
+                        }
+                    }
+                    if (ok && outPos == 524u) {
+                        int cw = gcrLut[nibs[p + 699u]];
+                        int cx = gcrLut[nibs[p + 700u]];
+                        int cy = gcrLut[nibs[p + 701u]];
+                        int cz = gcrLut[nibs[p + 702u]];
+                        if (cw >= 0 && cx >= 0 && cy >= 0 && cz >= 0) {
+                            uint8_t s0 = static_cast<uint8_t>(((cw << 2) & 0xC0) | cx);
+                            uint8_t s1 = static_cast<uint8_t>(((cw << 4) & 0xC0) | cy);
+                            uint8_t s2 = static_cast<uint8_t>(((cw << 6) & 0xC0) | cz);
+                            if (s0 == c1 && s1 == c2 && s2 == c0) {
+                                checksumOk++;
+                                size_t dstOff = sectorLinearIndex(tNum, sNum, static_cast<uint32_t>(sec)) * 512u;
+                                std::memcpy(outDiskData.data() + dstOff, secBuf.data() + 12u, 512u);
+                                sectorPresent[flagIdx] = 1u;
+                                decodedCount++;
+                            }
+                        }
+                    }
+                    i = j;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (decodedCount == 0u || checksumOk < decodedCount) {
+        outDiskData.clear();
+        return false;
+    }
+    return true;
+}
+
 bool DiskLoader::parseMacBinary(const std::vector<uint8_t>& raw, MacFileRecord& outFile) {
     if (raw.size() < 128) return false;
     if (raw[0] != 0) return false;
@@ -534,19 +832,37 @@ bool DiskLoader::loadBuffer(const std::vector<uint8_t>& raw, const std::string& 
         }
     }
 
-    // 2. Try HFS disk image (raw, Disk Copy 4.2, or Apple Partition Map)
+    // 2. Try Applesauce MOOF floppy image (400K/800K GCR -> MFS/HFS)
+    {
+        std::vector<uint8_t> moofDisk;
+        if (unwrapMoof(raw, moofDisk)) {
+            if (parseHFS(moofDisk, outVol) || parseMFS(moofDisk, outVol)) {
+                return true;
+            }
+        }
+    }
+
+    // 3. Try HFS disk image (raw, Disk Copy 4.2, or Apple Partition Map)
     if (parseHFS(raw, outVol)) {
         return true;
     }
 
-    // 3. Try MFS disk image (raw 400K/800K, Disk Copy 4.2, or APM)
+    // 4. Try MFS disk image (raw 400K/800K, Disk Copy 4.2, or APM)
     if (parseMFS(raw, outVol)) {
         return true;
     }
 
-    // 4. Try MacBinary (.bin) — including MacBinary-wrapped HFS/MFS/DC42 disk images!
+    // 5. Try MacBinary (.bin) -- including MacBinary-wrapped HFS/MFS/DC42/NDIF disk images!
     MacFileRecord binFile;
     if (parseMacBinary(raw, binFile)) {
+        if (!binFile.dataFork.empty() && !binFile.resourceFork.empty()) {
+            std::vector<uint8_t> ndifDisk;
+            if (unwrapNDIF(binFile.dataFork, binFile.resourceFork, ndifDisk)) {
+                if (parseHFS(ndifDisk, outVol) || parseMFS(ndifDisk, outVol)) {
+                    return true;
+                }
+            }
+        }
         if (binFile.resourceFork.empty() && !binFile.dataFork.empty()) {
             if (parseHFS(binFile.dataFork, outVol) || parseMFS(binFile.dataFork, outVol)) {
                 return true;
@@ -560,7 +876,7 @@ bool DiskLoader::loadBuffer(const std::vector<uint8_t>& raw, const std::string& 
         return true;
     }
 
-    // 5. Try raw Macintosh Resource Fork (.rsrc)
+    // 6. Try raw Macintosh Resource Fork (.rsrc)
     ResourceFork rf;
     if (rf.parse(raw)) {
         outVol = MountedVolume{};
@@ -578,7 +894,7 @@ bool DiskLoader::loadBuffer(const std::vector<uint8_t>& raw, const std::string& 
         return true;
     }
 
-    errorMsg = "Unrecognized Classic Mac format (supported: StuffIt .sit/.sea, BinHex .hqx, MacBinary .bin, HFS/MFS/APM .dsk/.img, Disk Copy .image, Resource Fork .rsrc).";
+    errorMsg = "Unrecognized Classic Mac format (supported: StuffIt .sit/.sea, BinHex .hqx, MacBinary .bin, HFS/MFS/APM .dsk/.img, Disk Copy .image/NDIF .img.bin, Applesauce .moof, Resource Fork .rsrc).";
     return false;
 }
 
