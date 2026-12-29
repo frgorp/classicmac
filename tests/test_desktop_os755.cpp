@@ -8250,5 +8250,61 @@ TEST_F(DesktopOS755Fixture, AutoLaunchDeprioritizesSystemFolderPrintMonitorAndFi
     std::filesystem::remove(dskPath, ec);
 }
 
+TEST_F(DesktopOS755Fixture, MacVFSSetVolWithGetVolVolumeNameAndWorkingDir) {
+    // Regression test discovered running Super ResEdit 2.1.3:
+    // GetVol returns ("Macintosh HD", appWDRefNum). Switching to Preferences and then
+    // calling SetVol("Macintosh HD", appWDRefNum) must restore the app's working dir
+    // rather than failing fnfErr (-43) looking for a child named "Macintosh HD".
+    auto& vfs = tb.vfs();
+    int16_t appWD = 0;
+    ASSERT_EQ(vfs.openWD(MacVFS::DEFAULT_VREFNUM, MacVFS::APP_DIR_ID, fourCC("RSED"), appWD), MacVFS::noErr);
+
+    const uint32_t pb = mem.newPtr(128, true);
+    const uint32_t nameAddr = mem.newPtr(64, true);
+    ASSERT_NE(pb, 0u);
+    ASSERT_NE(nameAddr, 0u);
+
+    // Move current dir to System Folder -> Preferences (simulate ResEdit opening prefs)
+    int32_t prefsDir = MacVFS::SYS_DIR_ID;
+    const auto* pn = vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::SYS_DIR_ID, ":Preferences");
+    ASSERT_NE(pn, nullptr);
+    prefsDir = pn->id;
+    mem.write32(pb + 18, 0);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write32(pb + 48, static_cast<uint32_t>(prefsDir));
+    cpu.a[0] = pb;
+    ASSERT_TRUE(vfs.handleOSTrap(0xA215u, cpu, mem)); // _HSetVol
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(pb + 16)), MacVFS::noErr);
+
+    // Call _SetVol("Macintosh HD", appWD) -> must restore APP_DIR_ID!
+    mem.writePString(nameAddr, "Macintosh HD", 31);
+    mem.write32(pb + 18, nameAddr);
+    mem.write16(pb + 22, static_cast<uint16_t>(appWD));
+    cpu.a[0] = pb;
+    ASSERT_TRUE(vfs.handleOSTrap(0xA015u, cpu, mem)); // _SetVol
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(pb + 16)), MacVFS::noErr);
+
+    // Verify _HGetVol reports APP_DIR_ID!
+    mem.write32(pb + 18, 0);
+    cpu.a[0] = pb;
+    ASSERT_TRUE(vfs.handleOSTrap(0xA214u, cpu, mem)); // _HGetVol
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(pb + 16)), MacVFS::noErr);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(pb + 48)), MacVFS::APP_DIR_ID);
+
+    // Calling _SetVol("Macintosh HD", DEFAULT_VREFNUM) -> ROOT_DIR_ID!
+    mem.write32(pb + 18, nameAddr);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    cpu.a[0] = pb;
+    ASSERT_TRUE(vfs.handleOSTrap(0xA015u, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(pb + 16)), MacVFS::noErr);
+    mem.write32(pb + 18, 0);
+    cpu.a[0] = pb;
+    ASSERT_TRUE(vfs.handleOSTrap(0xA214u, cpu, mem));
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(pb + 48)), MacVFS::ROOT_DIR_ID);
+
+    mem.disposePtr(pb);
+    mem.disposePtr(nameAddr);
+}
+
 } // namespace
 } // namespace mac

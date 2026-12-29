@@ -376,6 +376,8 @@ private:
     uint32_t mainGDeviceHandle_ = 0;
     uint32_t mainPixMapHandle_  = 0;
     bool resLoadEnabled_   = true;
+    MountedVolume lastVolume_{};
+    bool hasLastVolume_    = false;
 
     // Active custom 68k Mac cursor state (debounced hide eliminates mid-blit cursor flicker!)
     static constexpr int kCursorHideDebounceFrames = 5;

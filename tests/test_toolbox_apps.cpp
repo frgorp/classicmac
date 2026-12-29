@@ -11092,46 +11092,46 @@ TEST(ToolboxAppsTest, SoundManagerChannelCommandsAndCallBackS27) {
     // volumeCmd (46): param2 = 0x00800040 (R=0x80, L=0x40)
     a.moveW_imm_a5(46, CMD); a.moveW_imm_a5(0, CMD + 2);
     a.moveL_imm_d(0x00800040u, 0); a.moveL_d_a5(0, CMD + 4);
-    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.moveW_imm_to_sp(0); a.trap(0xA804); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.moveW_imm_to_sp(0); a.trap(0xA803); a.moveW_from_sp(0);
 
     // getVolumeCmd (47): param2 = &VOL_OUT
     a.moveW_imm_a5(47, CMD); a.moveW_imm_a5(0, CMD + 2);
     a.lea_a5(VOL_OUT, 0); a.moveL_a_a5(0, CMD + 4);
-    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA803); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA804); a.moveW_from_sp(0);
 
     // rateCmd (82): param2 = 0x00018000 (1.5x)
     a.moveW_imm_a5(82, CMD); a.moveW_imm_a5(0, CMD + 2);
     a.moveL_imm_d(0x00018000u, 0); a.moveL_d_a5(0, CMD + 4);
-    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA803); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA804); a.moveW_from_sp(0);
 
     // getRateCmd (85 per Sound.h): param2 = &RATE_OUT
     a.moveW_imm_a5(85, CMD); a.moveW_imm_a5(0, CMD + 2);
     a.lea_a5(RATE_OUT, 0); a.moveL_a_a5(0, CMD + 4);
-    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA803); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA804); a.moveW_from_sp(0);
 
     // pauseCmd (11) -> SndChannelStatus(24, &STATUS1)
     a.moveW_imm_a5(11, CMD); a.moveW_imm_a5(0, CMD + 2);
     a.moveL_imm_d(0, 0); a.moveL_d_a5(0, CMD + 4);
-    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA803); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA804); a.moveW_from_sp(0);
     a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.moveW_imm_to_sp(24); a.pea_a5(STATUS1);
     a.moveL_imm_d(0x05100008u, 0); a.trap(0xA800); a.moveW_from_sp(0);
 
     // resumeCmd (12) -> SndChannelStatus(24, &STATUS2)
     a.moveW_imm_a5(12, CMD);
-    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA803); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA804); a.moveW_from_sp(0);
     a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.moveW_imm_to_sp(24); a.pea_a5(STATUS2);
     a.moveL_imm_d(0x05100008u, 0); a.trap(0xA800); a.moveW_from_sp(0);
 
     // callBackCmd (13, 0x1234, 0xCAFEBABE)
     a.moveW_imm_a5(13, CMD); a.moveW_imm_a5(0x1234, CMD + 2);
     a.moveL_imm_d(0xCAFEBABEu, 0); a.moveL_d_a5(0, CMD + 4);
-    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.moveW_imm_to_sp(0); a.trap(0xA804); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.moveW_imm_to_sp(0); a.trap(0xA803); a.moveW_from_sp(0);
 
     // quietCmd (3), flushCmd (4), SndDisposeChannel(chan, true) -> STATUS3
     a.moveW_imm_a5(3, CMD);
-    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA803); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA804); a.moveW_from_sp(0);
     a.moveW_imm_a5(4, CMD);
-    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA803); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA804); a.moveW_from_sp(0);
     a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.moveW_imm_to_sp(0x0100); a.trap(0xA801);
     a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_DISP);
     a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.moveW_imm_to_sp(24); a.pea_a5(STATUS3);
@@ -12808,6 +12808,183 @@ TEST(ToolboxAppsTest, BareMetalKernelMultibootHeaderSanityS33) {
         }
     }
     EXPECT_TRUE(foundMB);
+}
+
+TEST(ToolboxAppsTest, WindowActivateEventsQD32SpaceExtraAndSetFontLockS36) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    qd.setColorMode(true);
+    qd.setHiResMode(true);
+
+    constexpr int16_t QD32_ADDR = -120;
+    constexpr int16_t UNIM_ADDR = -124;
+    constexpr int16_t WIN_PTR   = -68;
+    constexpr int16_t RECT_OFF  = -80;
+    constexpr int16_t EV_OFF    = -100;
+    constexpr int16_t GOT_ACT   = -104;
+    constexpr int16_t ACT_MODS  = -106;
+    constexpr int16_t SP_DELTA  = -110;
+    constexpr int16_t PORT_SPEX = -114;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA8FE);               // _InitFonts
+    a.trap(0xA912);               // _InitWindows
+    a.trap(0xA930);               // _InitMenus
+    a.moveL_imm_d(0x0000AB03u, 0); a.trap(0xA746); a.moveL_a_a5(0, QD32_ADDR);
+    a.moveL_imm_d(0x0000A89Fu, 0); a.trap(0xA746); a.moveL_a_a5(0, UNIM_ADDR);
+
+    // SetRect(&rect, 40, 40, 200, 300)
+    a.moveW_imm_a5(40, RECT_OFF + 0); a.moveW_imm_a5(40, RECT_OFF + 2);
+    a.moveW_imm_a5(200, RECT_OFF + 4); a.moveW_imm_a5(300, RECT_OFF + 6);
+    // _NewWindow(0, &rect, 0, true, 0, -1, true, 0) -> WIN_PTR
+    a.clrL_to_sp();
+    a.clrL_to_sp();
+    a.pea_a5(RECT_OFF);
+    a.clrL_to_sp();
+    a.moveW_imm_to_sp(0x0100);
+    a.moveW_imm_to_sp(0);
+    a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.moveW_imm_to_sp(0x0100);
+    a.clrL_to_sp();
+    a.trap(0xA913);
+    a.moveL_from_sp(0);
+    a.moveL_d_a5(0, WIN_PTR);
+
+    // _SetPort(win), _SpaceExtra(0x00038000), _SetFontLock(true)
+    a.moveL_a5_to_sp(WIN_PTR); a.trap(0xA873);
+    a.emit16(0x240F); // MOVE.L A7,D2
+    a.moveL_imm_to_sp(0x00038000u); a.trap(0xA88E);
+    a.moveW_imm_to_sp(0x0100); a.trap(0xA903);
+    a.emit16(0x260F); // MOVE.L A7,D3
+    a.emit16(0x9682); // SUB.L D2,D3
+    a.moveL_d_a5(3, SP_DELTA);
+
+    // Read currentPort->spExtra (+76)
+    a.moveL_a5_a(WIN_PTR, 0);
+    a.emit16(0x2028); a.emit16(76); // MOVE.L 76(A0),D0
+    a.moveL_d_a5(0, PORT_SPEX);
+
+    // _WaitNextEvent(0xFFFF, &ev, 0, 0) -> expect activateEvt (8)
+    a.clrW_to_sp();
+    a.moveW_imm_to_sp(static_cast<int16_t>(0xFFFFu));
+    a.pea_a5(EV_OFF);
+    a.clrL_to_sp();
+    a.clrL_to_sp();
+    a.trap(0xA860);
+    a.moveW_from_sp(0);
+    a.moveW_a5_d(EV_OFF, 0); a.moveW_d_a5(0, GOT_ACT);
+    a.moveW_a5_d(EV_OFF + 14, 0); a.moveW_d_a5(0, ACT_MODS);
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1024);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("S36WinTest", rf, err)) << err;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_NE(mem.read32(a5 + static_cast<uint32_t>(QD32_ADDR)),
+              mem.read32(a5 + static_cast<uint32_t>(UNIM_ADDR))); // NGetTrapAddress(0xAB03) != _Unimplemented
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(SP_DELTA)), 0u);             // _SpaceExtra + _SetFontLock balanced
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(PORT_SPEX)), 0x00038000u);   // GrafPort.spExtra written
+    EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(GOT_ACT)), 8u);              // activateEvt
+    EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(ACT_MODS)) & 1u, 1u);        // activeFlag set
+}
+
+TEST(ToolboxAppsTest, LaunchTrapSubLaunchesAppFromMountedVolumeS36) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    qd.setColorMode(true);
+
+    // Child app ("ChildGame") writes 0xCAFE1234 to fixed RAM scratch 0x00030000 and exits
+    M68kAsm child;
+    child.moveL_imm_d(0xCAFE1234u, 0);
+    child.emit16(0x207C); child.emit32(0x00030000u); // MOVEA.L #$00030000,A0
+    child.emit16(0x2080);                             // MOVE.L D0,(A0)
+    child.trap(0xA9F4);
+    ResourceFork childRf = child.buildMacApp(512);
+
+    MountedVolume vol;
+    vol.name = "TestVol";
+    MacFileRecord childRec;
+    childRec.name = "ChildGame";
+    childRec.fileType = fourCC("dc2d");
+    childRec.creator = fourCC("dc2j");
+    childRec.resourceFork = childRf.serialize();
+    vol.files.push_back(childRec);
+
+    // Launcher stub: first calls _Launch on missing name (checks fnfErr = -43),
+    // then calls classic 6-byte _Launch({&"ChildGame", 0})!
+    M68kAsm stub;
+    stub.lea_pc("bad_name", 1);
+    stub.lea_pc("lpb", 0);
+    stub.emit16(0x2089); // MOVE.L A1,(A0)
+    stub.trap(0xA9F2);
+    stub.emit16(0x247C); stub.emit32(0x00030004u); // MOVEA.L #$00030004,A2
+    stub.emit16(0x3480);                             // MOVE.W D0,(A2)
+    stub.lea_pc("good_name", 1);
+    stub.lea_pc("lpb", 0);
+    stub.emit16(0x2089); // MOVE.L A1,(A0)
+    stub.trap(0xA9F2);
+    stub.trap(0xA9F4);
+    stub.align2();
+    stub.label("lpb");       stub.emit32(0); stub.emit16(0);
+    stub.label("bad_name");  stub.emitPString("NoSuchFile");
+    stub.label("good_name"); stub.emitPString("ChildGame");
+    ResourceFork stubRf = stub.buildMacApp(512);
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("StubLauncher", stubRf, err, &vol)) << err;
+    for (int f = 0; f < 6 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(0x00030004u)), MacVFS::fnfErr);
+    EXPECT_EQ(mem.read32(0x00030000u), 0xCAFE1234u);
+}
+
+TEST(ToolboxAppsTest, SndDoCommandAndSndDoImmediateTrapNumbersS36) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    EXPECT_STREQ(Toolbox::trapName(0xA803), "_SndDoCommand");
+    EXPECT_STREQ(Toolbox::trapName(0xA804), "_SndDoImmediate");
+
+    // Verify 0xA803 pops 10 bytes (chan, cmd, noWait) and 0xA804 pops 8 bytes (chan, cmd)
+    constexpr int16_t CHAN = -40, CMD = -56, VOL_OUT = -64, D1 = -68, D2 = -72;
+    M68kAsm a;
+    a.moveL_imm_d(0, 0); a.moveL_d_a5(0, CHAN);
+    a.clrW_to_sp(); a.pea_a5(CHAN); a.moveW_imm_to_sp(5); a.moveL_imm_to_sp(0x00C0u); a.clrL_to_sp();
+    a.trap(0xA807); a.moveW_from_sp(0);
+
+    a.moveW_imm_a5(46, CMD); a.moveW_imm_a5(0, CMD + 2);
+    a.moveL_imm_d(0x00770055u, 0); a.moveL_d_a5(0, CMD + 4);
+    a.emit16(0x240F); // MOVE.L A7,D2
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.moveW_imm_to_sp(static_cast<int16_t>(0xFFFFu));
+    a.trap(0xA803); a.moveW_from_sp(0);
+    a.emit16(0x260F); a.emit16(0x9682); a.moveL_d_a5(3, D1);
+
+    a.moveW_imm_a5(47, CMD); a.moveW_imm_a5(0, CMD + 2);
+    a.lea_a5(VOL_OUT, 0); a.moveL_a_a5(0, CMD + 4);
+    a.emit16(0x240F); // MOVE.L A7,D2
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD);
+    a.trap(0xA804); a.moveW_from_sp(0);
+    a.emit16(0x260F); a.emit16(0x9682); a.moveL_d_a5(3, D2);
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(512);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("S36SndTest", rf, err)) << err;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(D1)), 0u);
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(D2)), 0u);
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(VOL_OUT)), 0x00770055u);
 }
 
 } // namespace

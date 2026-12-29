@@ -304,6 +304,12 @@ ClassicMac unpacks `.sit` (StuffIt 1.5–5.0, including LZ/Huffman/Arsenic), `.h
 | **SimCity 1.11** (Maxis, 1989) | Motorola 68000 (`--mono --classic-res`) | HFS 800 KB auto-launch, all 8 scenarios (`San Francisco 1906` .. `Rio 2047`), live procedural terrain generator (`Generate New Terrain` / `Use This Map`) | **`9.05M` insns** live |
 | **Scarab of RA 1.4** (Rick Holzgrafe, 1987) | Motorola 68000 | HFS auto-launch, full 3D first-person lantern pyramid corridor, movement pad, `News`/`Inventory` windows, `Prestige`/`Gold`/`Health`/`Hunger` HUD | **`506K` insns** live |
 | **Klondike 7.7.1** (Michael Casteel) | Motorola 68020 (`--arch 68k`) | StuffIt 5 Fat binary, `Players` dialog → 256-color green felt Solitaire table with crisp deck, tableau & foundation slots | **`845K` insns** live |
+| **Prince of Persia** (Brøderbund, 1992) | Motorola 68020 | 256-color `Persia(COLOR)` (`_QD32` + `activateEvt` + `_SndDoCommand`/`_SndDoImmediate`), live palace archway & `"a game by Jordan Mechner"` intro | **`10.0M` insns** live |
+| **Beyond Dark Castle** (Silicon Beach, 1987) | Motorola 68000 | Sub-launches `'dc2d'` `BDC Data A` via `_Launch` (`$A9F2`) into iconic 1-bit gothic castle & full-moon title screen | **`93.1M` insns** live |
+| **Tetris** (Spectrum HoloByte) | Motorola 68020 | `_SetFontLock` (`$A903`), 256-color St. Basil's Cathedral splash inside `TETRIS` Mac window & `File Edit Options` menus | **`48.2M` insns** live |
+| **Oh No! More Lemmings** (Psygnosis) | Motorola 68020 | 256-color Psygnosis logo → vibrant `Oh No! More Lemmings` interactive main menu (`LETS GO!`, `NEW LEVEL`, `TAME`) | **`584K` insns** live |
+| **MacWrite 4.5** (Apple) | Motorola 68000 | `_SpaceExtra` (`$A88E`), crisp 1-bit `File Edit Search Format Font Style` menu bar + `Untitled` document window with scrollbars | **`60.9M` insns** live |
+| **Super ResEdit 2.1.3** (Apple) | Motorola 68020 | Bit-exact StuffIt LZW unpack + `pbSetVol` volume-name restoration; boots cleanly into `File Edit Resource Window` menus (zero `"damaged"` error) | **`566K` insns** live |
 
 ---
 
@@ -369,7 +375,7 @@ Dependencies (`SDL2`, `Dear ImGui`, `GoogleTest`, `litehtml`, `QuickJS-ng`) are 
 
 ```bash
 make linux             # -> build-linux/classicmac (Linux x64)
-make test              # -> builds & runs all 666 GoogleTest unit & emulator tests
+make test              # -> builds & runs all 670 GoogleTest unit & emulator tests
 make win64             # -> build-win64/classicmac.exe (static MinGW-w64 x64 binary)
 make macweb-linux      # -> build-macweb-linux/macweb (Standalone TLS browser)
 make macweb-proxy      # -> build-macweb-proxy/macweb (Companion proxy browser)

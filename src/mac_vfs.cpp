@@ -2765,6 +2765,24 @@ int16_t MacVFS::pbSetVol(uint32_t pb, bool isHFS, Memory& mem) {
     int32_t dirID    = isHFS ? static_cast<int32_t>(mem.read32(pb + 48)) : 0;
     std::string path = namePtr ? mem.readPString(namePtr) : "";
 
+    // Classic Mac OS PBGetVol returns (volName without ':', wdRefNum). Passing that pair
+    // back to PBSetVol/PBHSetVol (as ResEdit 2.1.3 does) must select the WD's dirID (or
+    // ROOT_DIR_ID for the real volume refNum) rather than failing fnfErr (-43).
+    if (!path.empty()) {
+        std::string trimmed = path;
+        while (trimmed.size() > 1 && trimmed.back() == ':') trimmed.pop_back();
+        if (macNameEq(trimmed, volumeName_)) {
+            int16_t realVol = DEFAULT_VREFNUM;
+            int32_t baseDir = ROOT_DIR_ID;
+            if (resolveWD(vRefNum, realVol, baseDir)) {
+                int32_t checkDir = (dirID > 0) ? dirID : baseDir;
+                if (!findChild(checkDir, trimmed)) {
+                    path.clear();
+                }
+            }
+        }
+    }
+
     int16_t err = noErr;
     const VfsNode* n = resolveNode(vRefNum, dirID, path, &err);
     if (!n || !n->isDir) return (err != noErr) ? err : dirNFErr;

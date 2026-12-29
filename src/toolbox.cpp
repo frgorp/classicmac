@@ -985,6 +985,8 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA888: return "_TextFace";
         case 0xA889: return "_TextMode";
         case 0xA88A: return "_TextSize";
+        case 0xA88E: return "_SpaceExtra";
+        case 0xA903: return "_SetFontLock";
         case 0xA88B: return "_GetFontInfo";
         case 0xA88C: return "_StringWidth";
         case 0xA88D: return "_CharWidth";
@@ -1180,12 +1182,13 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xAA9F: return "_CTab2Palette";
         case 0xAAA0: return "_Palette2CTab";
         case 0xAAA1: return "_CopyPalette";
+        case 0xAB03: return "_QD32";
         case 0xAB1D: return "_QDExtensions";
         case 0xA88F: return "_OSDispatch";
         case 0xA801: return "_SndDisposeChannel";
         case 0xA802: return "_SndAddModifier";
-        case 0xA803: return "_SndDoImmediate";
-        case 0xA804: return "_SndDoCommand";
+        case 0xA803: return "_SndDoCommand";
+        case 0xA804: return "_SndDoImmediate";
         case 0xA805: return "_SndPlay";
         case 0xA806: return "_SndControl";
         case 0xA807: return "_SndNewChannel";
@@ -1390,6 +1393,8 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA81A: return "_HOpenResFile";
         case 0xA9F0: return "_LoadSeg";
         case 0xA9F1: return "_UnloadSeg";
+        case 0xA9F2: return "_Launch";
+        case 0xA9F3: return "_Chain";
         case 0xA9F4: return "_ExitToShell";
         case 0xA9F5: return "_GetAppParms";
         case 0xA9F6: return "_GetResFileAttrs";
@@ -1689,6 +1694,13 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     mem_.writePString(lm::CurApName, appName_, 31);
 
     // Initialize Virtual HFS + Multi-File Resource Manager (registers app as APP_RES_REFNUM=2 + FCB)
+    if (volume) {
+        lastVolume_ = *volume;
+        hasLastVolume_ = true;
+    } else {
+        lastVolume_ = MountedVolume{};
+        hasLastVolume_ = false;
+    }
     vfs_.initApplication(appName, rsrc, dataFork, creator);
     if (volume) {
         vfs_.mountVolume(*volume, MacVFS::APP_DIR_ID);
@@ -5020,6 +5032,15 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
         case 0xA888: qd_.state().txFace = static_cast<uint8_t>(cpu_.pop16() & 0xFF); syncPortFromQuickDraw(currentPort_); return true;
         case 0xA889: qd_.state().txMode = static_cast<int16_t>(cpu_.pop16()); syncPortFromQuickDraw(currentPort_); return true;
         case 0xA88A: qd_.state().txSize = static_cast<int16_t>(cpu_.pop16()); syncPortFromQuickDraw(currentPort_); return true;
+        case 0xA88E: { // _SpaceExtra(extra: Fixed)
+            uint32_t extra = cpu_.pop32();
+            if (currentPort_) mem_.write32(currentPort_ + 76, extra);
+            return true;
+        }
+        case 0xA903: { // _SetFontLock(lockFlag: Boolean)
+            cpu_.pop16();
+            return true;
+        }
         case 0xA883: { // _DrawChar(ch)
             uint8_t ch = static_cast<uint8_t>(cpu_.pop16() & 0xFF);
             syncQuickDrawFromPort(currentPort_);
@@ -6994,7 +7015,18 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             w.needsUpdate = true;
             w.isColorPort = isColor;
 
-            for (auto& existing : windows_) existing.hilited = false;
+            for (auto& existing : windows_) {
+                if (existing.visible && existing.hilited && visible) {
+                    MacEvent deact;
+                    deact.what = activateEvt;
+                    deact.message = existing.ptr;
+                    deact.when = ticks_;
+                    deact.where = mousePos_;
+                    deact.modifiers = curModifiers_;
+                    events_.push_back(deact);
+                }
+                if (visible) existing.hilited = false;
+            }
             windows_.push_back(w);
             initWindowStateData(windows_.back());
             initWindowDefProc(windows_.back());
@@ -7004,6 +7036,13 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
                 drawWindowChrome(windows_.back(), true, true);
                 windows_.back().frameDrawn = true;
                 if (mem_.read16(lm::MBarHeight) != 0) drawAppMenuBar();
+                MacEvent act;
+                act.what = activateEvt;
+                act.message = wPtr;
+                act.when = ticks_;
+                act.where = mousePos_;
+                act.modifiers = static_cast<uint16_t>(curModifiers_ | 0x0001u); // activeFlag
+                events_.push_back(act);
             }
 
             mem_.write32(cpu_.a[7], wPtr);
@@ -7109,7 +7148,18 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             w.needsUpdate = true;
             w.isColorPort = isColor;
 
-            for (auto& existing : windows_) existing.hilited = false;
+            for (auto& existing : windows_) {
+                if (existing.visible && existing.hilited && visible) {
+                    MacEvent deact;
+                    deact.what = activateEvt;
+                    deact.message = existing.ptr;
+                    deact.when = ticks_;
+                    deact.where = mousePos_;
+                    deact.modifiers = curModifiers_;
+                    events_.push_back(deact);
+                }
+                if (visible) existing.hilited = false;
+            }
             windows_.push_back(w);
             initWindowStateData(windows_.back());
             initWindowDefProc(windows_.back());
@@ -7118,6 +7168,13 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
                 drawWindowChrome(windows_.back(), true, true);
                 windows_.back().frameDrawn = true;
                 if (mem_.read16(lm::MBarHeight) != 0) drawAppMenuBar();
+                MacEvent act;
+                act.what = activateEvt;
+                act.message = wPtr;
+                act.when = ticks_;
+                act.where = mousePos_;
+                act.modifiers = static_cast<uint16_t>(curModifiers_ | 0x0001u); // activeFlag
+                events_.push_back(act);
             }
 
             mem_.write32(cpu_.a[7], wPtr);
@@ -7146,10 +7203,20 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             uint32_t wPtr = cpu_.pop32();
             if (auto* d = findDialogByPtr(wPtr)) d->visible = true;
             if (auto* w = findWindowByPtr(wPtr)) {
+                bool wasVisible = w->visible;
                 w->visible = true;
                 mem_.write8(w->ptr + 110, 1);
                 if (findDialogByPtr(wPtr)) drawDialog(wPtr);
                 else { drawWindowChrome(*w, (w == frontWindow()), !w->frameDrawn); w->frameDrawn = true; }
+                if (!wasVisible && w == frontWindow()) {
+                    MacEvent act;
+                    act.what = activateEvt;
+                    act.message = w->ptr;
+                    act.when = ticks_;
+                    act.where = mousePos_;
+                    act.modifiers = static_cast<uint16_t>(curModifiers_ | 0x0001u);
+                    events_.push_back(act);
+                }
             }
             return true;
         }
@@ -7465,11 +7532,31 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
         case 0xA91F: // _SelectWindow
         case 0xA920: { // _BringToFront
             uint32_t wPtr = cpu_.pop32() & 0x00FFFFFFu;
+            HLEWindow* prevFront = frontWindow();
+            uint32_t prevPtr = prevFront ? prevFront->ptr : 0;
             for (size_t i = 0; i < windows_.size(); ++i) {
                 if (windows_[i].ptr == wPtr) {
                     HLEWindow w = windows_[i];
                     windows_.erase(windows_.begin() + static_cast<ptrdiff_t>(i));
                     windows_.push_back(w);
+                    if (op == 0xA91F && w.visible && prevPtr != wPtr) {
+                        if (prevPtr) {
+                            MacEvent deact;
+                            deact.what = activateEvt;
+                            deact.message = prevPtr;
+                            deact.when = ticks_;
+                            deact.where = mousePos_;
+                            deact.modifiers = curModifiers_;
+                            events_.push_back(deact);
+                        }
+                        MacEvent act;
+                        act.what = activateEvt;
+                        act.message = wPtr;
+                        act.when = ticks_;
+                        act.where = mousePos_;
+                        act.modifiers = static_cast<uint16_t>(curModifiers_ | 0x0001u);
+                        events_.push_back(act);
+                    }
                     redrawDesktopAndWindows();
                     break;
                 }
@@ -9312,6 +9399,87 @@ bool Toolbox::handleResourceTrap(uint16_t op) {
                     }
                 }
             }
+            return true;
+        }
+        case 0xA9F2: // _Launch(A0 = LaunchParamBlock*)
+        case 0xA9F3: { // _Chain(A0 = LaunchParamBlock*)
+            uint32_t pb = cpu_.a[0] & 0x00FFFFFFu;
+            if (!pb) {
+                cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(MacVFS::paramErr));
+                return true;
+            }
+            std::string targetName;
+            int16_t vRef = 0;
+            int32_t dirID = 0;
+            if (mem_.read16(pb) == 0x4C42u) { // System 7 extended LaunchParamBlockRec ('LB')
+                uint32_t specPtr = mem_.read32(pb + 16) & 0x00FFFFFFu;
+                if (specPtr) {
+                    vRef = static_cast<int16_t>(mem_.read16(specPtr));
+                    dirID = static_cast<int32_t>(mem_.read32(specPtr + 2));
+                    targetName = mem_.readPString(specPtr + 6);
+                }
+            } else {
+                uint32_t namePtr = mem_.read32(pb) & 0x00FFFFFFu;
+                if (namePtr) targetName = mem_.readPString(namePtr);
+            }
+            if (targetName.empty()) {
+                cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(MacVFS::fnfErr));
+                return true;
+            }
+
+            // Locate target file inside MacVFS or mounted volume snapshot
+            const MacVFS::VfsNode* node = vfs_.resolveNode(vRef, dirID, targetName);
+            if (!node) node = vfs_.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::APP_DIR_ID, targetName);
+            if (!node) node = vfs_.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, targetName);
+
+            std::string launchName = targetName;
+            std::vector<uint8_t> rsrcBytes;
+            std::vector<uint8_t> dataBytes;
+            uint32_t creator = 0;
+            if (node && !node->isDir) {
+                launchName = node->name;
+                rsrcBytes = node->resFork;
+                dataBytes = node->dataFork;
+                creator = node->creator;
+            } else if (hasLastVolume_) {
+                auto eqCI = [](const std::string& a, const std::string& b) {
+                    if (a.size() != b.size()) return false;
+                    for (size_t i = 0; i < a.size(); ++i) {
+                        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                            std::tolower(static_cast<unsigned char>(b[i]))) return false;
+                    }
+                    return true;
+                };
+                for (const auto& f : lastVolume_.files) {
+                    if (f.isFolder) continue;
+                    size_t sl = f.name.find_last_of("/:");
+                    std::string leaf = (sl != std::string::npos) ? f.name.substr(sl + 1) : f.name;
+                    if (eqCI(f.name, targetName) || eqCI(leaf, targetName)) {
+                        launchName = f.name;
+                        rsrcBytes = f.resourceFork;
+                        dataBytes = f.dataFork;
+                        creator = f.creator;
+                        break;
+                    }
+                }
+            }
+            if (rsrcBytes.empty()) {
+                cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(MacVFS::fnfErr));
+                return true;
+            }
+            ResourceFork targetRf;
+            if (!targetRf.parse(rsrcBytes) || !targetRf.find(fourCC("CODE"), 0)) {
+                cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(MacVFS::resNotFound));
+                return true;
+            }
+            MountedVolume volCopy = lastVolume_;
+            bool hadVol = hasLastVolume_;
+            std::string launchErr;
+            if (!launchApplication(launchName, targetRf, launchErr, hadVol ? &volCopy : nullptr, dataBytes, creator)) {
+                cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(MacVFS::resNotFound));
+                return true;
+            }
+            cpu_.d[0] = 0;
             return true;
         }
         case 0xA9F4: { // _ExitToShell
@@ -11976,7 +12144,7 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
-        case 0xA803: { // _SndDoImmediate(chan, cmd) -> OSErr
+        case 0xA804: { // _SndDoImmediate(chan, cmd) -> OSErr
             uint32_t cmdPtr = cpu_.pop32();
             uint32_t chan   = cpu_.pop32();
             dispatchSoundCommand(chan, cmdPtr);
@@ -12040,7 +12208,7 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
-        case 0xA804: { // _SndDoCommand(chan, cmd, noWait) -> OSErr
+        case 0xA803: { // _SndDoCommand(chan, cmd, noWait) -> OSErr
             cpu_.pop16(); // noWait
             uint32_t cmdPtr = cpu_.pop32();
             uint32_t chan   = cpu_.pop32();
