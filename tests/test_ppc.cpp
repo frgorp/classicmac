@@ -11167,5 +11167,135 @@ TEST(PPCToolboxTest, Sprint37DialogCNTLVisibilityHideShowFindAndCustomNFNT) {
     EXPECT_EQ(call("LMGetWindowList", {}), 0u);
 }
 
+TEST(PPCToolboxTest, SpacewardHoParityImportsWindowListAndCallbackSafety) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.colorQD().initMainDevice(640, 480, 8);
+
+    // Build a minimal resource fork containing STR# #200 for getindstring
+    ResourceFork rf;
+    std::vector<uint8_t> strList = {0x00, 0x02, 5, 'H', 'e', 'l', 'l', 'o', 4, '4', '2', '0', '1'};
+    rf.addOrReplaceResource(fourCC("STR#"), 200, strList, "");
+    tb.vfs().initApplication("ParityTest", rf, {});
+
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) -> uint32_t {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        std::vector<uint32_t> av(args);
+        return cpu.callTVector(tv, av.data(), static_cast<uint32_t>(av.size()));
+    };
+
+    // 1. OffscreenVersion, LMGetSFSaveDisk / LMSetSFSaveDisk, getindstring, stringtonum, numtostring
+    EXPECT_EQ(call("OffscreenVersion", {}), 0x00000130u);
+    EXPECT_EQ(static_cast<int16_t>(call("LMGetSFSaveDisk", {}) & 0xFFFFu), 1);
+    call("LMSetSFSaveDisk", {2u});
+    EXPECT_EQ(static_cast<int16_t>(call("LMGetSFSaveDisk", {}) & 0xFFFFu), 2);
+
+    uint32_t cBuf = mem.newPtr(64u, true);
+    uint32_t numOut = mem.newPtr(8u, true);
+    call("getindstring", {cBuf, 200u, 2u});
+    char got[16]{};
+    mem.readBytes(cBuf, got, 5u);
+    EXPECT_STREQ(got, "4201");
+    call("stringtonum", {cBuf, numOut});
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(numOut)), 4201);
+    call("numtostring", {static_cast<uint32_t>(-987), cBuf});
+    mem.readBytes(cBuf, got, 5u);
+    EXPECT_STREQ(got, "-987");
+
+    // 2. StandardPutFile populates 88-byte StandardFileReply + PBLockRangeSync / PBUnlockRangeSync
+    uint32_t defName = mem.newPtr(32u, true);
+    mem.writePString(defName, "Milky Way");
+    uint32_t reply = mem.newPtr(88u, true);
+    call("StandardPutFile", {0u, defName, reply});
+    EXPECT_EQ(mem.read8(reply + 0u), 1u); // sfGood
+    EXPECT_EQ(mem.readPString(reply + 12u), "Milky Way");
+
+    uint32_t pb = mem.newPtr(64u, true);
+    mem.write32(pb + 36u, 512u);
+    EXPECT_EQ(static_cast<int16_t>(call("PBLockRangeSync", {pb}) & 0xFFFFu), 0);
+    EXPECT_EQ(mem.read32(pb + 40u), 512u);
+    EXPECT_EQ(static_cast<int16_t>(call("PBUnlockRangeSync", {pb}) & 0xFFFFu), 0);
+
+    // 3. PackBits / UnpackBits round-trip
+    uint32_t rawBuf = mem.newPtr(32u, true);
+    uint32_t pkBuf  = mem.newPtr(64u, true);
+    uint32_t outBuf = mem.newPtr(32u, true);
+    uint32_t srcPP  = mem.newPtr(4u, true);
+    uint32_t dstPP  = mem.newPtr(4u, true);
+    const uint8_t sample[12] = {'A', 'A', 'A', 'A', 'A', 1, 2, 3, 'Z', 'Z', 'Z', 'Z'};
+    mem.writeBytes(rawBuf, sample, 12u);
+    mem.write32(srcPP, rawBuf);
+    mem.write32(dstPP, pkBuf);
+    call("PackBits", {srcPP, dstPP, 12u});
+    EXPECT_GT(mem.read32(dstPP), pkBuf);
+    mem.write32(srcPP, pkBuf);
+    mem.write32(dstPP, outBuf);
+    call("UnpackBits", {srcPP, dstPP, 12u});
+    uint8_t unpacked[12]{};
+    mem.readBytes(outBuf, unpacked, 12u);
+    EXPECT_EQ(std::memcmp(sample, unpacked, 12u), 0);
+
+    // 4. WindowRecord.nextWindow (+144) linked list & ShowWindow/HideWindow/ShowHide RAM visible (+110)
+    uint32_t rPtr = mem.newPtr(8u, true);
+    mem.writeRect(rPtr, {40, 40, 200, 240});
+    uint32_t titleP = mem.newPtr(16u, true);
+    mem.writePString(titleP, "W1");
+    uint32_t w1 = call("NewCWindow", {0u, rPtr, titleP, 0u, 0u, 0xFFFFFFFFu, 1u, 0u});
+    mem.writePString(titleP, "W2");
+    uint32_t w2 = call("NewCWindow", {0u, rPtr, titleP, 1u, 0u, 0xFFFFFFFFu, 1u, 0u});
+    ASSERT_NE(w1, 0u);
+    ASSERT_NE(w2, 0u);
+    EXPECT_EQ(mem.read8(w1 + 110u), 0u); // hidden in RAM
+    EXPECT_EQ(mem.read8(w2 + 110u), 1u); // visible in RAM
+    EXPECT_EQ(mem.read32(lm::WindowList), w2);
+    EXPECT_EQ(mem.read32(w2 + 144u), w1); // w2->nextWindow == w1
+    EXPECT_EQ(mem.read32(w1 + 144u), 0u);
+
+    call("ShowWindow", {w1});
+    EXPECT_EQ(mem.read8(w1 + 110u), 1u);
+    call("HideWindow", {w1});
+    EXPECT_EQ(mem.read8(w1 + 110u), 0u);
+    call("ShowHide", {w1, 1u});
+    EXPECT_EQ(mem.read8(w1 + 110u), 1u);
+
+    call("SelectWindow", {w1});
+    EXPECT_EQ(mem.read32(lm::WindowList), w1);
+    EXPECT_EQ(mem.read32(w1 + 144u), w2);
+    EXPECT_EQ(mem.read32(w2 + 144u), 0u);
+
+    call("SendBehind", {w1, 0u});
+    EXPECT_EQ(mem.read32(lm::WindowList), w2);
+    EXPECT_EQ(mem.read32(w2 + 144u), w1);
+    call("DisposeWindow", {w2});
+    EXPECT_EQ(mem.read32(lm::WindowList), w1);
+    EXPECT_EQ(mem.read32(w1 + 144u), 0u);
+    call("DisposeWindow", {w1});
+    EXPECT_EQ(mem.read32(lm::WindowList), 0u);
+
+    // 5. PPCCPU::callTVector preserves non-volatile GPRs (r31) even if a callback hits maxCycles
+    using namespace ppc_asm;
+    uint32_t spinCode = mem.newPtr(16u, true);
+    uint32_t spinTV   = mem.newPtr(8u, true);
+    mem.write32(spinCode + 0u, li(31, 0x1234)); // clobber r31
+    mem.write32(spinCode + 4u, b(0));           // infinite self-branch -> hits maxCycles
+    mem.write32(spinTV + 0u, spinCode);
+    mem.write32(spinTV + 4u, 0u);
+    cpu.gpr[31] = 0xDEADBEEFu;
+    cpu.callTVector(spinTV, nullptr, 0u, 32u);
+    EXPECT_EQ(cpu.gpr[31], 0xDEADBEEFu);
+
+    // 6. Tight TickCount spin-wait advances ticks so button-flash callbacks never deadlock
+    uint32_t t0 = call("TickCount", {});
+    uint32_t tAfter = t0;
+    for (int i = 0; i < 40; ++i) tAfter = call("TickCount", {});
+    EXPECT_GT(tAfter, t0);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
 } // namespace
 } // namespace mac

@@ -2424,7 +2424,7 @@ uint32_t PPCCPU::callTVector(uint32_t tvecAddr,
     uint32_t savedCr   = cr;
     uint32_t savedXer  = xer;
     uint32_t savedR1   = gpr[1];
-    uint32_t savedRegs[13];
+    uint32_t savedRegs[32];
     std::memcpy(savedRegs, &gpr[0], sizeof(savedRegs));
     bool savedYield = yieldRequested;
     bool savedHalted = halted;

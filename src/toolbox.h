@@ -129,9 +129,11 @@ struct HLEList {
     int16_t lastClickCol = -1;
     uint32_t lastClickTick = 0;
     uint32_t ldefHandle = 0;
+    uint32_t cellsHandle = 0;
     bool ldefFailed = false;
     // Key = (uint32_t(uint16_t(row)) << 16) | uint16_t(col)
     std::unordered_map<uint32_t, std::vector<uint8_t>> cells;
+    std::unordered_map<uint32_t, int16_t> cellOffsets;
     std::unordered_map<uint32_t, bool> selected;
 };
 
@@ -152,6 +154,7 @@ struct HLEDialog {
     uint32_t itemsHandle = 0;
     int16_t defaultItem = 1;
     int16_t cancelItem = 0;
+    int16_t activeEditItem = 0;
     bool tracksCursor = false;
     std::vector<HLEDialogItem> items;
 };
@@ -435,6 +438,15 @@ private:
     uint32_t tmFinishTramp_ = 0;
     uint32_t wdefFinishTramp_ = 0;
     uint32_t aeFinishTramp_ = 0;
+    uint32_t aeMainFinishTramp_ = 0;
+    struct PendingAEMainFrame {
+        uint32_t callerPC = 0;
+        uint32_t prevType = 0;
+        uint32_t prevH = 0;
+        uint32_t aeDescPtr = 0;
+        uint32_t replyDescPtr = 0;
+    };
+    std::vector<PendingAEMainFrame> aeMainStack_;
     uint32_t nmFinishTramp_ = 0;
     uint32_t ldefFinishTramp_ = 0;
     uint32_t guestProcFinishTramp_ = 0;
@@ -865,7 +877,8 @@ private:
     void drawControl(HLEControl& c);
     void drawWindowChrome(HLEWindow& w, bool active, bool eraseContent);
     void drawGrowIcon(HLEWindow& w, bool active);
-    void syncListRecordToRam(const HLEList& lst);
+    void syncListRecordToRam(HLEList& lst);
+    void syncWindowListLinks();
     void clampListScroll(HLEList& lst);
     void drawList(HLEList& lst);
 

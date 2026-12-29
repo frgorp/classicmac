@@ -13143,5 +13143,147 @@ TEST(ToolboxAppsTest, TopMapHndlChainAndInverRgnA8D5S37) {
     EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(SENTINEL)), 0x1234ABCDu);
 }
 
+TEST(ToolboxAppsTest, WindowListNextLinksLockRangeAndDialogEditText) {
+    // Verifies:
+    // 1. WindowRecord.nextWindow (+144) linked list stays in z-order across NewCWindow/SelectWindow/SendBehind/DisposWindow.
+    // 2. _HFSDispatch selectors 0x0010 (PBLockRange) and 0x0011 (PBUnlockRange) return noErr + ioActCount = ioReqCount.
+    // 3. _ModalDialog supports live editText typing + Backspace + Return -> _GetIText returns typed string.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t W1 = -40, W2 = -44, NEXT_A = -48, NEXT_B = -52, LOCK_ERR = -56, LOCK_ACT = -60;
+    constexpr int16_t UNLOCK_ERR = -64, DLG = -68, HIT = -72, ITYPE = -76, IH = -80;
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA8FE);               // _InitFonts
+    a.trap(0xA912);               // _InitWindows
+    a.trap(0xA930);               // _InitMenus
+    a.trap(0xA9CC);               // _TEInit
+    a.clrL_to_sp(); a.trap(0xA97B); // _InitDialogs
+
+    // Create two windows W1, W2 -> WindowList == W2, W2->nextWindow == W1
+    auto pushNewWin = [&](int16_t outDisp) {
+        a.clrL_to_sp();
+        a.clrL_to_sp(); // wStorage
+        a.pea_pc("win_rect");
+        a.pea_pc("win_title");
+        a.moveW_imm_to_sp(0x0100); // visible
+        a.moveW_imm_to_sp(0);      // procID
+        a.moveL_imm_to_sp(0xFFFFFFFFu);
+        a.moveW_imm_to_sp(0x0100); // goAway
+        a.clrL_to_sp();            // refCon
+        a.trap(0xAA45);            // _NewCWindow
+        a.moveL_from_sp(0);
+        a.moveL_d_a5(0, outDisp);
+    };
+    pushNewWin(W1);
+    pushNewWin(W2);
+    // Read W2->nextWindow (+144) into NEXT_A
+    a.moveL_a5_a(W2, 0);
+    a.emit16(0x2B68); a.emit16(144); a.emit16(static_cast<uint16_t>(NEXT_A));
+    // SelectWindow(W1) -> now W1->nextWindow (+144) should be W2!
+    a.moveL_a5_to_sp(W1); a.trap(0xA91F);
+    a.moveL_a5_a(W1, 0);
+    a.emit16(0x2B68); a.emit16(144); a.emit16(static_cast<uint16_t>(NEXT_B));
+    a.moveL_a5_to_sp(W1); a.trap(0xA914);
+    a.moveL_a5_to_sp(W2); a.trap(0xA914);
+
+    // Exercise _HFSDispatch 0x0010 (PBLockRange) & 0x0011 (PBUnlockRange)
+    a.lea_a5(-200, 0);
+    a.moveL_imm_d(256u, 1);
+    a.emit16(0x2141); a.emit16(36); // MOVE.L D1, 36(A0) (ioReqCount = 256)
+    a.moveW_imm_d(0x0010, 0); a.trap(0xA260); // PBLockRange
+    a.moveW_d_a5(0, LOCK_ERR);
+    a.emit16(0x2B68); a.emit16(40); a.emit16(static_cast<uint16_t>(LOCK_ACT));
+    a.moveW_imm_d(0x0011, 0); a.trap(0xA260); // PBUnlockRange
+    a.moveW_d_a5(0, UNLOCK_ERR);
+
+    // Open DLOG #300 with OK button (#1) and EditText (#2), run _ModalDialog, read _GetIText into -320(A5)
+    a.clrL_to_sp();
+    a.moveW_imm_to_sp(300);
+    a.clrL_to_sp();
+    a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.trap(0xA97C); // _GetNewDialog
+    a.moveL_from_sp(0); a.moveL_d_a5(0, DLG);
+
+    a.clrL_to_sp(); // filterProc = nil
+    a.pea_a5(HIT);
+    a.trap(0xA991); // _ModalDialog
+
+    a.moveL_a5_to_sp(DLG);
+    a.moveW_imm_to_sp(2); // editText item #2
+    a.pea_a5(ITYPE);
+    a.pea_a5(IH);
+    a.pea_a5(-240);
+    a.trap(0xA98D); // _GetDItem
+
+    a.moveL_a5_to_sp(IH);
+    a.pea_a5(-320);
+    a.trap(0xA990); // _GetIText
+
+    a.moveL_a5_to_sp(DLG); a.trap(0xA983); // _DisposDialog
+    a.trap(0xA9F4); // _ExitToShell
+
+    a.label("win_rect");  a.emit16(40); a.emit16(40); a.emit16(140); a.emit16(240);
+    a.label("win_title"); a.emitPString("Win");
+
+    ResourceFork rf = a.buildMacApp(1024);
+    // Add DLOG #300 + DITL #300 (Item 1: OK btn, Item 2: EditText)
+    std::vector<uint8_t> dlog = {
+        0x00, 0x3C, 0x00, 0x50, 0x00, 0xC8, 0x01, 0x90, // bounds (60,80,200,400)
+        0x00, 0x01,                                     // procID = dBoxProc
+        0x01, 0x00,                                     // visible = true
+        0x00, 0x00,                                     // goAway = false
+        0x00, 0x00, 0x00, 0x00,                         // refCon
+        0x01, 0x2C,                                     // itemsID = 300
+        0x00                                            // title = ""
+    };
+    std::vector<uint8_t> ditl = {
+        0x00, 0x01,                                     // count - 1 = 1 (2 items)
+        // Item 1: Button "OK"
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x64, 0x00, 0xD0, 0x00, 0x78, 0x01, 0x20,
+        0x04, 0x02, 'O', 'K',
+        // Item 2: EditText ""
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x20, 0x00, 0x14, 0x00, 0x34, 0x01, 0x00,
+        0x10, 0x00
+    };
+    rf.addOrReplaceResource(fourCC("DLOG"), 300, dlog, "");
+    rf.addOrReplaceResource(fourCC("DITL"), 300, ditl, "");
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("Spaceward68kParity", rf, err)) << err;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+
+    // Run until _ModalDialog yields
+    for (int f = 0; f < 4; ++f) tb.tickFrame(50000);
+    ASSERT_TRUE(tb.isAppRunning());
+
+    // Type "Ho!x", Backspace, Return!
+    for (char ch : std::string("Ho!x")) {
+        tb.postKeyDown(static_cast<uint8_t>(ch), 0, 0);
+        tb.tickFrame(50000);
+    }
+    tb.postKeyDown(0x08, 0x33, 0); tb.tickFrame(50000); // Backspace deletes 'x'
+    tb.postKeyDown('\r', 0x24, 0);
+    for (int f = 0; f < 6 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+    uint32_t w1 = mem.read32(a5 + static_cast<uint32_t>(W1));
+    uint32_t w2 = mem.read32(a5 + static_cast<uint32_t>(W2));
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(NEXT_A)), w1);
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(NEXT_B)), w2);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(LOCK_ERR))), 0);
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(LOCK_ACT)), 256u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(UNLOCK_ERR))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(HIT))), 1);
+    EXPECT_EQ(mem.readPString(a5 - 320u), "Ho!");
+}
+
 } // namespace
 } // namespace mac

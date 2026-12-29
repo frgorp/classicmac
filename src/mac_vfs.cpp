@@ -2814,6 +2814,11 @@ int16_t MacVFS::handleHFSDispatch(M68kCPU& cpu, Memory& mem, bool isHFS) {
         case 0x0009: return pbGetCatInfo(pb, mem);
         case 0x000A: return pbSetCatInfo(pb, mem);
         case 0x000B: return noErr; // PBSetVolInfo
+        case 0x0010: // PBLockRange
+        case 0x0011: { // PBUnlockRange
+            mem.write32(pb + 40, mem.read32(pb + 36)); // ioActCount = ioReqCount
+            return noErr;
+        }
         case 0x001A: return pbOpenFork(pb, isHFS, false, mem); // PBOpenDF (0xA060) vs PBHOpenDF (0xA260)
         case 0x0018: return pbCatSearch(pb, mem);             // PBCatSearch
         case 0x001B: return pbMakeFSSpec(pb, mem);            // FSMakeFSSpec

@@ -110,6 +110,7 @@ struct PPCDialog {
     uint32_t itemsHandle  = 0;
     int16_t  defaultItem  = 1;
     int16_t  cancelItem   = 0;
+    int16_t  activeEditItem = 0;
     bool     tracksCursor = false;
     std::vector<PPCDialogItem> items;
 };
@@ -739,6 +740,20 @@ private:
     bool idleInEventLoop_ = false;
     bool breakOnEvent_ = false;
     bool breakOnEventHit_ = false;
+    uint32_t lastModalDialogPtr_ = 0;
+    uint32_t lastModalDrawTick_ = 0xFFFFFFFFu;
+    uint32_t lastModalNullFilterTick_ = 0xFFFFFFFFu;
+    uint32_t consecutiveTickPolls_ = 0;
+    struct PendingAEFrame {
+        uint32_t callerLr  = 0;
+        uint32_t callerToc = 0;
+        uint32_t callerSp  = 0;
+        uint32_t aeBuf     = 0;
+        uint32_t evH       = 0;
+        uint32_t repH      = 0;
+    };
+    std::vector<PendingAEFrame> aeCallStack_;
+    uint32_t aeFinishStubAddr_ = 0;
 
     // Threads Manager (ThreadsLib), QuickTime (QuickTimeLib), Speech (SpeechLib) & Balloon Help state
     struct PPCThread {
@@ -800,6 +815,7 @@ private:
     void     setRegionRect(uint32_t rgnHandle, const MacRect& r);
     PPCWindow* findWindow(uint32_t ptr);
     PPCWindow* frontWindow();
+    void     syncWindowListLinks();
     PPCDialog* findDialog(uint32_t ptr);
     static bool windowHasGrowBox(int16_t procID);
     static bool windowHasZoomBox(int16_t procID);

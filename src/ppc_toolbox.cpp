@@ -118,6 +118,7 @@ void PPCToolbox::reset() {
     stubs_.push_back(StubBinding{}); // index 0 unused (stubIds are 1-based)
 
     windows_.clear();
+    syncWindowListLinks();
     menus_.clear();
     menuBar_.clear();
     controls_.clear();
@@ -127,6 +128,12 @@ void PPCToolbox::reset() {
     pixMapStates_.clear();
     deskCPatHandle_ = 0;
     stdFilterTVec_ = 0;
+    lastModalDialogPtr_ = 0;
+    lastModalDrawTick_ = 0xFFFFFFFFu;
+    lastModalNullFilterTick_ = 0xFFFFFFFFu;
+    consecutiveTickPolls_ = 0;
+    aeCallStack_.clear();
+    aeFinishStubAddr_ = 0;
     lists_.clear();
     for (auto& s : paramText_) s.clear();
     events_.clear();
@@ -923,9 +930,10 @@ void PPCToolbox::handleImportCall(uint32_t stubId) {
     // (WaitNextEvent / GetNextEvent / EventAvail / TickCount / WebPoll) with live (xN) counters!
     const bool isIdleSym = (sb.symbol == "WaitNextEvent" || sb.symbol == "GetNextEvent" ||
                             sb.symbol == "EventAvail"    || sb.symbol == "TickCount" ||
-                            sb.symbol == "WebPoll");
+                            sb.symbol == "WebPoll"       || sb.symbol == "ModalDialog");
     const uint32_t callPc = (cpu_.pc >= 4u) ? (cpu_.pc - 4u) : cpu_.pc;
     const uint32_t callLr = cpu_.lr;
+    if (sb.symbol != "TickCount" && sb.symbol != "LMGetTicks") consecutiveTickPolls_ = 0;
     if (!isIdleSym) idleInEventLoop_ = false;
 
     bool mergedIdle = false;
@@ -1833,7 +1841,7 @@ void PPCToolbox::moveWindowInternal(uint32_t winPtr, int16_t h, int16_t v, bool 
                 mem_.write8(tmp.ptr + 111u, 1u);
                 windows_.erase(windows_.begin() + static_cast<ptrdiff_t>(i));
                 windows_.push_back(tmp);
-                mem_.write32(lm::WindowList, windows_.back().ptr);
+                syncWindowListLinks();
                 break;
             }
         }
@@ -2768,6 +2776,18 @@ uint32_t PPCToolbox::loadSystemFallbackResource(uint32_t type, int16_t id) {
     return h;
 }
 
+void PPCToolbox::syncWindowListLinks() {
+    uint32_t head = windows_.empty() ? 0u : windows_.back().ptr;
+    mem_.write32(lm::WindowList, head);
+    for (size_t i = windows_.size(); i > 0; --i) {
+        uint32_t cur  = windows_[i - 1].ptr;
+        uint32_t next = (i >= 2) ? windows_[i - 2].ptr : 0u;
+        if (cur && cur + 148u <= RAM_SIZE) {
+            mem_.write32(cur + 144u, next); // WindowRecord.nextWindow
+        }
+    }
+}
+
 void PPCToolbox::drawAppChrome() {
     qd_.clearTargetSurface();
     qd_.resetClip();
@@ -2787,7 +2807,13 @@ void PPCToolbox::drawAppChrome() {
             filledDesk = true;
         }
     }
-    if (!filledDesk) qd_.fillRect(desk, QuickDraw::PAT_GRAY);
+    if (!filledDesk) {
+        if (qd_.colorMode()) {
+            qd_.fillPatternColor(desk, QuickDraw::PAT_GRAY, {74, 108, 168}, {132, 162, 206});
+        } else {
+            qd_.fillRect(desk, QuickDraw::PAT_GRAY);
+        }
+    }
     drawAppMenuBar();
     for (size_t i = 0; i < windows_.size(); ++i) {
         if (!windows_[i].visible) continue;
@@ -2924,7 +2950,7 @@ uint32_t PPCToolbox::createWindowInternal(uint32_t wStorage, const MacRect& rawB
         }
     }
     windows_.push_back(w);
-    mem_.write32(lm::WindowList, windows_.back().ptr);
+    syncWindowListLinks();
 
     if (visible) {
         drawWindowChrome(windows_.back(), true, true);
@@ -3244,8 +3270,50 @@ void PPCToolbox::drawDialog(uint32_t dlgPtr) {
     PPCDialog* dlg = findDialog(dlgPtr);
     if (!dlg) return;
     uint32_t savedPort = currentPort_;
+    PortSurface savedSurf = qd_.targetSurface();
+    GrafState savedState = qd_.state();
     currentPort_ = dlgPtr;
-    cqd_.syncQuickDrawFromPort(dlgPtr);
+    qd_.clearTargetSurface();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+    qd_.setForeColor({0, 0, 0});
+    qd_.setBackColor({255, 255, 255});
+    if (const auto* w = findWindow(dlgPtr)) {
+        dlg->bounds = w->contentRect;
+    }
+    const MacRect& r = dlg->bounds;
+    if (dlg->procID == 1 || dlg->procID == 2 || dlg->procID == 3) {
+        if (dlg->procID == 1) {
+            qd_.fillRect({static_cast<int16_t>(r.top + 3), r.right,
+                          static_cast<int16_t>(r.bottom + 3), static_cast<int16_t>(r.right + 3)}, QuickDraw::PAT_BLACK);
+            qd_.fillRect({r.bottom, static_cast<int16_t>(r.left + 3),
+                          static_cast<int16_t>(r.bottom + 3), static_cast<int16_t>(r.right + 3)}, QuickDraw::PAT_BLACK);
+        }
+        qd_.fillRect(r, QuickDraw::PAT_WHITE);
+        qd_.frameRect(r);
+        if (dlg->procID == 1) {
+            qd_.frameRect({static_cast<int16_t>(r.top + 3), static_cast<int16_t>(r.left + 3),
+                           static_cast<int16_t>(r.bottom - 3), static_cast<int16_t>(r.right - 3)});
+        }
+    }
+    qd_.setClipRect(r);
+    qd_.setOrigin(r.left, r.top);
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+
+    auto substParams = [&](std::string s) {
+        for (int p = 0; p < 4; ++p) {
+            std::string tok = "^" + std::to_string(p);
+            size_t pos = 0;
+            while ((pos = s.find(tok, pos)) != std::string::npos) {
+                s.replace(pos, 2, paramText_[p]);
+                pos += paramText_[p].size();
+            }
+        }
+        return s;
+    };
+
     for (size_t i = 0; i < dlg->items.size(); ++i) {
         const auto& it = dlg->items[i];
         if (it.hidden) continue;
@@ -3258,23 +3326,88 @@ void PPCToolbox::drawDialog(uint32_t dlgPtr) {
             for (const auto& c : controls_) {
                 if (c.handle == it.handle) { checked = (c.value != 0); break; }
             }
-            qd_.drawCheckbox(it.box.left, it.box.top, it.text, checked);
+            if (baseType == 5) {
+                qd_.drawCheckbox(it.box.left, it.box.top, it.text, checked);
+            } else {
+                MacRect rb = {static_cast<int16_t>(it.box.top + 2), it.box.left,
+                              static_cast<int16_t>(it.box.top + 14), static_cast<int16_t>(it.box.left + 12)};
+                qd_.frameOval(rb);
+                if (checked) {
+                    qd_.fillOval({static_cast<int16_t>(rb.top + 3), static_cast<int16_t>(rb.left + 3),
+                                  static_cast<int16_t>(rb.bottom - 3), static_cast<int16_t>(rb.right - 3)},
+                                 QuickDraw::PAT_BLACK);
+                }
+                qd_.drawStringAt(static_cast<int16_t>(it.box.left + 18), static_cast<int16_t>(it.box.top + 12), it.text);
+            }
         } else if (baseType == 7 && it.handle) {
             if (const auto* c = findControlByHandle(it.handle)) drawControl(*c);
+        } else if (baseType == 32 && it.handle) {
+            uint32_t ip = mem_.derefHandle(it.handle);
+            if (ip && mem_.getHandleSize(it.handle) >= 128u) {
+                uint8_t iconBits[128];
+                mem_.readBytes(ip, iconBits, 128u);
+                qd_.drawIcon32(iconBits, nullptr, it.box.left, it.box.top, false);
+            }
         } else if (baseType == 8 || baseType == 16) {
-            qd_.drawStringAt(it.box.left, static_cast<int16_t>(it.box.top + 12), it.text);
+            if (baseType == 16) {
+                qd_.fillRect(it.box, QuickDraw::PAT_WHITE);
+                qd_.frameRect(it.box);
+            }
+            std::string txt = substParams(it.text);
+            if (baseType == 16) {
+                qd_.drawStringAt(static_cast<int16_t>(it.box.left + 3), static_cast<int16_t>(it.box.top + 12), txt);
+                if (dlg->activeEditItem == static_cast<int16_t>(i + 1)) {
+                    int tw = BitmapFonts::stringWidth(FONT_CHICAGO, txt);
+                    int cx = std::min<int>(it.box.right - 2, it.box.left + 3 + tw);
+                    qd_.moveTo(static_cast<int16_t>(cx), static_cast<int16_t>(it.box.top + 2));
+                    qd_.lineTo(static_cast<int16_t>(cx), static_cast<int16_t>(it.box.bottom - 2));
+                }
+            } else {
+                int maxW = std::max(24, it.box.width() - 4);
+                int curY = it.box.top + 12;
+                size_t p = 0;
+                while (p < txt.size() && curY <= it.box.bottom + 4) {
+                    size_t lineEnd = p;
+                    size_t lastSpace = std::string::npos;
+                    while (lineEnd < txt.size() && txt[lineEnd] != '\r' && txt[lineEnd] != '\n') {
+                        if (txt[lineEnd] == ' ') lastSpace = lineEnd;
+                        std::string cand = txt.substr(p, lineEnd - p + 1);
+                        if (BitmapFonts::stringWidth(FONT_CHICAGO, cand) > maxW && lineEnd > p) {
+                            if (lastSpace != std::string::npos && lastSpace > p) lineEnd = lastSpace;
+                            break;
+                        }
+                        ++lineEnd;
+                    }
+                    qd_.drawStringAt(static_cast<int16_t>(it.box.left + 2), static_cast<int16_t>(curY),
+                                     txt.substr(p, lineEnd - p));
+                    p = lineEnd;
+                    while (p < txt.size() && (txt[p] == ' ' || txt[p] == '\r' || txt[p] == '\n')) ++p;
+                    curY += 14;
+                }
+            }
         } else if (baseType == 64 && it.handle) {
             PictDecoder::drawPicture(mem_, qd_, cqd_, dlgPtr, it.handle, it.box);
         } else if (baseType == 0 && it.handle) {
             // UserItem UPP callback: void myUserItem(DialogPtr dlg, short itemNo)
             uint32_t tvec = resolveUPPToTVector(it.handle);
             if (tvec) {
+                cqd_.syncQuickDrawFromPort(dlgPtr);
                 uint32_t cbArgs[2] = {dlgPtr, static_cast<uint32_t>(i + 1)};
                 cpu_.callTVector(tvec, cbArgs, 2u);
+                qd_.clearTargetSurface();
+                qd_.setClipRect(r);
+                qd_.setOrigin(r.left, r.top);
+                qd_.penNormal();
+                qd_.setForeColor({0, 0, 0});
+                qd_.setBackColor({255, 255, 255});
+                qd_.state().txFont = FONT_CHICAGO;
+                qd_.state().txMode = srcOr;
             }
         }
     }
     currentPort_ = savedPort;
+    qd_.setTargetSurface(savedSurf);
+    qd_.state() = savedState;
     if (savedPort) cqd_.syncQuickDrawFromPort(savedPort);
 }
 
@@ -3989,6 +4122,12 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint32_t d = tb.mem_.read32(0x0398u);
         tb.retU32(d ? d : static_cast<uint32_t>(tb.vfs_.curDirID()));
     });
+    reg("LMSetCurDirStore",[](PPCToolbox& tb) { tb.mem_.write32(0x0398u, tb.argU32(0)); });
+    reg("LMGetSFSaveDisk", [](PPCToolbox& tb) {
+        int16_t sd = static_cast<int16_t>(tb.mem_.read16(0x0214u));
+        tb.retI16(sd != 0 ? sd : static_cast<int16_t>(-MacVFS::DEFAULT_VREFNUM));
+    });
+    reg("LMSetSFSaveDisk", [](PPCToolbox& tb) { tb.mem_.write16(0x0214u, tb.argU16(0)); });
     reg("GetSysFont",      [](PPCToolbox& tb) { tb.retI16(FONT_CHICAGO); });
     reg("GetSysDirection", [](PPCToolbox& tb) { tb.retI16(0); });
     reg("SetA5",           [](PPCToolbox& tb) {
@@ -5276,6 +5415,59 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     });
 
     // GWorld / Offscreen
+    reg("PackBits", [](PPCToolbox& tb) {
+        uint32_t srcPP = tb.argU32(0), dstPP = tb.argU32(1);
+        int16_t srcBytes = tb.argI16(2);
+        if (!srcPP || !dstPP || srcBytes <= 0) return;
+        uint32_t sp = tb.mem_.read32(srcPP);
+        uint32_t dp = tb.mem_.read32(dstPP);
+        int i = 0;
+        while (i < srcBytes) {
+            uint8_t b = tb.mem_.read8(sp + static_cast<uint32_t>(i));
+            int run = 1;
+            while (i + run < srcBytes && run < 128 && tb.mem_.read8(sp + static_cast<uint32_t>(i + run)) == b) ++run;
+            if (run >= 3) {
+                tb.mem_.write8(dp++, static_cast<uint8_t>(257 - run));
+                tb.mem_.write8(dp++, b);
+                i += run;
+            } else {
+                int litStart = i, litLen = 0;
+                while (i < srcBytes && litLen < 128) {
+                    uint8_t c = tb.mem_.read8(sp + static_cast<uint32_t>(i));
+                    int r = 1;
+                    while (i + r < srcBytes && r < 3 && tb.mem_.read8(sp + static_cast<uint32_t>(i + r)) == c) ++r;
+                    if (r >= 3) break;
+                    ++i; ++litLen;
+                }
+                tb.mem_.write8(dp++, static_cast<uint8_t>(litLen - 1));
+                for (int k = 0; k < litLen; ++k) tb.mem_.write8(dp++, tb.mem_.read8(sp + static_cast<uint32_t>(litStart + k)));
+            }
+        }
+        tb.mem_.write32(srcPP, sp + static_cast<uint32_t>(srcBytes));
+        tb.mem_.write32(dstPP, dp);
+    });
+    reg("UnpackBits", [](PPCToolbox& tb) {
+        uint32_t srcPP = tb.argU32(0), dstPP = tb.argU32(1);
+        int16_t dstBytes = tb.argI16(2);
+        if (!srcPP || !dstPP || dstBytes <= 0) return;
+        uint32_t sp = tb.mem_.read32(srcPP);
+        uint32_t dp = tb.mem_.read32(dstPP);
+        int written = 0;
+        while (written < dstBytes) {
+            int8_t hdr = static_cast<int8_t>(tb.mem_.read8(sp++));
+            if (hdr >= 0) {
+                int n = static_cast<int>(hdr) + 1;
+                for (int k = 0; k < n && written < dstBytes; ++k, ++written) tb.mem_.write8(dp++, tb.mem_.read8(sp++));
+            } else if (hdr != -128) {
+                int n = 1 - static_cast<int>(hdr);
+                uint8_t val = tb.mem_.read8(sp++);
+                for (int k = 0; k < n && written < dstBytes; ++k, ++written) tb.mem_.write8(dp++, val);
+            }
+        }
+        tb.mem_.write32(srcPP, sp);
+        tb.mem_.write32(dstPP, dp);
+    });
+    reg("OffscreenVersion", [](PPCToolbox& tb) { tb.retI32(0x00000130); });
     reg("NewGWorld", [](PPCToolbox& tb) {
         uint32_t outGwPtr = tb.argU32(0);
         int16_t  depth    = tb.argI16(1);
@@ -5715,36 +5907,54 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint32_t p = tb.argU32(0);
         tb.windows_.erase(std::remove_if(tb.windows_.begin(), tb.windows_.end(),
             [p](const PPCWindow& w) { return w.ptr == p; }), tb.windows_.end());
+        tb.syncWindowListLinks();
         tb.mem_.disposePtr(p);
     });
     reg("CloseWindow", [](PPCToolbox& tb) {
         uint32_t p = tb.argU32(0);
         tb.windows_.erase(std::remove_if(tb.windows_.begin(), tb.windows_.end(),
             [p](const PPCWindow& w) { return w.ptr == p; }), tb.windows_.end());
+        tb.syncWindowListLinks();
     });
     reg("ShowWindow", [](PPCToolbox& tb) {
         if (auto* w = tb.findWindow(tb.argU32(0))) {
-            w->visible = true; w->needsUpdate = true;
+            bool wasVis = w->visible;
+            w->visible = true;
+            w->needsUpdate = true;
+            tb.mem_.write8(w->ptr + 110u, 1u);
+            if (uint32_t ur = tb.mem_.read32(w->ptr + 122u)) tb.setRegionRect(ur, w->contentRect);
             if (auto* d = tb.findDialog(w->ptr)) d->visible = true;
-            tb.drawWindowChrome(*w, true, !w->frameDrawn);
-            w->frameDrawn = true;
+            if (!wasVis) {
+                tb.drawWindowChrome(*w, tb.frontWindow() == w, !w->frameDrawn);
+                w->frameDrawn = true;
+            }
         }
     });
     reg("HideWindow",   [](PPCToolbox& tb) {
         if (auto* w = tb.findWindow(tb.argU32(0))) {
+            bool wasVis = w->visible;
             w->visible = false;
+            tb.mem_.write8(w->ptr + 110u, 0u);
             if (auto* d = tb.findDialog(w->ptr)) d->visible = false;
+            if (wasVis) tb.drawAppChrome();
         }
     });
     reg("ShowHide", [](PPCToolbox& tb) {
         if (auto* w = tb.findWindow(tb.argU32(0))) {
+            bool wasVis = w->visible;
             bool vis = tb.argBool(1);
             w->visible = vis;
+            tb.mem_.write8(w->ptr + 110u, vis ? 1u : 0u);
             if (auto* d = tb.findDialog(w->ptr)) d->visible = vis;
             if (vis) {
                 w->needsUpdate = true;
-                tb.drawWindowChrome(*w, tb.frontWindow() == w, !w->frameDrawn);
-                w->frameDrawn = true;
+                if (uint32_t ur = tb.mem_.read32(w->ptr + 122u)) tb.setRegionRect(ur, w->contentRect);
+                if (!wasVis) {
+                    tb.drawWindowChrome(*w, tb.frontWindow() == w, !w->frameDrawn);
+                    w->frameDrawn = true;
+                }
+            } else if (wasVis) {
+                tb.drawAppChrome();
             }
         }
     });
@@ -5768,7 +5978,7 @@ void PPCToolbox::registerInterfaceLibHandlers() {
                     tb.mem_.write8(tmp.ptr + 111u, 1u);
                     tb.windows_.erase(tb.windows_.begin() + static_cast<ptrdiff_t>(i));
                     tb.windows_.push_back(tmp);
-                    tb.mem_.write32(lm::WindowList, tb.windows_.back().ptr);
+                    tb.syncWindowListLinks();
                     if (tmp.visible) tb.drawWindowChrome(tb.windows_.back(), true, false);
                 }
                 break;
@@ -5782,8 +5992,26 @@ void PPCToolbox::registerInterfaceLibHandlers() {
                 PPCWindow tmp = tb.windows_[i];
                 tb.windows_.erase(tb.windows_.begin() + static_cast<ptrdiff_t>(i));
                 tb.windows_.push_back(tmp);
+                tb.syncWindowListLinks();
                 break;
             }
+        }
+    });
+    reg("SendBehind", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0), behind = tb.argU32(1);
+        auto it = std::find_if(tb.windows_.begin(), tb.windows_.end(),
+            [p](const PPCWindow& w) { return w.ptr == p; });
+        if (it != tb.windows_.end()) {
+            PPCWindow tmp = *it;
+            tb.windows_.erase(it);
+            if (behind == 0u) {
+                tb.windows_.insert(tb.windows_.begin(), tmp);
+            } else {
+                auto bit = std::find_if(tb.windows_.begin(), tb.windows_.end(),
+                    [behind](const PPCWindow& w) { return w.ptr == behind; });
+                tb.windows_.insert(bit, tmp);
+            }
+            tb.syncWindowListLinks();
         }
     });
     reg("BeginUpdate",  [](PPCToolbox& tb) { if (auto* w = tb.findWindow(tb.argU32(0))) w->needsUpdate = false; });
@@ -8384,9 +8612,15 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - tb.launchTime_).count();
         uint32_t wallTicks = static_cast<uint32_t>(std::max<int64_t>(0, elapsedUs) * 60LL / 1000000LL);
-        uint32_t t = std::max(tb.ticks_, wallTicks);
-        tb.mem_.write32(lm::Ticks, t);
-        tb.retU32(t);
+        if (wallTicks > tb.ticks_) tb.ticks_ = wallTicks;
+        // Advance 1 tick when spinning in a tight TickCount() busy-wait loop
+        // (e.g. ModalFilterProc button flash delays inside callTVector) so callbacks never time out!
+        if (++tb.consecutiveTickPolls_ >= 32u) {
+            ++tb.ticks_;
+            tb.consecutiveTickPolls_ = 0;
+        }
+        tb.mem_.write32(lm::Ticks, tb.ticks_);
+        tb.retU32(tb.ticks_);
     });
     reg("Delay",        [](PPCToolbox& tb) {
         uint32_t numTicks = tb.argU32(0);
@@ -8570,8 +8804,22 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("NumToString", [](PPCToolbox& tb) {
         tb.mem_.writePString(tb.argU32(1), std::to_string(tb.argI32(0)));
     });
+    reg("numtostring", [](PPCToolbox& tb) {
+        if (uint32_t dst = tb.argU32(1)) {
+            std::string s = std::to_string(tb.argI32(0));
+            tb.mem_.writeBytes(dst, s.data(), static_cast<uint32_t>(s.size()));
+            tb.mem_.write8(dst + static_cast<uint32_t>(s.size()), 0u);
+        }
+    });
     reg("StringToNum", [](PPCToolbox& tb) {
         std::string s = tb.mem_.readPString(tb.argU32(0));
+        long long v = std::strtoll(s.c_str(), nullptr, 10);
+        if (v < INT32_MIN) v = INT32_MIN;
+        if (v > INT32_MAX) v = INT32_MAX;
+        if (tb.argU32(1)) tb.mem_.write32(tb.argU32(1), static_cast<uint32_t>(static_cast<int32_t>(v)));
+    });
+    reg("stringtonum", [](PPCToolbox& tb) {
+        std::string s = tb.argU32(0) ? tb.readCString(tb.argU32(0), 255) : std::string();
         long long v = std::strtoll(s.c_str(), nullptr, 10);
         if (v < INT32_MIN) v = INT32_MIN;
         if (v > INT32_MAX) v = INT32_MAX;
@@ -9140,6 +9388,26 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         }
         if (outStr) tb.mem_.writePString(outStr, found);
     });
+    reg("getindstring", [](PPCToolbox& tb) {
+        uint32_t outStr = tb.argU32(0); int16_t listID = tb.argI16(1), idx = tb.argI16(2);
+        std::string found;
+        if (auto* rf = tb.vfs_.appResourceFork()) {
+            if (const auto* e = rf->find(fourCC("STR#"), listID); e && e->data.size() >= 2u) {
+                int count = (e->data[0] << 8) | e->data[1];
+                size_t pos = 2u;
+                for (int i = 1; i <= count && pos < e->data.size(); ++i) {
+                    uint8_t sl = e->data[pos++];
+                    if (pos + sl > e->data.size()) break;
+                    if (i == idx) { found.assign(reinterpret_cast<const char*>(e->data.data() + pos), sl); break; }
+                    pos += sl;
+                }
+            }
+        }
+        if (outStr) {
+            if (!found.empty()) tb.mem_.writeBytes(outStr, found.data(), static_cast<uint32_t>(found.size()));
+            tb.mem_.write8(outStr + static_cast<uint32_t>(found.size()), 0u);
+        }
+    });
 
     // ---- Controls, Dialogs, TextEdit, Scrap ----
     reg("NewControl", [](PPCToolbox& tb) {
@@ -9385,7 +9653,7 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             [p](const PPCDialog& d) { return d.ptr == p; }), tb.dialogs_.end());
         tb.windows_.erase(std::remove_if(tb.windows_.begin(), tb.windows_.end(),
             [p](const PPCWindow& w) { return w.ptr == p; }), tb.windows_.end());
-        tb.mem_.write32(lm::WindowList, tb.windows_.empty() ? 0u : tb.windows_.back().ptr);
+        tb.syncWindowListLinks();
         tb.mem_.disposePtr(p);
         tb.drawAppChrome();
     });
@@ -9397,7 +9665,7 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             [p](const PPCDialog& d) { return d.ptr == p; }), tb.dialogs_.end());
         tb.windows_.erase(std::remove_if(tb.windows_.begin(), tb.windows_.end(),
             [p](const PPCWindow& w) { return w.ptr == p; }), tb.windows_.end());
-        tb.mem_.write32(lm::WindowList, tb.windows_.empty() ? 0u : tb.windows_.back().ptr);
+        tb.syncWindowListLinks();
         tb.drawAppChrome();
     });
     reg("DrawDialog",   [](PPCToolbox& tb) { tb.drawDialog(tb.argU32(0)); });
@@ -9407,21 +9675,174 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint32_t itemHitPtr = tb.argU32(1);
         uint32_t dlgPtr = tb.dialogs_.empty() ? tb.currentPort_ : tb.dialogs_.back().ptr;
         PPCDialog* d = tb.findDialog(dlgPtr);
-        int16_t hitItem = (d && d->defaultItem > 0) ? d->defaultItem : 1;
+        if (d) {
+            d->visible = true;
+            if (auto* w = tb.findWindow(d->ptr)) {
+                w->visible = true;
+                d->bounds = w->contentRect;
+            }
+            if (d->activeEditItem <= 0) {
+                for (size_t i = 0; i < d->items.size(); ++i) {
+                    if (!d->items[i].hidden && (d->items[i].itemType & 0x7F) == 16) {
+                        d->activeEditItem = static_cast<int16_t>(i + 1);
+                        break;
+                    }
+                }
+            }
+            if (d->ptr != tb.lastModalDialogPtr_ || tb.ticks_ != tb.lastModalDrawTick_) {
+                tb.drawDialog(d->ptr);
+                tb.lastModalDialogPtr_ = d->ptr;
+                tb.lastModalDrawTick_ = tb.ticks_;
+            }
+        }
+        uint32_t filterTVec = tb.resolveUPPToTVector(filterUPP);
+        int16_t hitItem = 0;
+        bool handled = false;
         uint32_t evtBuf = tb.mem_.newPtr(20u, true);
         uint32_t itemOut = evtBuf + 16u;
-        tb.mem_.write16(itemOut, static_cast<uint16_t>(hitItem));
-        tb.nextEventInternal(0xFFFFu, evtBuf, true);
-        bool handled = false;
-        uint32_t filterTVec = tb.resolveUPPToTVector(filterUPP);
-        if (filterTVec) {
-            uint32_t cbArgs[3] = {dlgPtr, evtBuf, itemOut};
-            handled = ((tb.cpu_.callTVector(filterTVec, cbArgs, 3u) & 0xFFu) != 0u);
+
+        auto syncEditItemHandle = [&](PPCDialogItem& it) {
+            if (!it.handle) return;
+            tb.mem_.setHandleSize(it.handle, static_cast<uint32_t>(it.text.size()));
+            uint32_t p = tb.mem_.derefHandle(it.handle);
+            if (p && !it.text.empty()) tb.mem_.writeBytes(p, it.text.data(), static_cast<uint32_t>(it.text.size()));
+        };
+
+        auto processEvent = [&](bool isNull) -> bool {
+            int16_t defHit = (d && d->defaultItem > 0) ? d->defaultItem : 1;
+            tb.mem_.write16(itemOut, static_cast<uint16_t>(defHit));
+            if (filterTVec) {
+                uint32_t cbArgs[3] = {dlgPtr, evtBuf, itemOut};
+                if ((tb.cpu_.callTVector(filterTVec, cbArgs, 3u) & 0xFFu) != 0u) {
+                    hitItem = static_cast<int16_t>(tb.mem_.read16(itemOut));
+                    return true;
+                }
+            }
+            if (isNull) return false;
+            uint16_t what = tb.mem_.read16(evtBuf + 0u);
+            uint32_t msg  = tb.mem_.read32(evtBuf + 2u);
+            uint16_t mods = tb.mem_.read16(evtBuf + 14u);
+            if (what == 6u) { // updateEvt
+                if (d) {
+                    tb.drawDialog(d->ptr);
+                    if (auto* w = tb.findWindow(d->ptr)) w->needsUpdate = false;
+                }
+                return false;
+            }
+            if (what == 3u || what == 5u) { // keyDown / autoKey
+                uint8_t ch = static_cast<uint8_t>(msg & 0xFFu);
+                bool cmdDown = (mods & 0x0100u) != 0u;
+                if (ch == 0x0Du || ch == 0x03u) {
+                    hitItem = (d && d->defaultItem > 0) ? d->defaultItem : 1;
+                    return true;
+                }
+                if (ch == 0x1Bu || (cmdDown && ch == '.')) {
+                    if (d && d->cancelItem > 0) hitItem = d->cancelItem;
+                    else hitItem = (d && d->items.size() >= 2u) ? 2 : 1;
+                    return true;
+                }
+                if (d && ch == '\t') {
+                    // Cycle to next visible editText item
+                    size_t n = d->items.size();
+                    for (size_t step = 1; step <= n; ++step) {
+                        size_t idx = (static_cast<size_t>(std::max<int16_t>(d->activeEditItem, 0)) - 1u + step) % n;
+                        if (!d->items[idx].hidden && (d->items[idx].itemType & 0x7F) == 16) {
+                            d->activeEditItem = static_cast<int16_t>(idx + 1);
+                            tb.drawDialog(d->ptr);
+                            break;
+                        }
+                    }
+                    return false;
+                }
+                if (d && !cmdDown && d->activeEditItem >= 1 &&
+                    static_cast<size_t>(d->activeEditItem) <= d->items.size()) {
+                    auto& eit = d->items[static_cast<size_t>(d->activeEditItem - 1)];
+                    if ((eit.itemType & 0x7F) == 16) {
+                        if (ch == 0x08u || ch == 0x7Fu) {
+                            if (!eit.text.empty()) {
+                                eit.text.pop_back();
+                                syncEditItemHandle(eit);
+                                tb.drawDialog(d->ptr);
+                            }
+                            return false;
+                        } else if (ch >= 0x20u && ch < 0x7Fu && eit.text.size() < 255u) {
+                            eit.text.push_back(static_cast<char>(ch));
+                            syncEditItemHandle(eit);
+                            tb.drawDialog(d->ptr);
+                            return false;
+                        }
+                    }
+                }
+            } else if (what == 1u) { // mouseDown
+                if (d) {
+                    MacPoint pt = tb.mem_.readPoint(evtBuf + 10u);
+                    int lx = pt.h - d->bounds.left;
+                    int ly = pt.v - d->bounds.top;
+                    bool anyVisibleButton = false;
+                    MacRect localBounds = {0, 0, static_cast<int16_t>(d->bounds.height()),
+                                           static_cast<int16_t>(d->bounds.width())};
+                    for (size_t i = 0; i < d->items.size(); ++i) {
+                        const auto& it = d->items[i];
+                        bool disabled = (it.itemType & 0x80) != 0;
+                        int baseType = it.itemType & 0x7F;
+                        bool clickable = !disabled || (baseType == 4 || baseType == 5 || baseType == 6 || baseType == 7);
+                        if (!it.hidden && (baseType == 4 || baseType == 5 || baseType == 6 || baseType == 7) &&
+                            it.box.left < localBounds.right && it.box.right > localBounds.left &&
+                            it.box.top < localBounds.bottom && it.box.bottom > localBounds.top) {
+                            anyVisibleButton = true;
+                        }
+                        if (!it.hidden && clickable && it.box.contains(lx, ly)) {
+                            if (baseType == 16) {
+                                d->activeEditItem = static_cast<int16_t>(i + 1);
+                                tb.drawDialog(d->ptr);
+                            }
+                            hitItem = static_cast<int16_t>(i + 1);
+                            return true;
+                        }
+                    }
+                    if (!anyVisibleButton && d->bounds.contains(pt.h, pt.v)) {
+                        hitItem = 1;
+                        return true;
+                    }
+                } else {
+                    hitItem = 1;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        while (!handled && tb.nextEventInternal(0xFFFFu, evtBuf, true)) {
+            handled = processEvent(false);
         }
         if (!handled) {
-            handled = tb.runStdDialogFilter(dlgPtr, evtBuf, itemOut);
+            if (tb.appRunning_) {
+                if (filterTVec && tb.ticks_ != tb.lastModalNullFilterTick_) {
+                    tb.lastModalNullFilterTick_ = tb.ticks_;
+                    tb.mem_.zeroBytes(evtBuf, 16u);
+                    tb.mem_.write32(evtBuf + 6u, tb.ticks_);
+                    tb.mem_.writePoint(evtBuf + 10u, tb.mousePos_);
+                    tb.mem_.write16(evtBuf + 14u, tb.curModifiers_);
+                    handled = processEvent(true);
+                }
+                if (!handled) {
+                    tb.mem_.disposePtr(evtBuf);
+                    tb.cpu_.pc -= 4u;
+                    tb.cpu_.yieldRequested = true;
+                    return;
+                }
+            } else {
+                // Direct unit-test invocation without live event loop: run filter once on nullEvent
+                tb.mem_.zeroBytes(evtBuf, 16u);
+                tb.mem_.write32(evtBuf + 6u, tb.ticks_);
+                tb.mem_.writePoint(evtBuf + 10u, tb.mousePos_);
+                tb.mem_.write16(evtBuf + 14u, tb.curModifiers_);
+                if (!processEvent(true)) {
+                    hitItem = (d && d->defaultItem > 0) ? d->defaultItem : 1;
+                }
+            }
         }
-        if (handled) hitItem = static_cast<int16_t>(tb.mem_.read16(itemOut));
+        tb.lastModalDialogPtr_ = 0;
         tb.mem_.disposePtr(evtBuf);
         if (itemHitPtr) tb.mem_.write16(itemHitPtr, static_cast<uint16_t>(hitItem));
     });
@@ -9741,7 +10162,17 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint32_t p = tb.mem_.derefHandle(h);
         if (p && !txt.empty()) tb.mem_.writeBytes(p, txt.data(), static_cast<uint32_t>(txt.size()));
     });
-    reg("SelectDialogItemText", [](PPCToolbox&) {});
+    reg("GetIText", handlerTable_["GetDialogItemText"]);
+    reg("SetIText", handlerTable_["SetDialogItemText"]);
+    reg("SelectDialogItemText", [](PPCToolbox& tb) {
+        if (auto* d = tb.findDialog(tb.argU32(0))) {
+            int16_t itemNo = tb.argI16(1);
+            if (itemNo >= 1 && static_cast<size_t>(itemNo) <= d->items.size()) {
+                d->activeEditItem = itemNo;
+            }
+        }
+    });
+    reg("SelIText", handlerTable_["SelectDialogItemText"]);
 
     // ---- Full PowerPC TextEdit Manager ----
     reg("TEInit",     [](PPCToolbox&) {});
@@ -10774,8 +11205,50 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.retI16(err);
     });
     reg("PBAllocContigSync", handlerTable_["PBAllocateSync"]);
-    // Standard File dialogs (return cancelled cleanly so headless apps never stall)
-    reg("StandardGetFile", [](PPCToolbox& tb) { if (tb.argU32(3)) tb.mem_.write8(tb.argU32(3), 0u); });
+    reg("PBLockRangeSync", [](PPCToolbox& tb) {
+        if (uint32_t pb = tb.argU32(0)) {
+            tb.mem_.write32(pb + 40u, tb.mem_.read32(pb + 36u));
+            tb.mem_.write16(pb + 16u, 0u);
+        }
+        tb.retI16(0);
+    });
+    reg("PBLockRangeAsync",   handlerTable_["PBLockRangeSync"]);
+    reg("PBUnlockRangeSync",  handlerTable_["PBLockRangeSync"]);
+    reg("PBUnlockRangeAsync", handlerTable_["PBLockRangeSync"]);
+    // Standard File dialogs
+    reg("StandardGetFile", [](PPCToolbox& tb) {
+        if (uint32_t replyPtr = tb.argU32(3)) tb.mem_.zeroBytes(replyPtr, 88u);
+    });
+    reg("StandardPutFile", [](PPCToolbox& tb) {
+        // StandardPutFile(ConstStr255Param prompt, ConstStr255Param defaultName, StandardFileReply* reply)
+        uint32_t defNamePtr = tb.argU32(1);
+        uint32_t replyPtr   = tb.argU32(2);
+        if (!replyPtr) return;
+        tb.mem_.zeroBytes(replyPtr, 88u);
+        std::string fname = defNamePtr ? tb.mem_.readPString(defNamePtr) : "";
+        bool printable = !fname.empty();
+        for (unsigned char c : fname) {
+            if (c < 0x20u || c >= 0x7Fu || c == ':') { printable = false; break; }
+        }
+        if (!printable) {
+            fname = tb.appName_.empty() ? "Saved Game" : (tb.appName_ + " Save");
+            if (fname.size() > 31u) fname.resize(31u);
+        }
+        int32_t dirId = MacVFS::PREFS_DIR_ID;
+        bool replacing = (tb.vfs_.resolveNode(MacVFS::DEFAULT_VREFNUM, dirId, fname) != nullptr);
+        tb.mem_.write8(replyPtr + 0u, 1u);                                     // sfGood = true
+        tb.mem_.write8(replyPtr + 1u, replacing ? 1u : 0u);                    // sfReplacing
+        tb.mem_.write32(replyPtr + 2u, 0u);                                    // sfType
+        tb.mem_.write16(replyPtr + 6u, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+        tb.mem_.write32(replyPtr + 8u, static_cast<uint32_t>(dirId));
+        tb.mem_.writePString(replyPtr + 12u, fname, 63);
+    });
+    reg("CustomGetFile", [](PPCToolbox& tb) {
+        if (uint32_t replyPtr = tb.argU32(3)) tb.mem_.zeroBytes(replyPtr, 88u);
+    });
+    reg("CustomPutFile", [](PPCToolbox& tb) {
+        tb.handlerTable_["StandardPutFile"](tb);
+    });
     reg("SFGetFile",       [](PPCToolbox& tb) { if (tb.argU32(6)) tb.mem_.write8(tb.argU32(6), 0u); });
     reg("SFPutFile",       [](PPCToolbox& tb) { if (tb.argU32(4)) tb.mem_.write8(tb.argU32(4), 0u); });
     reg("SFPGetFile",      [](PPCToolbox& tb) { if (tb.argU32(6)) tb.mem_.write8(tb.argU32(6), 0u); });
@@ -11812,6 +12285,20 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         }
         tb.retI16(0);
     });
+    reg("__AEFinish", [](PPCToolbox& tb) {
+        int16_t err = static_cast<int16_t>(tb.cpu_.gpr[3] & 0xFFFFu);
+        if (!tb.aeCallStack_.empty()) {
+            PendingAEFrame f = tb.aeCallStack_.back();
+            tb.aeCallStack_.pop_back();
+            tb.aeDescs_.erase(f.evH);  if (f.evH)  tb.mem_.disposeHandle(f.evH);
+            tb.aeDescs_.erase(f.repH); if (f.repH) tb.mem_.disposeHandle(f.repH);
+            if (f.aeBuf) tb.mem_.disposePtr(f.aeBuf);
+            tb.cpu_.gpr[1] = f.callerSp;
+            tb.cpu_.gpr[2] = f.callerToc;
+            tb.cpu_.lr     = f.callerLr;
+        }
+        tb.retI16(err);
+    });
     reg("AEProcessAppleEvent", [](PPCToolbox& tb) {
         uint32_t evtPtr = tb.argU32(0);
         if (!evtPtr) { tb.retI16(-1708); return; }
@@ -11838,6 +12325,34 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint32_t evH = tb.allocAEDesc(evDesc, aeBuf);
         PPCAppleEventDesc repDesc; repDesc.descType = fourCC("aevt");
         uint32_t repH = tb.allocAEDesc(repDesc, replyBuf);
+        uint32_t handlerCode = tb.mem_.read32(tvec + 0u);
+        uint32_t handlerToc  = tb.mem_.read32(tvec + 4u);
+        if (tb.appRunning_ && handlerCode != 0u) {
+            // Invoke AE handler directly on the live PPC call stack so handlers that call
+            // ModalDialog / WaitNextEvent (e.g. Spaceward Ho! oapp splash) can yield across frames!
+            if (!tb.aeFinishStubAddr_) {
+                tb.registerImportStub("InterfaceLib", "__AEFinish", &tb.aeFinishStubAddr_, nullptr);
+            }
+            PendingAEFrame frame;
+            frame.callerLr  = tb.cpu_.lr;
+            frame.callerToc = tb.cpu_.gpr[2];
+            frame.callerSp  = tb.cpu_.gpr[1];
+            frame.aeBuf     = aeBuf;
+            frame.evH       = evH;
+            frame.repH      = repH;
+            tb.aeCallStack_.push_back(frame);
+            uint32_t newSp = (tb.cpu_.gpr[1] - 64u) & ~15u;
+            tb.mem_.write32(newSp, tb.cpu_.gpr[1]);
+            tb.cpu_.gpr[1]  = newSp;
+            tb.cpu_.gpr[2]  = handlerToc;
+            tb.cpu_.gpr[3]  = aeBuf;
+            tb.cpu_.gpr[4]  = replyBuf;
+            tb.cpu_.gpr[5]  = it->second.second;
+            tb.cpu_.gpr[12] = tvec;
+            tb.cpu_.lr      = tb.aeFinishStubAddr_;
+            tb.cpu_.pc      = handlerCode;
+            return;
+        }
         uint32_t cbArgs[3] = {aeBuf, replyBuf, it->second.second};
         int16_t err = static_cast<int16_t>(tb.cpu_.callTVector(tvec, cbArgs, 3u));
         tb.aeDescs_.erase(evH); tb.mem_.disposeHandle(evH);
@@ -15365,6 +15880,9 @@ void PPCToolbox::teReplaceSelection(PPCTERec& te, const std::string& ins) {
 }
 
 void PPCToolbox::teDraw(PPCTERec& te, const MacRect* clipOverride) {
+    if (te.inPort) {
+        if (const auto* w = findWindow(te.inPort); w && !w->visible) return;
+    }
     uint32_t savedPort = currentPort_;
     GrafState savedSt = qd_.state();
     if (te.inPort) cqd_.syncQuickDrawFromPort(te.inPort);
