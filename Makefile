@@ -37,7 +37,7 @@ JOBS               ?= $(shell nproc 2>/dev/null || echo 4)
         disk-first-aid-linux disk-first-aid-win64 system-profiler-linux system-profiler-win64 \
         baremetal baremetal-qemu baremetal-ppc baremetal-ppc-qemu \
         baremetal-uefi baremetal-uefi-qemu baremetal-rpi baremetal-rpi-qemu \
-        apps test check-all clean
+        mac-packages apps test check-all clean
 
 all: linux win64
 
@@ -212,6 +212,11 @@ baremetal-rpi:
 
 baremetal-rpi-qemu: baremetal-rpi
 	$(MAKE) -C baremetal PLATFORM=rpi_aarch64 run-qemu
+
+# Build clean-room Classic Mac .bin (MacBinary II) & mountable HFS .dsk app suite
+mac-packages: linux
+	$(BUILD_LINUX)/macpkg --build-suite $(BUILD_LINUX)/mac_packages
+	@ls -lh $(BUILD_LINUX)/mac_packages
 
 apps: macpaint-linux macpaint-win64 simpletext-linux simpletext-win64 \
       calculator-linux calculator-win64 movieplayer-linux movieplayer-win64 \

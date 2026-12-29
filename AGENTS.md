@@ -53,7 +53,9 @@ classicmac/
 │   ├── disk_first_aid/         # Standalone HFS/MFS Disk First Aid (+ resources/disk_first_aid.r)
 │   └── system_profiler/        # Standalone Apple System Profiler (+ resources/system_profiler.r)
 ├── baremetal/                  # Portable bare-metal OS (platform-agnostic kernel/ + include/bm/hal.h + platform/<board>/ BSPs)
-└── tests/                      # GoogleTest suite (659+ tests across CPU, ColorQD, PPC, Toolbox, OS 7.5.5, Browser, Baremetal Sandbox)
+├── tools/macpkg/               # Clean-room Classic Mac MacBinary II (.bin), HFS (.dsk) & PEF app packager
+├── cmake/multiversal_stubs/    # 16 clean-room MIT Classic Mac stub headers for REAL_MACOS=1 CI verification
+└── tests/                      # GoogleTest suite (665+ tests across CPU, ColorQD, PPC, Toolbox, OS 7.5.5, Browser, MacPkg, Baremetal Sandbox)
 ```
 
 ---
@@ -100,6 +102,7 @@ make baremetal-uefi     # Intel Mac / MacBook UEFI PE32+ BOOTX64.EFI
 make baremetal-uefi-qemu # Boot uefi_mac_x86_64 live in QEMU + OVMF GOP
 make baremetal-rpi      # Raspberry Pi 3B/4B AArch64 kernel8.img
 make baremetal-rpi-qemu # Boot rpi_aarch64 live in QEMU raspi3b
+make mac-packages       # Emit clean-room MacBinary II (.bin) & 1.44 MB HFS (.dsk) app suite
 make check-all          # Full multi-platform verification matrix
 # Lean build (zero built-in PPC demos):
 cmake -S . -B build-lean -DCLASSICMAC_WITH_PPC_DEMOS=OFF && cmake --build build-lean --target classicmac
@@ -137,3 +140,6 @@ cmake -S . -B build-lean -DCLASSICMAC_WITH_PPC_DEMOS=OFF && cmake --build build-
 - **Milestone 39a (Bare-Metal 4-Platform Live Expansion — Intel Mac UEFI `BOOTX64.EFI`, Raspberry Pi AArch64 `kernel8.img` & Interactive App Launcher)**:
   - All 4 bare-metal BSPs now build with 0 warnings (`-Werror`) and boot LIVE in QEMU to `[BAREMETAL-PASS]` with ZERO arch/board coupling in `baremetal/kernel/` or `baremetal/include/`: `pc_x86_64`, `ofw_ppc` (G3/G4/G5 zero-emu), `uefi_mac_x86_64` (`BOOTX64.EFI` via `x86_64-w64-mingw32-ld -nostdlib --subsystem 10 -e efi_main`, MS x64 `rcx`/`rdx` context stubs, RIP-relative `.reloc`, `_WIN64` `y`-mangled libstdc++ ABI in `klibcxx.cpp`, `__mingw_snprintf`/`_time64` in `kruntime.cpp`), and `rpi_aarch64` (`kernel8.img`, VideoCore Property Mailbox FB mapped Normal-NC before EL1 39-bit MMU with unmapped `0x00E00000` L3 PTE Data Abort `EC=0x25`, `brk #0` fault unwind, QA7 `0x40000040` on Pi 3B / GIC-400 PPI 30 on Pi 4B).
   - Added `bm::hal::perfFreqHz()` for exact MIPS reporting on `ofw_ppc` / `rpi_aarch64` and a 2×2 Interactive Sandboxed App Launcher window in `baremetal/kernel/kmain.cpp`.
+- **Milestone 39b (Real Classic Mac Packaging `tools/macpkg` & Multiversal `REAL_MACOS=1` Verification)**:
+  - Added clean-room `tools/macpkg/{macpkg.h,macpkg.cpp,macpkg_cli.cpp}` (`macpkg` CMake target + `make mac-packages`): generates spec-compliant MacBinary II (`.bin`, exact CRC-16-CCITT `0x1021`), real 1.44 MB–16 MB HFS `.dsk` disk images (`'BD'` MDB, Volume Bitmap, Extents & multi-leaf Catalog B-Trees storing both data & resource forks), and PEF PowerPC app bundles (`'Joy!peff'` + `'cfrg'`/`'SIZE'`/`'HRES'`/`'BNDL'`/`'FREF'`/`'ICN#'`/`'vers'`). Verified end-to-end by mounting the generated HFS `.dsk` back through `DiskLoader` and executing compiled `HelloPPC` live on `PPCCPU`.
+  - Added 16 clean-room MIT stub headers in `cmake/multiversal_stubs/` (invariants: `struct FSSpec` in `Files.h` not `Types.h`, `TERec** TEHandle`, `Gestalt(OSType, long*)`, `TPrint::prInfo.rPage`) verifying all 8 `*_REAL_MACOS=1` entrypoints compile cleanly under `powerpc-linux-gnu-g++ -O3 -Werror` without proprietary Apple headers.

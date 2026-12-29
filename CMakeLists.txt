@@ -313,6 +313,16 @@ endif()
 # Unit & Integration Tests (GoogleTest)
 # =========================================================================
 enable_testing()
+add_executable(macpkg
+    tools/macpkg/macpkg.cpp
+    tools/macpkg/macpkg_cli.cpp
+    src/resource_mgr.cpp
+)
+target_include_directories(macpkg PRIVATE src tools/macpkg)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(macpkg PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
 add_executable(test_classicmac
     tests/test_classicmac.cpp
     tests/test_subsystems.cpp
@@ -322,6 +332,7 @@ add_executable(test_classicmac
     tests/test_browser_rendering.cpp
     tests/test_toolbox_apps.cpp
     tests/test_desktop_os755.cpp
+    tools/macpkg/macpkg.cpp
     apps/macpaint/src/macpaint_core.cpp
     apps/simpletext/src/simpletext_core.cpp
     apps/calculator/src/calculator_core.cpp

@@ -2,9 +2,12 @@
 #include "pef_loader.h"
 #include "ppc_toolbox.h"
 #include "ppc_demo_apps.h"
+#include "disk_loader.h"
 #include "sdl_app.h"
 #include "../apps/ppc_sdk/classicmac_ppc_sdk.h"
 #include "../apps/ppc_sdk/qd_demo_ppc.cpp"
+#include "../tools/macpkg/macpkg.h"
+#include <filesystem>
 #include "web_engine.h"
 #include "memory.h"
 #include "quickdraw.h"
@@ -10464,6 +10467,132 @@ TEST(PPCToolboxTest, DropFileClassificationImagesAppsShadersAndDirs) {
     EXPECT_EQ(classifyDropAction("/tmp/Tool.pef", false), DropAction::LaunchMacFile);
     EXPECT_EQ(classifyDropAction("/tmp/hello_ppc.elf", false), DropAction::LaunchMacFile);
     EXPECT_EQ(classifyDropAction("/tmp/rawbinary", false), DropAction::LaunchMacFile);
+}
+
+TEST(PPCToolboxTest, MacPkgMacBinaryIIRoundTripAndCRC16) {
+    macpkg::PackagedFile pf;
+    pf.name = "DemoApp";
+    pf.fileType = fourCC("APPL");
+    pf.creator = fourCC("CMDP");
+    pf.finderFlags = 0x2000u;
+    pf.dataFork = {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03};
+    ResourceFork rf;
+    rf.addResource(fourCC("STR "), 128, {0x05, 'H', 'e', 'l', 'l', 'o'}, "Greeting");
+    pf.resourceFork = rf.serialize();
+
+    std::vector<uint8_t> bin = macpkg::writeMacBinaryII(pf);
+    ASSERT_GE(bin.size(), 128u + 128u + 128u);
+    EXPECT_EQ(bin[122], 129u);
+    EXPECT_EQ(bin[123], 129u);
+    uint16_t storedCrc = static_cast<uint16_t>((bin[124] << 8) | bin[125]);
+    EXPECT_EQ(storedCrc, macpkg::crc16CCITT(bin.data(), 124u));
+
+    MacFileRecord parsed;
+    ASSERT_TRUE(DiskLoader::parseMacBinary(bin, parsed));
+    EXPECT_EQ(parsed.name, "DemoApp");
+    EXPECT_EQ(parsed.fileType, fourCC("APPL"));
+    EXPECT_EQ(parsed.creator, fourCC("CMDP"));
+    EXPECT_TRUE(parsed.executable);
+    EXPECT_EQ(parsed.dataFork, pf.dataFork);
+    EXPECT_EQ(parsed.resourceFork, pf.resourceFork);
+}
+
+TEST(PPCToolboxTest, MacPkgHFSDiskImageAndExecutePackagedPPCApp) {
+    macpkg::PackagedFile helloApp;
+    helloApp.name = "HelloPPC";
+    helloApp.fileType = fourCC("APPL");
+    helloApp.creator = fourCC("CMHP");
+    helloApp.finderFlags = 0x2000u;
+    std::string err;
+    ASSERT_TRUE(macpkg::buildSelfContainedPEFApp(
+        "HelloPPC", helloApp.creator, macpkg::sampleHelloPPCCodeBE(), {},
+        helloApp.dataFork, helloApp.resourceFork, err)) << err;
+
+    macpkg::PackagedFile readme;
+    readme.name = "ReadMe.txt";
+    readme.fileType = fourCC("TEXT");
+    readme.creator = fourCC("ttxt");
+    const std::string text = "ClassicMac HFS round-trip!";
+    readme.dataFork.assign(text.begin(), text.end());
+
+    std::vector<uint8_t> hfsImg;
+    ASSERT_TRUE(macpkg::buildHFSDiskImage("PackagedVol", {helloApp, readme}, hfsImg, err, 1474560u)) << err;
+    EXPECT_EQ(hfsImg.size(), 1474560u);
+    EXPECT_EQ((hfsImg[1024] << 8) | hfsImg[1025], 0x4244); // 'BD' MDB signature
+
+    MountedVolume vol;
+    ASSERT_TRUE(DiskLoader::parseHFS(hfsImg, vol));
+    EXPECT_EQ(vol.format, "HFS");
+    EXPECT_EQ(vol.name, "PackagedVol");
+    ASSERT_EQ(vol.files.size(), 2u);
+
+    const MacFileRecord* appRec = nullptr;
+    for (const auto& f : vol.files) {
+        if (f.name == "HelloPPC") appRec = &f;
+    }
+    ASSERT_NE(appRec, nullptr);
+    EXPECT_TRUE(appRec->executable);
+    EXPECT_EQ(appRec->fileType, fourCC("APPL"));
+    EXPECT_EQ(appRec->creator, fourCC("CMHP"));
+    EXPECT_TRUE(PEFLoader::isPEF(appRec->dataFork.data(), appRec->dataFork.size()));
+
+    ResourceFork rf;
+    ASSERT_TRUE(rf.parse(appRec->resourceFork));
+    EXPECT_NE(rf.find(fourCC("cfrg"), 0), nullptr);
+    EXPECT_NE(rf.find(fourCC("SIZE"), -1), nullptr);
+    EXPECT_NE(rf.find(fourCC("BNDL"), 128), nullptr);
+    EXPECT_NE(rf.find(fourCC("FREF"), 128), nullptr);
+    EXPECT_NE(rf.find(fourCC("ICN#"), 128), nullptr);
+
+    // Execute the packaged PowerPC PEF app straight off the generated HFS .dsk!
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    ASSERT_TRUE(tb.launchApplication("HelloPPC", appRec->dataFork, rf, err, &vol)) << err;
+    const uint32_t expectedBase = ((450u << 16) | 240u) ^ fourCC("CMPC");
+    uint32_t mainTvec = tb.loadedFragment().mainTVectorAddr;
+    ASSERT_NE(mainTvec, 0u);
+    uint32_t arg0 = 0u, arg10 = 10u, arg20 = 20u;
+    EXPECT_EQ(cpu.callTVector(mainTvec, &arg0, 1u), expectedBase + 0u);
+    EXPECT_EQ(cpu.callTVector(mainTvec, &arg10, 1u), expectedBase + 55u);
+    EXPECT_EQ(cpu.callTVector(mainTvec, &arg20, 1u), expectedBase + 6765u);
+    tb.stopApplication();
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, MacPkgSuiteGenerationAndMultiLeafCatalog) {
+    namespace fs = std::filesystem;
+    fs::path tmpDir = fs::temp_directory_path() / "classicmac_macpkg_s35_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    std::string err;
+    ASSERT_TRUE(macpkg::buildPackagedSuite(tmpDir.string(), err)) << err;
+    EXPECT_TRUE(fs::exists(tmpDir / "HelloPPC.bin"));
+    EXPECT_TRUE(fs::exists(tmpDir / "ClassicMac_Apps.dsk"));
+
+    MountedVolume binVol, hfsVol;
+    ASSERT_TRUE(DiskLoader::loadFile((tmpDir / "HelloPPC.bin").string(), binVol, err)) << err;
+    ASSERT_EQ(binVol.files.size(), 1u);
+    EXPECT_EQ(binVol.files[0].name, "HelloPPC");
+    ASSERT_TRUE(DiskLoader::loadFile((tmpDir / "ClassicMac_Apps.dsk").string(), hfsVol, err)) << err;
+    EXPECT_EQ(hfsVol.files.size(), 3u);
+    fs::remove_all(tmpDir, ec);
+
+    // Multi-leaf Catalog B-Tree stress check (24 files spanning multiple 512B leaf nodes)
+    std::vector<macpkg::PackagedFile> many;
+    for (int i = 0; i < 24; ++i) {
+        macpkg::PackagedFile f;
+        f.name = "Item_" + std::to_string(i + 1) + ".txt";
+        std::string body = "Payload " + std::to_string(i + 1);
+        f.dataFork.assign(body.begin(), body.end());
+        many.push_back(std::move(f));
+    }
+    std::vector<uint8_t> img;
+    ASSERT_TRUE(macpkg::buildHFSDiskImage("ManyFiles", many, img, err, 1474560u)) << err;
+    MountedVolume manyVol;
+    ASSERT_TRUE(DiskLoader::parseHFS(img, manyVol));
+    EXPECT_EQ(manyVol.files.size(), 24u);
 }
 
 } // namespace
