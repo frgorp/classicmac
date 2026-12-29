@@ -2901,7 +2901,12 @@ void MacDesktop::tick() {
     }
 
     if (ppcTb_.isAppRunning()) {
+#if defined(__EMSCRIPTEN__)
+        // Keep single-threaded WebAssembly frame slices comfortably within 60 Hz budgets
+        ppcTb_.tickFrame(1000000u);
+#else
         ppcTb_.tickFrame(2000000u);
+#endif
         return;
     }
     if (tb_.isAppRunning()) {
@@ -3256,6 +3261,7 @@ void MacDesktop::render() {
 
     // 6. Rounded CRT corners
     qd_.drawDesktopCorners();
+    mem_.markDisplayDirty();
 }
 
 void MacDesktop::renderBootScreen() {

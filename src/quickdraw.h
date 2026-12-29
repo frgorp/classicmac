@@ -182,6 +182,8 @@ public:
 
     // Direct RGB helpers (automatically fall back to 1-bit B&W when !colorMode_, or map to CLUT in 8-bit mode)
     void fillRectRGB(const MacRect& r, RGBColor c);
+    void blitRGB24(const uint8_t* srcRGB, int srcW, int srcH, int dstX, int dstY, int startRow = 0);
+    void fillPattern8x8RGB(const MacRect& r, const uint8_t rows[8][8], const RGBColor pal[4]);
     void fillPatternColor(const MacRect& r, const Pattern& pat, RGBColor fg, RGBColor bg);
     void drawRainbowApple(int x, int y);
     void drawColorIcon32(const char* const art[32], int dstX, int dstY, bool selected = false);

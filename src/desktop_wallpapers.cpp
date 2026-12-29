@@ -184,24 +184,7 @@ void fillDeskPatternPresetImpl(QuickDraw& qd, const MacRect& r, const DeskPatter
         qd.fillRect(r, deskPresetToMonoPattern(p));
         return;
     }
-    for (int y = r.top; y < r.bottom; ++y) {
-        int py = ((y % 8) + 8) % 8;
-        int x = r.left;
-        while (x < r.right) {
-            int px = ((x % 8) + 8) % 8;
-            uint8_t ci = p.rows[py][px] & 3u;
-            int runEnd = x + 1;
-            while (runEnd < r.right) {
-                int rx = ((runEnd % 8) + 8) % 8;
-                if ((p.rows[py][rx] & 3u) != ci) break;
-                ++runEnd;
-            }
-            qd.fillRectRGB({static_cast<int16_t>(y), static_cast<int16_t>(x),
-                            static_cast<int16_t>(y + 1), static_cast<int16_t>(runEnd)},
-                           p.pal[ci]);
-            x = runEnd;
-        }
-    }
+    qd.fillPattern8x8RGB(r, p.rows, p.pal);
 }
 
 } // namespace
@@ -771,24 +754,7 @@ static void renderRGBBufferRunBatched(QuickDraw& qd, const uint8_t* rgb, int buf
         return;
     }
 
-    for (int y = startRow; y < bufH; ++y) {
-        const uint8_t* row = rgb + static_cast<size_t>(y) * bufW * 3;
-        int x = 0;
-        while (x < bufW) {
-            RGBColor c{row[x * 3 + 0], row[x * 3 + 1], row[x * 3 + 2]};
-            int runEnd = x + 1;
-            while (runEnd < bufW) {
-                int dr = std::abs(static_cast<int>(row[runEnd * 3 + 0]) - static_cast<int>(c.r));
-                int dg = std::abs(static_cast<int>(row[runEnd * 3 + 1]) - static_cast<int>(c.g));
-                int db = std::abs(static_cast<int>(row[runEnd * 3 + 2]) - static_cast<int>(c.b));
-                if (dr > 2 || dg > 2 || db > 2) break;
-                ++runEnd;
-            }
-            qd.fillRectRGB({static_cast<int16_t>(dstY + y), static_cast<int16_t>(dstX + x),
-                            static_cast<int16_t>(dstY + y + 1), static_cast<int16_t>(dstX + runEnd)}, c);
-            x = runEnd;
-        }
-    }
+    qd.blitRGB24(rgb, bufW, bufH, dstX, dstY, startRow);
 }
 
 } // namespace

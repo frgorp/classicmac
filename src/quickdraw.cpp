@@ -1037,6 +1037,94 @@ void QuickDraw::fillRectRGB(const MacRect& r, RGBColor c) {
     mem_.markDisplayDirty();
 }
 
+void QuickDraw::blitRGB24(const uint8_t* srcRGB, int srcW, int srcH, int dstX, int dstY, int startRow) {
+    if (!srcRGB || srcW <= 0 || srcH <= 0 || startRow >= srcH) return;
+    if (startRow < 0) startRow = 0;
+
+    uint32_t baseAddr; int rowBytes, pixelSize, surfW, surfH; bool isScreen;
+    if (activeSurface(baseAddr, rowBytes, pixelSize, surfW, surfH, isScreen)) {
+        int gx0 = std::max<int>(dstX + st_.origin.h, std::max<int>(0, st_.clipRect.left));
+        int gy0 = std::max<int>(dstY + startRow + st_.origin.v, std::max<int>(0, st_.clipRect.top));
+        int gx1 = std::min<int>(dstX + srcW + st_.origin.h, std::min<int>(surfW, st_.clipRect.right));
+        int gy1 = std::min<int>(dstY + srcH + st_.origin.v, std::min<int>(surfH, st_.clipRect.bottom));
+        if (gx0 >= gx1 || gy0 >= gy1) return;
+        for (int gy = gy0; gy < gy1; ++gy) {
+            int sy = gy - (dstY + st_.origin.v);
+            const uint8_t* sRow = srcRGB + static_cast<size_t>(sy) * static_cast<size_t>(srcW) * 3u;
+            for (int gx = gx0; gx < gx1; ++gx) {
+                int sx = gx - (dstX + st_.origin.h);
+                setPixelRGBGlobal(gx, gy, {sRow[sx * 3 + 0], sRow[sx * 3 + 1], sRow[sx * 3 + 2]});
+            }
+        }
+        return;
+    }
+
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    int gx0 = std::max<int>(dstX + st_.origin.h, std::max<int>(0, st_.clipRect.left));
+    int gy0 = std::max<int>(dstY + startRow + st_.origin.v, std::max<int>(0, st_.clipRect.top));
+    int gx1 = std::min<int>(dstX + srcW + st_.origin.h, std::min<int>(sw, st_.clipRect.right));
+    int gy1 = std::min<int>(dstY + srcH + st_.origin.v, std::min<int>(sh, st_.clipRect.bottom));
+    if (gx0 >= gx1 || gy0 >= gy1) return;
+
+    int sx0 = gx0 - (dstX + st_.origin.h);
+    size_t rowBytesRGB = static_cast<size_t>(gx1 - gx0) * 3u;
+    for (int gy = gy0; gy < gy1; ++gy) {
+        int sy = gy - (dstY + st_.origin.v);
+        const uint8_t* srcRow = srcRGB + (static_cast<size_t>(sy) * static_cast<size_t>(srcW) + static_cast<size_t>(sx0)) * 3u;
+        uint8_t* dstRow = colorFB_.data() + (static_cast<size_t>(gy) * static_cast<size_t>(sw) + static_cast<size_t>(gx0)) * 3u;
+        std::memcpy(dstRow, srcRow, rowBytesRGB);
+    }
+    mem_.markDisplayDirty();
+}
+
+void QuickDraw::fillPattern8x8RGB(const MacRect& r, const uint8_t rows[8][8], const RGBColor pal[4]) {
+    if (r.empty()) return;
+
+    uint32_t baseAddr; int rowBytes, pixelSize, surfW, surfH; bool isScreen;
+    if (activeSurface(baseAddr, rowBytes, pixelSize, surfW, surfH, isScreen)) {
+        int gx0 = std::max<int>(r.left + st_.origin.h, std::max<int>(0, st_.clipRect.left));
+        int gy0 = std::max<int>(r.top  + st_.origin.v, std::max<int>(0, st_.clipRect.top));
+        int gx1 = std::min<int>(r.right  + st_.origin.h, std::min<int>(surfW, st_.clipRect.right));
+        int gy1 = std::min<int>(r.bottom + st_.origin.v, std::min<int>(surfH, st_.clipRect.bottom));
+        if (gx0 >= gx1 || gy0 >= gy1) return;
+        for (int gy = gy0; gy < gy1; ++gy) {
+            int py = gy & 7;
+            for (int gx = gx0; gx < gx1; ++gx) {
+                setPixelRGBGlobal(gx, gy, pal[rows[py][gx & 7] & 3u]);
+            }
+        }
+        return;
+    }
+
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    int gx0 = std::max<int>(r.left + st_.origin.h, std::max<int>(0, st_.clipRect.left));
+    int gy0 = std::max<int>(r.top  + st_.origin.v, std::max<int>(0, st_.clipRect.top));
+    int gx1 = std::min<int>(r.right  + st_.origin.h, std::min<int>(sw, st_.clipRect.right));
+    int gy1 = std::min<int>(r.bottom + st_.origin.v, std::min<int>(sh, st_.clipRect.bottom));
+    if (gx0 >= gx1 || gy0 >= gy1) return;
+
+    // Pre-expand 8 tiled scanlines of width (gx1 - gx0) once, then memcpy each screen row!
+    const int spanW = gx1 - gx0;
+    const size_t spanBytes = static_cast<size_t>(spanW) * 3u;
+    std::vector<uint8_t> tileRows(8u * spanBytes);
+    for (int py = 0; py < 8; ++py) {
+        uint8_t* dst = tileRows.data() + static_cast<size_t>(py) * spanBytes;
+        for (int i = 0; i < spanW; ++i) {
+            const RGBColor c = pal[rows[py][(gx0 + i) & 7] & 3u];
+            dst[0] = c.r; dst[1] = c.g; dst[2] = c.b;
+            dst += 3;
+        }
+    }
+    for (int gy = gy0; gy < gy1; ++gy) {
+        const uint8_t* srcRow = tileRows.data() + static_cast<size_t>(gy & 7) * spanBytes;
+        uint8_t* dstRow = colorFB_.data() + (static_cast<size_t>(gy) * static_cast<size_t>(sw) + static_cast<size_t>(gx0)) * 3u;
+        std::memcpy(dstRow, srcRow, spanBytes);
+    }
+    mem_.markDisplayDirty();
+}
+
 void QuickDraw::fillPatternColor(const MacRect& r, const Pattern& pat, RGBColor fg, RGBColor bg) {
     if (r.empty()) return;
     GrafState saved = st_;

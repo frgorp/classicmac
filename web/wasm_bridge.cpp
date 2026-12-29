@@ -9,6 +9,7 @@
 #include <emscripten/emscripten.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -80,8 +81,17 @@ void buildWasmRGBAFramebuffer(const Memory& mem, const QuickDraw& qd, PhosphorMo
         if (cfb) {
             const size_t n = static_cast<size_t>(sw) * static_cast<size_t>(sh);
             uint32_t* dst = outRGBA.data();
-            for (size_t i = 0; i < n; ++i) {
-                dst[i] = detail::packRGBA(cfb[0], cfb[1], cfb[2]);
+            size_t i = 0;
+            for (; i + 4u <= n; i += 4u) {
+                dst[0] = detail::packRGBA(cfb[0], cfb[1], cfb[2]);
+                dst[1] = detail::packRGBA(cfb[3], cfb[4], cfb[5]);
+                dst[2] = detail::packRGBA(cfb[6], cfb[7], cfb[8]);
+                dst[3] = detail::packRGBA(cfb[9], cfb[10], cfb[11]);
+                dst += 4;
+                cfb += 12;
+            }
+            for (; i < n; ++i) {
+                *dst++ = detail::packRGBA(cfb[0], cfb[1], cfb[2]);
                 cfb += 3;
             }
         } else {
@@ -168,6 +178,19 @@ struct WasmClassicMac {
     CursorFlickerGuard cursorGuard;
     PhosphorMode phosphor = PhosphorMode::ClassicCRT;
     std::vector<uint32_t> rgbaBuf;
+    bool softwareCursor = true;
+    uint32_t frameSeq = 0;
+    bool forceRebuild = true;
+    std::array<uint8_t, 16 * 16 * 4> cursorRgba{};
+    int cursorHotX = 0;
+    int cursorHotY = 0;
+    bool cursorVisible = false;
+    uint64_t cursorHash = 0;
+    uint32_t cursorGen = 1;
+    MacPoint lastSoftCursorPos{-9999, -9999};
+    uint32_t lastSoftCursorGen = 0;
+    const MacCursor* cachedCur = nullptr;
+    const PPCColorCursor* cachedColorCur = nullptr;
     std::string clipboardText;
     std::string lastStatus;
     std::string lastActiveApp;
@@ -213,6 +236,8 @@ struct WasmClassicMac {
         qd.setColorMode(colorMode);
         qd.setHiResMode(width > static_cast<int>(SCREEN_WIDTH) || height > static_cast<int>(SCREEN_HEIGHT));
         desktop.reset(fastBoot);
+        // Disable 1 Hz clock-colon repaint by default in browser so idle desktop does 0 repaints/sec
+        desktop.setClockFlashSeparators(false);
         if (width >= 512 && height >= 342) {
             int cw = std::clamp(width & ~1, 512, static_cast<int>(MAX_DISPLAY_WIDTH));
             int ch = std::clamp(height, 342, static_cast<int>(MAX_DISPLAY_HEIGHT));
@@ -223,6 +248,7 @@ struct WasmClassicMac {
             audio.playStartupChime();
         }
         lastActiveApp = desktop.activeAppName();
+        forceRebuild = true;
         renderNow();
     }
 
@@ -236,23 +262,108 @@ struct WasmClassicMac {
         qd.setHiResMode(targetW > static_cast<int>(SCREEN_WIDTH) || targetH > static_cast<int>(SCREEN_HEIGHT));
         desktop.setSingleAppMode(true);
         desktop.reset(true);
+        desktop.setClockFlashSeparators(false);
         const int cw = std::clamp(targetW & ~1, 512, static_cast<int>(MAX_DISPLAY_WIDTH));
         const int ch = std::clamp(targetH, 342, static_cast<int>(MAX_DISPLAY_HEIGHT));
         desktop.applyDisplayResolution(cw, ch);
         lastAlertVolume = desktop.alertVolume();
         lastStatus = "Ready to launch app directly (no VM boot required).";
+        forceRebuild = true;
         renderNow();
     }
 
-    void renderNow() {
-        desktop.render();
+    void updateCursorSnapshot() {
         const PPCColorCursor* rawColorCur = nullptr;
         const MacCursor* rawCur = resolveWasmCursor(desktop, tb, &rawColorCur);
         const PPCColorCursor* colorCur = nullptr;
         const MacCursor* cur = cursorGuard.filter(desktop.isBooting(), desktop.isCursorHidden(),
                                                   rawCur, rawColorCur, &colorCur);
-        buildWasmRGBAFramebuffer(mem, qd, phosphor, cur, desktop.cursorPos(), rgbaBuf, colorCur);
+        cachedCur = cur;
+        cachedColorCur = colorCur;
+
+        std::array<uint8_t, 16 * 16 * 4> tmp{};
+        bool vis = false;
+        int hx = 0, hy = 0;
+        if (colorCur) {
+            vis = true;
+            hx = std::clamp<int>(colorCur->hotH, 0, 15);
+            hy = std::clamp<int>(colorCur->hotV, 0, 15);
+            for (int i = 0; i < 256; ++i) {
+                uint32_t px = colorCur->rgba[static_cast<size_t>(i)];
+                uint8_t a = static_cast<uint8_t>((px >> 24) & 0xFFu);
+                if (a == 0u) continue;
+                tmp[static_cast<size_t>(i * 4 + 0)] = static_cast<uint8_t>((px >> 16) & 0xFFu);
+                tmp[static_cast<size_t>(i * 4 + 1)] = static_cast<uint8_t>((px >> 8) & 0xFFu);
+                tmp[static_cast<size_t>(i * 4 + 2)] = static_cast<uint8_t>(px & 0xFFu);
+                tmp[static_cast<size_t>(i * 4 + 3)] = 255u;
+            }
+        } else if (cur) {
+            vis = true;
+            hx = std::clamp<int>(cur->hotH, 0, 15);
+            hy = std::clamp<int>(cur->hotV, 0, 15);
+            for (int r = 0; r < 16; ++r) {
+                uint16_t dRow = cur->data[r];
+                uint16_t mRow = cur->mask[r];
+                for (int c = 0; c < 16; ++c) {
+                    uint16_t bit = static_cast<uint16_t>(0x8000u >> c);
+                    bool d = (dRow & bit) != 0;
+                    bool m = (mRow & bit) != 0;
+                    if (!m && !d) continue;
+                    size_t o = static_cast<size_t>((r * 16 + c) * 4);
+                    uint8_t v = d ? 0u : 255u;
+                    tmp[o + 0] = v;
+                    tmp[o + 1] = v;
+                    tmp[o + 2] = v;
+                    tmp[o + 3] = 255u;
+                }
+            }
+        }
+
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](uint8_t b) { h ^= b; h *= 1099511628211ULL; };
+        mix(vis ? 1u : 0u);
+        mix(static_cast<uint8_t>(hx));
+        mix(static_cast<uint8_t>(hy));
+        for (uint8_t b : tmp) mix(b);
+        if (h != cursorHash || vis != cursorVisible || hx != cursorHotX || hy != cursorHotY) {
+            cursorHash = h;
+            cursorRgba = tmp;
+            cursorVisible = vis;
+            cursorHotX = hx;
+            cursorHotY = hy;
+            ++cursorGen;
+        }
+    }
+
+    void rebuildFrameIfNeeded(bool forceDesktopRender) {
+        if (forceDesktopRender) {
+            desktop.render();
+            forceRebuild = true;
+        }
+        updateCursorSnapshot();
+        const size_t expectedPixels = static_cast<size_t>(mem.screenWidth()) * static_cast<size_t>(mem.screenHeight());
+        const bool appNeedsDirectFB = tb.isAppRunning() && !mem.indexedColorMode();
+        const MacPoint curPos = desktop.cursorPos();
+        const bool softCursorChanged = softwareCursor && (curPos.h != lastSoftCursorPos.h ||
+                                                          curPos.v != lastSoftCursorPos.v ||
+                                                          cursorGen != lastSoftCursorGen);
+        if (!forceRebuild && !mem.displayDirty() && !appNeedsDirectFB && !softCursorChanged &&
+            rgbaBuf.size() == expectedPixels) {
+            return;
+        }
+        buildWasmRGBAFramebuffer(mem, qd, phosphor,
+                                 softwareCursor ? cachedCur : nullptr,
+                                 curPos, rgbaBuf,
+                                 softwareCursor ? cachedColorCur : nullptr);
         mem.clearDisplayDirty();
+        forceRebuild = false;
+        lastSoftCursorPos = curPos;
+        lastSoftCursorGen = cursorGen;
+        ++frameSeq;
+    }
+
+    void renderNow() {
+        rebuildFrameIfNeeded(true);
     }
 
     void tick() {
@@ -261,7 +372,8 @@ struct WasmClassicMac {
             lastAlertVolume = desktop.alertVolume();
             audio.setVolume(std::clamp(static_cast<float>(lastAlertVolume) / 7.0f, 0.0f, 1.0f));
         }
-        renderNow();
+        // Only rebuild RGBA framebuffer when display/VRAM actually changed (0% work on idle desktop!)
+        rebuildFrameIfNeeded(false);
 
         const double nowSec = std::chrono::duration<double>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -378,6 +490,52 @@ int cm_fb_height() {
 }
 
 EMSCRIPTEN_KEEPALIVE
+uint32_t cm_frame_seq() {
+    return mac::app()->frameSeq;
+}
+
+EMSCRIPTEN_KEEPALIVE
+void cm_set_software_cursor(int enabled) {
+    auto* a = mac::app();
+    bool next = (enabled != 0);
+    if (a->softwareCursor != next) {
+        a->softwareCursor = next;
+        a->forceRebuild = true;
+        a->rebuildFrameIfNeeded(false);
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE
+uint32_t cm_cursor_gen() {
+    return mac::app()->cursorGen;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_cursor_visible() {
+    return mac::app()->cursorVisible ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+const uint8_t* cm_cursor_rgba_ptr() {
+    return mac::app()->cursorRgba.data();
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_cursor_hot_x() {
+    return mac::app()->cursorHotX;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_cursor_hot_y() {
+    return mac::app()->cursorHotY;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_audio_is_active() {
+    return mac::app()->audio.hasActiveAudio() ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
 void cm_audio_mix(float* out, int numSamples) {
     if (!out || numSamples <= 0) return;
     mac::app()->audio.mixSamples(out, numSamples);
@@ -410,7 +568,9 @@ void cm_mouse_right_click(int x, int y) {
 
 EMSCRIPTEN_KEEPALIVE
 void cm_mouse_move(int x, int y, int buttonDown) {
-    mac::app()->desktop.onMouseMove(x, y, buttonDown != 0);
+    auto* a = mac::app();
+    a->desktop.onMouseMove(x, y, buttonDown != 0);
+    a->updateCursorSnapshot();
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -471,6 +631,8 @@ int cm_mount_file(const char* path, int autoLaunch) {
     bool ok = a->desktop.mountExternalFile(p, msg, autoLaunch != 0);
     a->lastStatus = msg;
     if (ok) a->lastActiveApp = a->desktop.activeAppName();
+    a->forceRebuild = true;
+    a->rebuildFrameIfNeeded(false);
     return ok ? 1 : 0;
 }
 
@@ -488,6 +650,8 @@ int cm_launch_ppc_demo(const char* name) {
         bool ok = a->desktop.launchBuiltinPPCApp("browser-ppc");
         a->lastStatus = ok ? "Launched MacWeb (PPC)" : "Failed to launch MacWeb (PPC)";
         if (ok) a->lastActiveApp = a->desktop.activeAppName();
+        a->forceRebuild = true;
+        a->rebuildFrameIfNeeded(false);
         return ok ? 1 : 0;
     }
     a->desktop.ppcToolbox().setAudio(&a->audio);
@@ -496,6 +660,8 @@ int cm_launch_ppc_demo(const char* name) {
     bool ok = a->desktop.ppcToolbox().launchDemo(demo, err);
     a->lastStatus = ok ? ("Launched " + demo) : ("Launch failed: " + err);
     if (ok) a->lastActiveApp = a->desktop.activeAppName();
+    a->forceRebuild = true;
+    a->rebuildFrameIfNeeded(false);
     return ok ? 1 : 0;
 }
 
@@ -511,6 +677,8 @@ int cm_launch_68k_app(const char* name) {
     bool ok = a->desktop.launchBuiltin68kApp(name);
     a->lastStatus = ok ? (std::string("Launched ") + name) : "Failed to launch 68k app";
     if (ok) a->lastActiveApp = a->desktop.activeAppName();
+    a->forceRebuild = true;
+    a->rebuildFrameIfNeeded(false);
     return ok ? 1 : 0;
 }
 
@@ -534,6 +702,8 @@ void cm_stop_app() {
     a->lastStatus = a->desktop.singleAppMode()
         ? "Exited app."
         : "Returned to Mac OS 7.5.5 Finder";
+    a->forceRebuild = true;
+    a->rebuildFrameIfNeeded(!a->desktop.singleAppMode());
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -541,6 +711,7 @@ void cm_reset(int fastBoot, int extensionsOff) {
     auto* a = mac::app();
     a->cursorGuard.reset();
     a->desktop.reset(fastBoot != 0, extensionsOff != 0);
+    a->desktop.setClockFlashSeparators(false);
     if (!fastBoot && a->desktop.playBootChimeEnabled()) {
         a->audio.playStartupChime();
     }
@@ -598,6 +769,7 @@ void cm_rediscover_apps() {
     a->desktop.setExternalAppsDir("/mac_apps");
     if (!a->desktop.isRunningPPCApp() && !a->tb.isAppRunning()) {
         a->desktop.discoverExternalApps();
+        a->renderNow();
     }
 }
 

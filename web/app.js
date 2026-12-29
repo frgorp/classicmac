@@ -120,12 +120,26 @@
   let imgH = 0;
   let physW = 0;
   let physH = 0;
+  let lastPresentedSeq = -1;
   let rafId = 0;
   let lastTickMs = 0;
   let fpsCounter = 0;
   let fpsWindowStart = 0;
   let liveFps = 60;
   let uiUpdateAt = 0;
+
+  // Hardware-composited native OS cursor cache (zero-latency 120/240 Hz tracking!)
+  let hwCursorCanvas = null;
+  let hwCursorCtx = null;
+  let hwCursorSmallCanvas = null;
+  let hwCursorSmallCtx = null;
+  let hwCursorSmallImg = null;
+  const hwCursorCssCache = new Map();
+  let lastCursorGen = -1;
+  let lastCursorScale = 0;
+  let lastAppliedCursorCss = '';
+  let cachedCanvasRect = null;
+  let pendingMouseMove = null;
 
   // Mode state
   let standaloneMode = false;
@@ -138,7 +152,14 @@
   let fsBarHideTimer = 0;
 
   function initPresenter() {
-    const attrs = { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: true };
+    const attrs = {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+      powerPreference: 'high-performance'
+    };
     const ctx = dom.canvas.getContext('webgl', attrs) || dom.canvas.getContext('experimental-webgl', attrs);
     if (ctx) {
       const vsSrc = [
@@ -418,14 +439,14 @@
       audioCtx = new AudioCtx();
     }
 
-    const bufFrames = 1024;
+    const bufFrames = 2048;
     const node = audioCtx.createScriptProcessor(bufFrames, 0, 1);
     const outRate = audioCtx.sampleRate || MAC_AUDIO_RATE;
     const ratio = MAC_AUDIO_RATE / outRate;
 
     node.onaudioprocess = (ev) => {
       const out = ev.outputBuffer.getChannelData(0);
-      if (!mod || audioMuted) {
+      if (!mod || audioMuted || (mod._cm_audio_is_active && mod._cm_audio_is_active() === 0)) {
         out.fill(0);
         return;
       }
@@ -556,6 +577,7 @@
       if (dom.canvas.width !== nextPhysW || dom.canvas.height !== nextPhysH) {
         dom.canvas.width = nextPhysW;
         dom.canvas.height = nextPhysH;
+        lastPresentedSeq = -1;
       }
       physW = nextPhysW;
       physH = nextPhysH;
@@ -564,6 +586,90 @@
       const physScaleX = (cssW * dpr) / imgW;
       const isExactInt = physScaleX >= 1.0 && Math.abs(physScaleX - Math.round(physScaleX)) < 0.015;
       dom.canvas.classList.toggle('pixelated-exact', isExactInt);
+    }
+    cachedCanvasRect = null;
+  }
+
+  function syncHardwareCursor() {
+    if (!mod) return;
+    if (launcherOpen) {
+      if (lastAppliedCursorCss !== 'default') {
+        dom.canvas.style.cursor = 'default';
+        lastAppliedCursorCss = 'default';
+      }
+      return;
+    }
+    const gen = mod._cm_cursor_gen ? mod._cm_cursor_gen() : 0;
+    const rect = cachedCanvasRect || dom.canvas.getBoundingClientRect();
+    cachedCanvasRect = rect;
+    const cssScale = (imgW > 0 && rect.width > 0) ? (rect.width / imgW) : 1.0;
+    const cursorScale = cssScale >= 1.75 ? 2 : 1;
+    if (gen === lastCursorGen && cursorScale === lastCursorScale) return;
+    lastCursorGen = gen;
+    lastCursorScale = cursorScale;
+
+    if (!mod._cm_cursor_visible || mod._cm_cursor_visible() === 0) {
+      if (lastAppliedCursorCss !== 'none') {
+        dom.canvas.style.cursor = 'none';
+        lastAppliedCursorCss = 'none';
+      }
+      return;
+    }
+
+    const ptr = mod._cm_cursor_rgba_ptr();
+    const hotX = mod._cm_cursor_hot_x();
+    const hotY = mod._cm_cursor_hot_y();
+    const bytes = new Uint8Array(mod.HEAPU8.buffer, ptr, 16 * 16 * 4);
+
+    // Hash the 16x16 cursor bitmap + hotspot + scale so Arrow <-> I-Beam switches are O(1) cache hits
+    let h1 = 2166136261 >>> 0;
+    let h2 = 0x811c9dc5 >>> 0;
+    for (let i = 0; i < 1024; i += 4) {
+      const v = (bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24)) >>> 0;
+      h1 = Math.imul(h1 ^ v, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ ((v >>> 13) | (v << 19)), 2246822519) >>> 0;
+    }
+    const cacheKey = `${h1}:${h2}:${hotX}:${hotY}:${cursorScale}`;
+    let cssVal = hwCursorCssCache.get(cacheKey);
+    if (!cssVal) {
+      if (!hwCursorSmallCanvas) {
+        hwCursorSmallCanvas = document.createElement('canvas');
+        hwCursorSmallCanvas.width = 16;
+        hwCursorSmallCanvas.height = 16;
+        hwCursorSmallCtx = hwCursorSmallCanvas.getContext('2d');
+        hwCursorSmallImg = hwCursorSmallCtx.createImageData(16, 16);
+      }
+      hwCursorSmallImg.data.set(bytes);
+      hwCursorSmallCtx.putImageData(hwCursorSmallImg, 0, 0);
+
+      let dataUrl;
+      const outDim = 16 * cursorScale;
+      if (cursorScale === 1) {
+        dataUrl = hwCursorSmallCanvas.toDataURL('image/png');
+      } else {
+        if (!hwCursorCanvas) {
+          hwCursorCanvas = document.createElement('canvas');
+          hwCursorCtx = hwCursorCanvas.getContext('2d');
+        }
+        if (hwCursorCanvas.width !== outDim || hwCursorCanvas.height !== outDim) {
+          hwCursorCanvas.width = outDim;
+          hwCursorCanvas.height = outDim;
+        }
+        hwCursorCtx.clearRect(0, 0, outDim, outDim);
+        hwCursorCtx.imageSmoothingEnabled = false;
+        hwCursorCtx.drawImage(hwCursorSmallCanvas, 0, 0, outDim, outDim);
+        dataUrl = hwCursorCanvas.toDataURL('image/png');
+      }
+      const hx = Math.max(0, Math.min(outDim - 1, Math.round(hotX * cursorScale)));
+      const hy = Math.max(0, Math.min(outDim - 1, Math.round(hotY * cursorScale)));
+      cssVal = `url("${dataUrl}") ${hx} ${hy}, default`;
+      if (hwCursorCssCache.size >= 64) hwCursorCssCache.clear();
+      hwCursorCssCache.set(cacheKey, cssVal);
+    }
+
+    if (lastAppliedCursorCss !== cssVal) {
+      dom.canvas.style.cursor = cssVal;
+      lastAppliedCursorCss = cssVal;
     }
   }
 
@@ -610,8 +716,10 @@
       ctx2d.putImageData(imgData, 0, 0);
     }
 
-    const hideCursor = !launcherOpen && mod._cm_is_cursor_hidden() === 0;
-    dom.canvas.classList.toggle('hide-host-cursor', hideCursor);
+    if (mod._cm_frame_seq) {
+      lastPresentedSeq = mod._cm_frame_seq();
+    }
+    syncHardwareCursor();
   }
 
   function updateTelemetryUI(now) {
@@ -647,6 +755,17 @@
     dom.perfReadout.textContent = `${liveFps} FPS \u00b7 ${imgW}x${imgH}`;
   }
 
+  function flushPendingMouseMove() {
+    if (!pendingMouseMove || !mod || launcherOpen) {
+      pendingMouseMove = null;
+      return;
+    }
+    const mv = pendingMouseMove;
+    pendingMouseMove = null;
+    const pt = clientToMacCoords(mv.clientX, mv.clientY);
+    mod._cm_mouse_move(pt.x, pt.y, mv.down ? 1 : 0);
+  }
+
   function frameLoop(now) {
     rafId = requestAnimationFrame(frameLoop);
     if (!mod) return;
@@ -661,6 +780,9 @@
       return;
     }
     lastTickMs = now;
+
+    // Deliver coalesced mouse move once per animation frame (prevents 250 Hz drag/hover repaint storms!)
+    flushPendingMouseMove();
 
     mod._cm_tick();
 
@@ -679,7 +801,12 @@
     }
     prevAppRunning = runningNow;
 
-    presentFramebuffer();
+    const seq = mod._cm_frame_seq ? mod._cm_frame_seq() : -1;
+    if (seq !== lastPresentedSeq) {
+      presentFramebuffer();
+    } else {
+      syncHardwareCursor();
+    }
 
     fpsCounter++;
     if (fpsWindowStart === 0) fpsWindowStart = now;
@@ -692,7 +819,8 @@
   }
 
   function clientToMacCoords(clientX, clientY) {
-    const rect = dom.canvas.getBoundingClientRect();
+    const rect = cachedCanvasRect || dom.canvas.getBoundingClientRect();
+    cachedCanvasRect = rect;
     const w = imgW || dom.canvas.width || 640;
     const h = imgH || dom.canvas.height || 500;
     const relX = (clientX - rect.left) / Math.max(1, rect.width);
@@ -840,6 +968,8 @@
       ev.preventDefault();
       if (!mod || launcherOpen) return;
       unlockAudioOnce();
+      pendingMouseMove = null;
+      cachedCanvasRect = null;
       const pt = clientToMacCoords(ev.clientX, ev.clientY);
       mod._cm_mouse_right_click(pt.x, pt.y);
     });
@@ -850,6 +980,8 @@
       dom.canvas.focus();
       unlockAudioOnce();
 
+      pendingMouseMove = null;
+      cachedCanvasRect = null;
       const pt = clientToMacCoords(ev.clientX, ev.clientY);
       const now = performance.now();
       const isDbl = (now - lastClickTime <= 420) &&
@@ -879,13 +1011,13 @@
       }
       if (!mod || launcherOpen) return;
       if (!mouseDown && ev.target !== dom.canvas) return;
-      const pt = clientToMacCoords(ev.clientX, ev.clientY);
-      mod._cm_mouse_move(pt.x, pt.y, mouseDown ? 1 : 0);
+      pendingMouseMove = { clientX: ev.clientX, clientY: ev.clientY, down: mouseDown };
     });
 
     window.addEventListener('mouseup', (ev) => {
       if (ev.button !== 0 || !mouseDown || !mod) return;
       mouseDown = false;
+      pendingMouseMove = null;
       const pt = clientToMacCoords(ev.clientX, ev.clientY);
       mod._cm_mouse_up(pt.x, pt.y);
     });
@@ -893,6 +1025,7 @@
     dom.canvas.addEventListener('wheel', (ev) => {
       if (!mod || launcherOpen) return;
       ev.preventDefault();
+      flushPendingMouseMove();
       const delta = ev.deltaY > 0 ? -1 : (ev.deltaY < 0 ? 1 : 0);
       if (delta !== 0) mod._cm_mouse_wheel(delta);
     }, { passive: false });
@@ -902,6 +1035,8 @@
       if (!mod || launcherOpen || ev.touches.length === 0) return;
       ev.preventDefault();
       unlockAudioOnce();
+      pendingMouseMove = null;
+      cachedCanvasRect = null;
       const t = ev.touches[0];
       const pt = clientToMacCoords(t.clientX, t.clientY);
       mouseDown = true;
@@ -912,14 +1047,14 @@
       if (!mod || launcherOpen || ev.touches.length === 0) return;
       ev.preventDefault();
       const t = ev.touches[0];
-      const pt = clientToMacCoords(t.clientX, t.clientY);
-      mod._cm_mouse_move(pt.x, pt.y, 1);
+      pendingMouseMove = { clientX: t.clientX, clientY: t.clientY, down: true };
     }, { passive: false });
 
     dom.canvas.addEventListener('touchend', (ev) => {
       if (!mod || !mouseDown) return;
       ev.preventDefault();
       mouseDown = false;
+      pendingMouseMove = null;
       const t = ev.changedTouches[0];
       const pt = clientToMacCoords(t.clientX, t.clientY);
       mod._cm_mouse_up(pt.x, pt.y);
@@ -1177,7 +1312,15 @@
       if (!document.fullscreenElement) {
         dom.shell.classList.remove('fs-bar-visible');
       }
+      lastPresentedSeq = -1;
       fitCanvasToViewport();
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        cachedCanvasRect = null;
+        lastPresentedSeq = -1;
+      }
     });
 
     window.addEventListener('beforeunload', () => {
@@ -1263,9 +1406,15 @@
     }
 
     if (!startInStandalone) {
-      setBootProgress(58, 'Mounting virtual disk & wallpapers...');
+      setBootProgress(58, 'Mounting virtual disk...');
     }
-    await Promise.all([initPersistence(), preloadStaticAssets(!startInStandalone)]);
+    // Use hardware-composited OS CSS cursor (0 ms latency!) instead of software framebuffer cursor
+    if (mod._cm_set_software_cursor) {
+      mod._cm_set_software_cursor(0);
+    }
+    await initPersistence();
+    // Preload wallpapers & external apps asynchronously in the background so boot stays instant
+    preloadStaticAssets(!startInStandalone);
 
     if (startInStandalone) {
       if (appParam) {
@@ -1325,6 +1474,8 @@
       getActiveApp: () => mod.UTF8ToString(mod._cm_get_active_app()),
       getRamMB: () => mod._cm_get_ram_mb(),
       getMips: () => mod._cm_get_mips(),
+      getFrameSeq: () => (mod._cm_frame_seq ? mod._cm_frame_seq() : 0),
+      getCursorGen: () => (mod._cm_cursor_gen ? mod._cm_cursor_gen() : 0),
       getRenderer: () => (gl ? 'webgl-sharp-bilinear' : 'canvas2d')
     };
 

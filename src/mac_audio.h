@@ -113,6 +113,15 @@ public:
 
     const std::string& driverName() const { return driverName_; }
     bool isInitialized() const { return initialized_; }
+    bool hasActiveAudio() const {
+        if (muted_.load() || volume_.load() <= 0.0f) return false;
+        std::lock_guard<std::mutex> lk(voiceMutex_);
+        if (!voices_.empty() || !pcmVoices_.empty()) return true;
+        for (const auto& kv : streamChannels_) {
+            if (kv.second.head < kv.second.buf.size()) return true;
+        }
+        return false;
+    }
 
     // Deterministic PCM mixer (also callable directly by unit tests!)
     void mixSamples(float* out, int numSamples);

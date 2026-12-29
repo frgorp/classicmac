@@ -148,11 +148,29 @@ async function main() {
   assert(mod._cm_did_single_app_exit() === 0, 'Expected singleAppExited cleared');
   console.log(`[PASS] Standalone clean exit (${exitedName || 'app'}) -> 8 MB restored & exit flag verified`);
 
-  // 2. Full Mac OS 7.5.5 Desktop Mode + verify framebuffer & Web Audio chime
+  // 2. Full Mac OS 7.5.5 Desktop Mode + verify framebuffer, hardware cursor, dirty-only idle & Web Audio chime
   assert(mod._cm_init(1024, 684, 1, 1) === 1, 'cm_init failed');
   assert(mod._cm_is_single_app_mode() === 0, 'Expected single-app mode disabled in Desktop mode');
+  mod._cm_set_software_cursor(0);
   mod._cm_play_chime();
+  assert(mod._cm_audio_is_active() === 1, 'Expected audio active during chime');
   for (let i = 0; i < 6; ++i) mod._cm_tick();
+
+  // Verify idle desktop ticks skip redundant framebuffer rebuilds when nothing changes
+  const seqIdleStart = mod._cm_frame_seq();
+  for (let i = 0; i < 20; ++i) {
+    mod._cm_mouse_move(120 + i * 3, 120 + i * 2, 0);
+    mod._cm_tick();
+  }
+  const seqIdleEnd = mod._cm_frame_seq();
+  assert(seqIdleEnd === seqIdleStart, `Idle desktop should skip rebuilds (seq ${seqIdleStart} -> ${seqIdleEnd})`);
+  assert(mod._cm_cursor_visible() === 1, 'Expected hardware cursor visible on desktop');
+  const curPtr = mod._cm_cursor_rgba_ptr();
+  const curBytes = new Uint8Array(mod.HEAPU8.buffer, curPtr, 16 * 16 * 4);
+  let opaqueCurPx = 0;
+  for (let i = 3; i < curBytes.length; i += 4) if (curBytes[i] > 0) opaqueCurPx++;
+  assert(opaqueCurPx >= 24, `Expected valid 16x16 hardware cursor bitmap (got ${opaqueCurPx} opaque px)`);
+  mod._cm_set_software_cursor(1);
 
   const desk = framebufferStats(mod);
   assert(desk.w === 1024 && desk.h === 684, `Unexpected desktop size ${desk.w}x${desk.h}`);
