@@ -87,51 +87,275 @@ static uint8_t sdlKeyToMacAscii(SDL_Keycode sym) {
 }
 #endif
 
+struct DirLink {
+    const char* label;
+    const char* url;
+    mac::MacRect rect{};
+};
+
 struct MacWebToolbar {
-    mac::toolbox_ui::ControlRef btnBack;
-    mac::toolbox_ui::ControlRef btnFwd;
-    mac::toolbox_ui::ControlRef btnReload;
-    mac::toolbox_ui::ControlRef btnHome;
-    mac::toolbox_ui::ControlRef btnAbout;
-    mac::toolbox_ui::ControlRef btnJs;
-    mac::toolbox_ui::ControlRef btnDev;
-    mac::toolbox_ui::ControlRef btnWidgets;
-    mac::toolbox_ui::ControlRef btnGo;
+    mac::MacRect btnBack{};
+    mac::MacRect btnFwd{};
+    mac::MacRect btnHome{};
+    mac::MacRect btnReload{};
+    mac::MacRect btnImages{};
+    mac::MacRect btnPrint{};
+    mac::MacRect btnFind{};
+    mac::MacRect btnStop{};
+    mac::MacRect btnJs{};
+    mac::MacRect btnDev{};
+    mac::MacRect btnWidgets{};
+    mac::MacRect btnBookmarks{};
+    mac::MacRect btnGo{};
+    mac::MacRect throbberRect{};
+    std::vector<DirLink> dirLinks;
     mac::toolbox_ui::TERef urlEdit;
 
     void layout(int screenW, bool jsOn, bool devOpen, const std::string& widgetLabel) {
+        (void)jsOn;
+        (void)devOpen;
+        (void)widgetLabel;
         using namespace mac::toolbox_ui;
-        btnBack    = NewControl({4,   6, 22,  52}, "Back",   true, 0, 0, 1, pushButProc);
-        btnFwd     = NewControl({4,  56, 22,  96}, "Fwd",    true, 0, 0, 1, pushButProc);
-        btnReload  = NewControl({4, 100, 22, 154}, "Reload", true, 0, 0, 1, pushButProc);
-        btnHome    = NewControl({4, 158, 22, 206}, "Home",   true, 0, 0, 1, pushButProc);
-        btnAbout   = NewControl({4, 210, 22, 268}, "About",  true, 0, 0, 1, pushButProc);
-        btnJs      = NewControl({4, 272, 22, 326}, jsOn ? "JS:On" : "JS:Off", true, 0, 0, 1, pushButProc);
-        btnDev     = NewControl({4, 330, 22, 376}, devOpen ? "Dev-" : "Dev", true, 0, 0, 1, pushButProc);
+        // Row 1 (y=0..46): classic 1996 sculpted icon+label buttons + top-right 36x36 starry throbber
+        const int16_t bTop = 4, bBot = 42;
+        int16_t x = 6;
+        auto addBtn = [&](int16_t w) -> mac::MacRect {
+            mac::MacRect r{bTop, x, bBot, static_cast<int16_t>(x + w)};
+            x = static_cast<int16_t>(x + w + 3);
+            return r;
+        };
+        btnBack   = addBtn(46);
+        btnFwd    = addBtn(50);
+        btnHome   = addBtn(46);
+        btnReload = addBtn(48);
+        btnImages = addBtn(48);
+        btnPrint  = addBtn(44);
+        btnFind   = addBtn(44);
+        btnStop   = addBtn(44);
 
-        int rightX = screenW - 6;
-        int widW = 116;
-        if (screenW >= 512) {
-            btnWidgets = NewControl({4, static_cast<int16_t>(rightX - widW), 22, static_cast<int16_t>(rightX)},
-                                    widgetLabel, true, 0, 0, 1, pushButProc);
+        throbberRect = {5, static_cast<int16_t>(screenW - 42), 41, static_cast<int16_t>(screenW - 6)};
+
+        int16_t pillRight = static_cast<int16_t>(throbberRect.left - 8);
+        if (screenW >= 620) {
+            btnWidgets = {12, static_cast<int16_t>(pillRight - 84), 34, pillRight};
+            pillRight = static_cast<int16_t>(btnWidgets.left - 4);
         } else {
-            btnWidgets.reset();
+            btnWidgets = {};
+        }
+        if (screenW >= 510) {
+            btnDev = {12, static_cast<int16_t>(pillRight - 42), 34, pillRight};
+            pillRight = static_cast<int16_t>(btnDev.left - 4);
+            btnJs = {12, static_cast<int16_t>(pillRight - 48), 34, pillRight};
+        } else {
+            btnDev = {};
+            btnJs = {};
         }
 
-        int goLeft = screenW - 44;
-        btnGo = NewControl({26, static_cast<int16_t>(goLeft), 44, static_cast<int16_t>(screenW - 6)},
-                           "Go", true, 0, 0, 1, pushButProc);
-        btnGo->isDefault = true;
-
-        mac::MacRect urlR = {26, 40, 44, static_cast<int16_t>(goLeft - 6)};
+        // Row 2 (y=46..70): sunken 3D Location: bar + Bookmarks + Go
+        btnGo = {49, static_cast<int16_t>(screenW - 44), 67, static_cast<int16_t>(screenW - 6)};
+        int16_t urlRight = static_cast<int16_t>(btnGo.left - 4);
+        if (screenW >= 540) {
+            btnBookmarks = {49, static_cast<int16_t>(urlRight - 72), 67, urlRight};
+            urlRight = static_cast<int16_t>(btnBookmarks.left - 4);
+        } else {
+            btnBookmarks = {};
+        }
+        mac::MacRect urlR = {49, 86, 67, urlRight};
         if (!urlEdit) {
             urlEdit = TENew(urlR, urlR, false, false);
         } else {
             urlEdit->destRect = urlR;
             urlEdit->viewRect = urlR;
         }
+
+        // Row 3 (y=70..90): thin sculpted Directory quick-links bar
+        dirLinks = {
+            {"What's Cool", "about:home", {}},
+            {"MacRepo",     "https://www.macintoshrepository.org/", {}},
+            {"Wikipedia",   "https://en.wikipedia.org/wiki/Macintosh", {}},
+            {"Hacker News", "https://news.ycombinator.com/", {}},
+            {"YouTube",     "https://www.youtube.ca/results?search_query=macintosh", {}},
+            {"About",       "about:version", {}}
+        };
+        int gap = 4;
+        int usable = std::max(120, screenW - 12 - gap * (static_cast<int>(dirLinks.size()) - 1));
+        int bw = std::max(44, usable / static_cast<int>(dirLinks.size()));
+        int16_t dx = 6;
+        for (size_t i = 0; i < dirLinks.size(); ++i) {
+            int16_t right = (i + 1 == dirLinks.size())
+                ? static_cast<int16_t>(screenW - 6)
+                : static_cast<int16_t>(std::min<int>(screenW - 6, dx + bw));
+            dirLinks[i].rect = {72, dx, 88, right};
+            dx = static_cast<int16_t>(right + gap);
+        }
     }
 };
+
+static void drawBevelBox(mac::QuickDraw& qd, const mac::MacRect& r, bool sunken,
+                         mac::RGBColor fill = {208, 208, 208}) {
+    if (qd.colorMode()) {
+        qd.fillRectRGB(r, fill);
+        mac::RGBColor hi = sunken ? mac::RGBColor{112, 112, 118} : mac::RGBColor{248, 248, 250};
+        mac::RGBColor lo = sunken ? mac::RGBColor{248, 248, 250} : mac::RGBColor{104, 104, 112};
+        qd.setForeColor(hi);
+        qd.moveTo(r.left, static_cast<int16_t>(r.bottom - 1));
+        qd.lineTo(r.left, r.top);
+        qd.lineTo(static_cast<int16_t>(r.right - 1), r.top);
+        qd.setForeColor(lo);
+        qd.moveTo(static_cast<int16_t>(r.right - 1), r.top);
+        qd.lineTo(static_cast<int16_t>(r.right - 1), static_cast<int16_t>(r.bottom - 1));
+        qd.lineTo(r.left, static_cast<int16_t>(r.bottom - 1));
+    } else {
+        qd.fillRect(r, mac::QuickDraw::PAT_WHITE);
+        qd.setForeColor({0, 0, 0});
+        qd.frameRect(r);
+    }
+}
+
+static void drawNavIcon(mac::QuickDraw& qd, int kind, int cx, int cy) {
+    // Crisp 100% clean-room 16x16 retro toolbar glyphs
+    auto px = [&](int dx, int dy, mac::RGBColor c) {
+        qd.setPixelRGBGlobal(cx + dx, cy + dy, c);
+    };
+    auto hline = [&](int x0, int x1, int y, mac::RGBColor c) {
+        for (int x = x0; x <= x1; ++x) px(x, y, c);
+    };
+    auto rect = [&](int x0, int y0, int x1, int y1, mac::RGBColor c) {
+        for (int y = y0; y <= y1; ++y) hline(x0, x1, y, c);
+    };
+    const mac::RGBColor kBlue{28, 86, 176};
+    const mac::RGBColor kTeal{22, 134, 118};
+    const mac::RGBColor kRed{196, 36, 32};
+    const mac::RGBColor kGold{224, 168, 28};
+    const mac::RGBColor kDark{36, 40, 48};
+    const mac::RGBColor kWhite{250, 250, 252};
+    const mac::RGBColor kPaper{244, 242, 232};
+    const mac::RGBColor kGreen{48, 148, 64};
+
+    if (kind == 0) { // Back arrow
+        for (int d = 0; d <= 5; ++d) hline(-6 + d, -6 + d + 2, -d, kBlue);
+        for (int d = 0; d <= 5; ++d) hline(-6 + d, -6 + d + 2, d, kBlue);
+        rect(-5, -2, 6, 2, kBlue);
+        hline(-4, 5, -1, {96, 152, 232});
+    } else if (kind == 1) { // Forward arrow
+        for (int d = 0; d <= 5; ++d) hline(4 - d, 6 - d, -d, kBlue);
+        for (int d = 0; d <= 5; ++d) hline(4 - d, 6 - d, d, kBlue);
+        rect(-6, -2, 5, 2, kBlue);
+        hline(-5, 4, -1, {96, 152, 232});
+    } else if (kind == 2) { // Home (little red-roofed house)
+        for (int r = 0; r <= 5; ++r) hline(-r - 1, r + 1, -6 + r, kRed);
+        rect(-5, 0, 5, 6, kPaper);
+        rect(-5, 0, -5, 6, kDark); rect(5, 0, 5, 6, kDark); hline(-5, 5, 6, kDark);
+        rect(-1, 2, 1, 6, {128, 72, 36});
+        rect(2, 1, 4, 3, {118, 182, 236});
+    } else if (kind == 3) { // Reload (dual circular green-teal arrows)
+        for (int x = -4; x <= 4; ++x) {
+            px(x, -5, kTeal); px(x, -4, kTeal);
+            px(x, 4, kTeal); px(x, 5, kTeal);
+        }
+        rect(-5, -3, -4, 3, kTeal);
+        rect(4, -3, 5, 3, kTeal);
+        rect(2, -7, 4, -3, kTeal); px(5, -5, kTeal); px(6, -5, kTeal);
+        rect(-4, 3, -2, 7, kTeal); px(-5, 5, kTeal); px(-6, 5, kTeal);
+    } else if (kind == 4) { // Images (landscape frame)
+        rect(-6, -5, 6, 5, kDark);
+        rect(-5, -4, 5, 4, {128, 198, 248});
+        rect(-3, -3, -1, -1, kGold);
+        for (int r = 0; r <= 4; ++r) hline(-5 + r, -5 + r + (4 - r) * 2, 4 - r, kGreen);
+        for (int r = 0; r <= 3; ++r) hline(0 + r, 5, 4 - r, {32, 108, 48});
+    } else if (kind == 5) { // Print (classic beige printer + sheet)
+        rect(-4, -6, 4, -2, kWhite); rect(-4, -6, 4, -6, kDark);
+        rect(-6, -2, 6, 3, {192, 190, 178}); rect(-6, -2, 6, -2, kDark); hline(-6, 6, 3, kDark);
+        rect(-4, 2, 4, 6, kWhite); hline(-3, 2, 4, kDark);
+        px(4, 0, kGreen);
+    } else if (kind == 6) { // Find (magnifying glass)
+        rect(-5, -5, 1, 1, {198, 228, 250});
+        hline(-4, 0, -6, kDark); hline(-4, 0, 2, kDark);
+        rect(-6, -4, -6, 0, kDark); rect(2, -4, 2, 0, kDark);
+        px(-5, -5, kDark); px(1, -5, kDark); px(-5, 1, kDark); px(1, 1, kDark);
+        for (int d = 2; d <= 6; ++d) { px(d, d, {120, 74, 36}); px(d - 1, d, kDark); }
+    } else if (kind == 7) { // Stop (red octagon + white X)
+        rect(-3, -6, 3, 6, kRed);
+        rect(-6, -3, 6, 3, kRed);
+        rect(-5, -4, 5, 4, kRed);
+        rect(-4, -5, 4, 5, kRed);
+        for (int d = -3; d <= 3; ++d) {
+            px(d, d, kWhite); px(d, -d, kWhite);
+            if (d < 3) { px(d + 1, d, kWhite); px(d + 1, -d, kWhite); }
+        }
+    }
+}
+
+static void drawThrobber(mac::QuickDraw& qd, const mac::MacRect& r, bool loading, int phase) {
+    drawBevelBox(qd, r, true, {8, 18, 52});
+    if (!qd.colorMode()) return;
+    // Starry midnight-navy sky + twinkling pixel stars
+    const int w = std::max(1, r.width() - 2);
+    const int h = std::max(1, r.height() - 2);
+    for (int y = r.top + 1; y < r.bottom - 1; ++y) {
+        int band = ((y - r.top) * 28) / std::max(1, h);
+        for (int x = r.left + 1; x < r.right - 1; ++x) {
+            qd.setPixelRGBGlobal(x, y, {static_cast<uint8_t>(6 + band / 3),
+                                        static_cast<uint8_t>(14 + band / 2),
+                                        static_cast<uint8_t>(42 + band)});
+        }
+    }
+    static const int kStars[10][2] = {
+        {5,5},{12,8},{24,4},{30,11},{7,22},{28,25},{18,29},{9,15},{21,18},{14,3}
+    };
+    for (int i = 0; i < 10; ++i) {
+        bool bright = loading ? (((i + phase) % 3) == 0) : ((i & 1) == 0);
+        int sx = r.left + 1 + (kStars[i][0] % w);
+        int sy = r.top + 1 + (kStars[i][1] % h);
+        qd.setPixelRGBGlobal(sx, sy, bright ? mac::RGBColor{255, 250, 200} : mac::RGBColor{150, 178, 224});
+    }
+    // Clean-room glowing compass / shooting-star emblem centered in the box
+    int cx = (r.left + r.right) / 2;
+    int cy = (r.top + r.bottom) / 2;
+    int off = loading ? ((phase % 6) - 3) : 0;
+    for (int d = -7; d <= 7; ++d) {
+        qd.setPixelRGBGlobal(cx + d + off / 2, cy, {118, 214, 255});
+        qd.setPixelRGBGlobal(cx, cy + d - off / 2, {118, 214, 255});
+    }
+    for (int dy = -4; dy <= 4; ++dy) {
+        for (int dx = -4; dx <= 4; ++dx) {
+            if (dx * dx + dy * dy <= 16) {
+                mac::RGBColor col = (dx * dx + dy * dy <= 5) ? mac::RGBColor{255, 240, 150} : mac::RGBColor{64, 168, 232};
+                qd.setPixelRGBGlobal(cx + dx, cy + dy, col);
+            }
+        }
+    }
+    if (loading) {
+        for (int k = 1; k <= 9; ++k) {
+            qd.setPixelRGBGlobal(cx - k, cy + (k / 2), {255, 220, 110});
+        }
+    }
+}
+
+static void drawSecurityKeyIcon(mac::QuickDraw& qd, int x, int y, bool secure) {
+    mac::RGBColor badge = secure ? mac::RGBColor{24, 48, 108} : mac::RGBColor{116, 116, 124};
+    mac::MacRect br{static_cast<int16_t>(y), static_cast<int16_t>(x),
+                    static_cast<int16_t>(y + 14), static_cast<int16_t>(x + 18)};
+    if (qd.colorMode()) qd.fillRectRGB(br, badge);
+    else qd.frameRect(br);
+    mac::RGBColor kcol = secure ? mac::RGBColor{255, 214, 68} : mac::RGBColor{212, 212, 220};
+    // Key bow (left circle)
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx * dx + dy * dy >= 2 && dx * dx + dy * dy <= 5) {
+                qd.setPixelRGBGlobal(x + 5 + dx, y + 7 + dy, kcol);
+            }
+        }
+    }
+    // Key shaft (broken gap if http:// insecure!)
+    for (int dx = 8; dx <= 15; ++dx) {
+        if (!secure && (dx == 11 || dx == 12)) continue;
+        qd.setPixelRGBGlobal(x + dx, y + 7, kcol);
+    }
+    qd.setPixelRGBGlobal(x + 13, y + 8, kcol);
+    qd.setPixelRGBGlobal(x + 15, y + 8, kcol);
+    qd.setPixelRGBGlobal(x + 15, y + 9, kcol);
+}
 
 static bool saveScreenshotFile(const std::string& path, int w, int h, const uint8_t* rgb) {
     if (path.size() >= 4 &&
@@ -421,35 +645,97 @@ struct FindBar {
 
 static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, FindBar& findBar, DevToolsPanel& devtools,
                         mac::WebEngine& web,
-                        int fbW, int fbH, int toolbarH, int statusH, const mac::MacRect& vp) {
+                        int fbW, int fbH, int toolbarH, int statusH, const mac::MacRect& vp, int throbberPhase = 0) {
     qd.resetClip();
     qd.setOrigin(0, 0);
     qd.penNormal();
     qd.clearScreen(false);
 
+    // Classic 1996 raised platinum 3D bevel toolbar (#D0D0D0)
     mac::MacRect topR = {0, 0, static_cast<int16_t>(toolbarH), static_cast<int16_t>(fbW)};
-    if (qd.colorMode()) qd.fillRectRGB(topR, {226, 228, 238});
-    else qd.fillRect(topR, mac::QuickDraw::PAT_WHITE);
-    qd.setForeColor({0, 0, 0});
-    qd.moveTo(0, static_cast<int16_t>(toolbarH - 1));
-    qd.lineTo(static_cast<int16_t>(fbW), static_cast<int16_t>(toolbarH - 1));
+    if (qd.colorMode()) {
+        qd.fillRectRGB(topR, {208, 208, 208});
+        qd.setForeColor({248, 248, 250});
+        qd.moveTo(0, 0); qd.lineTo(static_cast<int16_t>(fbW), 0);
+        qd.moveTo(0, 46); qd.lineTo(static_cast<int16_t>(fbW), 46);
+        qd.moveTo(0, 70); qd.lineTo(static_cast<int16_t>(fbW), 70);
+        qd.setForeColor({128, 128, 136});
+        qd.moveTo(0, 45); qd.lineTo(static_cast<int16_t>(fbW), 45);
+        qd.moveTo(0, 69); qd.lineTo(static_cast<int16_t>(fbW), 69);
+        qd.setForeColor({72, 72, 80});
+        qd.moveTo(0, static_cast<int16_t>(toolbarH - 1));
+        qd.lineTo(static_cast<int16_t>(fbW), static_cast<int16_t>(toolbarH - 1));
+    } else {
+        qd.fillRect(topR, mac::QuickDraw::PAT_WHITE);
+        qd.setForeColor({0, 0, 0});
+        qd.moveTo(0, static_cast<int16_t>(toolbarH - 1));
+        qd.lineTo(static_cast<int16_t>(fbW), static_cast<int16_t>(toolbarH - 1));
+    }
 
-    using namespace mac::toolbox_ui;
-    Draw1Control(qd, bar.btnBack);
-    Draw1Control(qd, bar.btnFwd);
-    Draw1Control(qd, bar.btnReload);
-    Draw1Control(qd, bar.btnHome);
-    Draw1Control(qd, bar.btnAbout);
-    Draw1Control(qd, bar.btnJs);
-    Draw1Control(qd, bar.btnDev);
-    if (bar.btnWidgets) Draw1Control(qd, bar.btnWidgets);
-    Draw1Control(qd, bar.btnGo);
+    auto drawIconBtn = [&](const mac::MacRect& r, int iconKind, const char* lbl, bool enabled = true) {
+        drawBevelBox(qd, r, false, {212, 212, 216});
+        int cx = (r.left + r.right) / 2;
+        drawNavIcon(qd, iconKind, cx, r.top + 13);
+        qd.setForeColor(enabled ? mac::RGBColor{20, 20, 24} : mac::RGBColor{128, 128, 134});
+        qd.state().txFont = mac::FONT_GENEVA;
+        qd.state().txFace = mac::STYLE_PLAIN;
+        qd.state().txMode = mac::srcOr;
+        mac::MacRect lblR{static_cast<int16_t>(r.bottom - 13), r.left, static_cast<int16_t>(r.bottom - 2), r.right};
+        qd.drawCenteredString(lblR, lbl);
+    };
+    drawIconBtn(bar.btnBack,   0, "Back",    web.canGoBack());
+    drawIconBtn(bar.btnFwd,    1, "Forward", web.canGoForward());
+    drawIconBtn(bar.btnHome,   2, "Home",    true);
+    drawIconBtn(bar.btnReload, 3, "Reload",  true);
+    drawIconBtn(bar.btnImages, 4, web.loadImages() ? "Images" : "Text", true);
+    drawIconBtn(bar.btnPrint,  5, "Print",   true);
+    drawIconBtn(bar.btnFind,   6, "Find",    true);
+    drawIconBtn(bar.btnStop,   7, "Stop",    web.isLoading());
 
-    qd.state().txFont = mac::FONT_CHICAGO;
-    qd.state().txFace = mac::STYLE_PLAIN;
+    auto drawSmallBtn = [&](const mac::MacRect& r, const char* lbl, bool active = false) {
+        if (r.empty()) return;
+        drawBevelBox(qd, r, active, active ? mac::RGBColor{188, 196, 216} : mac::RGBColor{216, 216, 220});
+        qd.setForeColor({20, 24, 32});
+        qd.state().txFont = mac::FONT_GENEVA;
+        qd.state().txFace = active ? mac::STYLE_BOLD : mac::STYLE_PLAIN;
+        qd.state().txMode = mac::srcOr;
+        qd.drawCenteredString(r, lbl);
+    };
+    drawSmallBtn(bar.btnJs, web.jsEnabled() ? "JS:On" : "JS:Off", web.jsEnabled());
+    drawSmallBtn(bar.btnDev, devtools.open ? "Dev-" : "Dev", devtools.open);
+    if (!bar.btnWidgets.empty()) {
+        std::string widLbl = (web.widgetFramework().backendKind() == mac::MacWebWidgetBackend::QuickDrawFlat)
+                                 ? "UI: Flat QD" : "UI: Toolbox";
+        drawSmallBtn(bar.btnWidgets, widLbl.c_str(), false);
+    }
+
+    drawThrobber(qd, bar.throbberRect, web.isLoading(), throbberPhase);
+
+    // Row 2: Location: label + mini page badge + recessed white input + Bookmarks + Go
+    qd.setForeColor({16, 16, 20});
+    qd.state().txFont = mac::FONT_GENEVA;
+    qd.state().txFace = mac::STYLE_BOLD;
     qd.state().txMode = mac::srcOr;
-    qd.drawStringAt(8, 39, "URL:");
-    TEUpdate(qd, bar.urlEdit, "Enter URL (e.g. https://www.google.ca/)");
+    qd.drawStringAt(8, 62, "Location:");
+    mac::MacRect docIc{51, 68, 65, 81};
+    drawBevelBox(qd, docIc, false, {248, 248, 244});
+    qd.setForeColor({48, 92, 168});
+    qd.moveTo(71, 55); qd.lineTo(78, 55);
+    qd.moveTo(71, 58); qd.lineTo(78, 58);
+    qd.moveTo(71, 61); qd.lineTo(76, 61);
+    mac::MacRect locFrame{static_cast<int16_t>(bar.urlEdit->viewRect.top - 1),
+                          static_cast<int16_t>(bar.urlEdit->viewRect.left - 1),
+                          static_cast<int16_t>(bar.urlEdit->viewRect.bottom + 1),
+                          static_cast<int16_t>(bar.urlEdit->viewRect.right + 1)};
+    drawBevelBox(qd, locFrame, true, {255, 255, 255});
+    mac::toolbox_ui::TEUpdate(qd, bar.urlEdit, "Enter URL (e.g. https://www.youtube.ca/)");
+    drawSmallBtn(bar.btnBookmarks, "Bookmarks", false);
+    drawSmallBtn(bar.btnGo, "Go", false);
+
+    // Row 3: Directory quick-links bar
+    for (const auto& dl : bar.dirLinks) {
+        drawSmallBtn(dl.rect, dl.label, false);
+    }
 
     if (findBar.open) {
         findBar.layout(fbW, toolbarH);
@@ -457,7 +743,6 @@ static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, FindBar& findBar
     }
 
     web.render(vp, true);
-    // Chrome-style bottom-left hover link URL preview pill when hovering over an anchor
     if (!web.hoveredUrl().empty()) {
         std::string tip = DevToolsPanel::clipToWidth(web.hoveredUrl(), std::max(32, (fbW - 40) / 6));
         int tipW = std::min(fbW - 24, mac::BitmapFonts::stringWidth(mac::FONT_GENEVA, tip) + 12);
@@ -484,20 +769,39 @@ static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, FindBar& findBar
         devtools.paint(qd, web, fbW);
     }
 
+    // Classic recessed bottom status bar with Security Key + blue progress meter + status text
     mac::MacRect stR = {static_cast<int16_t>(fbH - statusH), 0,
                         static_cast<int16_t>(fbH), static_cast<int16_t>(fbW)};
-    if (qd.colorMode()) qd.fillRectRGB(stR, {226, 228, 238});
-    else qd.fillRect(stR, mac::QuickDraw::PAT_WHITE);
-    qd.setForeColor({0, 0, 0});
-    qd.moveTo(0, static_cast<int16_t>(fbH - statusH));
-    qd.lineTo(static_cast<int16_t>(fbW), static_cast<int16_t>(fbH - statusH));
+    drawBevelBox(qd, stR, false, {208, 208, 208});
+    bool isHttps = (web.currentUrl().rfind("https://", 0) == 0);
+    drawSecurityKeyIcon(qd, 4, fbH - statusH + 3, isHttps);
+
+    int16_t stTextX = 28;
+    if (web.isLoading() && fbW >= 320) {
+        mac::MacRect pTrack{static_cast<int16_t>(fbH - statusH + 4), 26,
+                            static_cast<int16_t>(fbH - 4), 130};
+        drawBevelBox(qd, pTrack, true, {236, 236, 240});
+        int fillW = 24 + ((throbberPhase * 11) % 78);
+        mac::MacRect pFill{static_cast<int16_t>(pTrack.top + 1), static_cast<int16_t>(pTrack.left + 1),
+                           static_cast<int16_t>(pTrack.bottom - 1),
+                           static_cast<int16_t>(std::min<int>(pTrack.right - 1, pTrack.left + 1 + fillW))};
+        if (qd.colorMode()) qd.fillRectRGB(pFill, {37, 99, 235});
+        else qd.fillRect(pFill, mac::QuickDraw::PAT_BLACK);
+        stTextX = 138;
+    }
+    mac::MacRect txtWell{static_cast<int16_t>(fbH - statusH + 2), stTextX,
+                         static_cast<int16_t>(fbH - 2), static_cast<int16_t>(fbW - 4)};
+    drawBevelBox(qd, txtWell, true, {214, 214, 218});
+    qd.setForeColor({16, 16, 24});
     qd.state().txFont = mac::FONT_GENEVA;
+    qd.state().txFace = mac::STYLE_PLAIN;
+    qd.state().txMode = mac::srcOr;
     auto info = web.buildInfo();
     std::string statusLine = !web.hoveredUrl().empty()
         ? ("Link: " + web.hoveredUrl())
-        : (web.statusText() + "   |   " + info.modeShortLabel() +
-           "   |   Widgets: " + info.activeWidgetBackend);
-    qd.drawStringAt(6, static_cast<int16_t>(fbH - 5), statusLine);
+        : (std::string(isHttps ? "[Secure] " : "") + web.statusText() +
+           "   |   " + info.modeShortLabel() + "   |   " + info.activeWidgetBackend);
+    qd.drawStringAt(static_cast<int16_t>(txtWell.left + 5), static_cast<int16_t>(fbH - 5), statusLine);
 }
 
 static void waitForPageAndResources(mac::WebEngine& web, int maxMs) {
@@ -664,8 +968,8 @@ int main(int argc, char** argv) {
         web.setPrefersDarkMode(preferDark);
         web.setWidgetBackend(startWidgets);
 
-        const int TOOLBAR_H = 48;
-        const int STATUS_H  = 18;
+        const int TOOLBAR_H = 90;
+        const int STATUS_H  = 20;
         FindBar findBar;
         DevToolsPanel devtools;
         devtools.open = startDevTools;
@@ -868,8 +1172,9 @@ int main(int argc, char** argv) {
     FindBar findBar;
     DevToolsPanel devtools;
     devtools.open = startDevTools;
-    const int TOOLBAR_H = 48;
-    const int STATUS_H  = 18;
+    const int TOOLBAR_H = 90;
+    const int STATUS_H  = 20;
+    int throbberPhase = 0;
     auto relayoutBar = [&]() {
         std::string widLbl = (web.widgetFramework().backendKind() == mac::MacWebWidgetBackend::QuickDrawFlat)
                                  ? "UI: Flat QD" : "UI: Toolbox";
@@ -942,39 +1247,48 @@ int main(int argc, char** argv) {
                 using namespace mac::toolbox_ui;
                 int16_t hx = static_cast<int16_t>(fx), hy = static_cast<int16_t>(fy);
 
-                if (TestControl(bar.btnBack, hx, hy) != kControlNoPart) {
+                if (bar.btnBack.contains(hx, hy)) {
                     web.goBack();
                     TEDeactivate(bar.urlEdit);
                     if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     TESetText(bar.urlEdit, web.currentUrl());
-                } else if (TestControl(bar.btnFwd, hx, hy) != kControlNoPart) {
+                } else if (bar.btnFwd.contains(hx, hy)) {
                     web.goForward();
                     TEDeactivate(bar.urlEdit);
                     if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     TESetText(bar.urlEdit, web.currentUrl());
-                } else if (TestControl(bar.btnReload, hx, hy) != kControlNoPart) {
+                } else if (bar.btnReload.contains(hx, hy)) {
                     web.reload();
                     TEDeactivate(bar.urlEdit);
                     if (devtools.replEdit) TEDeactivate(devtools.replEdit);
-                } else if (TestControl(bar.btnHome, hx, hy) != kControlNoPart) {
+                } else if (bar.btnHome.contains(hx, hy)) {
                     web.goHome();
                     TEDeactivate(bar.urlEdit);
                     if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     TESetText(bar.urlEdit, web.currentUrl());
-                } else if (TestControl(bar.btnAbout, hx, hy) != kControlNoPart) {
-                    web.navigate("about:version", true);
-                    TEDeactivate(bar.urlEdit);
-                    if (devtools.replEdit) TEDeactivate(devtools.replEdit);
+                } else if (bar.btnImages.contains(hx, hy)) {
+                    web.setLoadImages(!web.loadImages());
+                    web.reload();
+                } else if (bar.btnPrint.contains(hx, hy)) {
+                    web.navigate("about:page-info", true);
                     TESetText(bar.urlEdit, web.currentUrl());
-                } else if (TestControl(bar.btnJs, hx, hy) != kControlNoPart) {
+                } else if (bar.btnFind.contains(hx, hy)) {
+                    web.blurFocusedInput();
+                    TEDeactivate(bar.urlEdit);
+                    findBar.open = !findBar.open;
+                    findBar.layout(fbW, TOOLBAR_H);
+                    if (findBar.open) TEActivate(findBar.findEdit);
+                } else if (bar.btnStop.contains(hx, hy)) {
+                    web.poll();
+                } else if (!bar.btnJs.empty() && bar.btnJs.contains(hx, hy)) {
                     web.setJsEnabled(!web.jsEnabled());
                     relayoutBar();
                     web.reload();
-                } else if (TestControl(bar.btnDev, hx, hy) != kControlNoPart) {
+                } else if (!bar.btnDev.empty() && bar.btnDev.contains(hx, hy)) {
                     devtools.open = !devtools.open;
                     if (!devtools.open && devtools.replEdit) TEDeactivate(devtools.replEdit);
                     relayoutBar();
-                } else if (TestControl(bar.btnWidgets, hx, hy) != kControlNoPart) {
+                } else if (!bar.btnWidgets.empty() && bar.btnWidgets.contains(hx, hy)) {
                     auto next = (web.widgetFramework().backendKind() == mac::MacWebWidgetBackend::QuickDrawFlat)
                                     ? mac::MacWebWidgetBackend::MacToolboxEmu
                                     : mac::MacWebWidgetBackend::QuickDrawFlat;
@@ -984,10 +1298,23 @@ int main(int argc, char** argv) {
                     if (web.currentUrl() == "about:home" || web.currentUrl() == "about:version") {
                         web.reload();
                     }
-                } else if (TestControl(bar.btnGo, hx, hy) != kControlNoPart) {
+                } else if (!bar.btnBookmarks.empty() && bar.btnBookmarks.contains(hx, hy)) {
+                    web.navigate("about:home", true);
+                    TESetText(bar.urlEdit, web.currentUrl());
+                } else if (bar.btnGo.contains(hx, hy)) {
                     TEDeactivate(bar.urlEdit);
                     if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     web.navigate(TEGetText(bar.urlEdit), true);
+                } else if (hy >= 70 && hy < TOOLBAR_H) {
+                    for (const auto& dl : bar.dirLinks) {
+                        if (dl.rect.contains(hx, hy)) {
+                            TEDeactivate(bar.urlEdit);
+                            if (devtools.replEdit) TEDeactivate(devtools.replEdit);
+                            web.navigate(dl.url, true);
+                            TESetText(bar.urlEdit, web.currentUrl());
+                            break;
+                        }
+                    }
                 } else if (bar.urlEdit && bar.urlEdit->viewRect.contains(fx, fy)) {
                     web.blurFocusedInput();
                     if (findBar.findEdit) TEDeactivate(findBar.findEdit);
@@ -1339,10 +1666,14 @@ int main(int argc, char** argv) {
             }
             dirty = true;
         }
+        if (web.isLoading()) {
+            ++throbberPhase;
+            dirty = true;
+        }
 
         if (dirty) {
             dirty = false;
-            paintChrome(qd, bar, findBar, devtools, web, fbW, fbH, TOOLBAR_H, STATUS_H, pageViewport());
+            paintChrome(qd, bar, findBar, devtools, web, fbW, fbH, TOOLBAR_H, STATUS_H, pageViewport(), throbberPhase);
             extractFramebufferRGB(mem, qd, fbW, fbH, rgbBuf);
 
             int dw = fbW, dh = fbH;

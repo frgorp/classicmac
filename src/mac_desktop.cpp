@@ -989,11 +989,13 @@ MacDesktop::MacDesktop(Memory& mem, M68kCPU& cpu, QuickDraw& qd, Toolbox& tb)
     tb_.onExitToShell = [this]() {
         showToast("Returned to Finder.");
         restoreDesktopColors();
+        if (singleAppMode_ && !switchingApp_ && onSingleAppExit) onSingleAppExit();
     };
     ppcTb_.onExitToShell = [this]() {
         tb_.stopApplication();
         showToast("Returned to Finder.");
         restoreDesktopColors();
+        if (singleAppMode_ && !switchingApp_ && onSingleAppExit) onSingleAppExit();
     };
     tb_.onExitImmersive = [this]() {
         setImmersiveMode(false);
@@ -1500,7 +1502,7 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
 
     // Open Macintosh HD window right away so user sees all launchable apps immediately!
     openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", defaultRectForKind(DeskWinKind::FinderHD));
-    if (bootPhase_ >= 2) {
+    if (bootPhase_ >= 2 && !singleAppMode_) {
         if (showLauncherAtStartup_) {
             openOrFocusWindow(DeskWinKind::Launcher, "Launcher", defaultRectForKind(DeskWinKind::Launcher));
         }
@@ -1797,7 +1799,8 @@ bool MacDesktop::launchMacAppRecord(const MacFileRecord& f, const MountedVolume*
     bool has68k = hasRF && (rf.find(fourCC("CODE"), 0) != nullptr);
     CfrgMember cfrg{};
     bool hasPPC = (hasRF && PEFLoader::findPowerPCApp(rf, cfrg)) ||
-                  PEFLoader::isPEF(f.dataFork.data(), f.dataFork.size());
+                  PEFLoader::isPEF(f.dataFork.data(), f.dataFork.size()) ||
+                  PEFLoader::isELF32PPC(f.dataFork.data(), f.dataFork.size());
 
     bool tryPPC = hasPPC && (archPref_ == ArchPref::PPC || (archPref_ == ArchPref::Auto));
     bool try68k = has68k && (archPref_ == ArchPref::M68k || !tryPPC);
@@ -1855,10 +1858,44 @@ bool MacDesktop::launchMacAppRecord(const MacFileRecord& f, const MountedVolume*
     return false;
 }
 
-bool MacDesktop::mountExternalFile(const std::string& path, std::string& statusMsg) {
+bool MacDesktop::mountExternalFile(const std::string& path, std::string& statusMsg, bool autoLaunchApp) {
     MountedVolume vol;
     std::string err;
-    if (!DiskLoader::loadFile(path, vol, err)) {
+
+    // 1. Check raw PowerPC PEF ('Joy!peff') or ELF32 PowerPC binaries first
+    bool loadedRawPPC = false;
+    {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (ifs.is_open()) {
+            std::streamsize sz = ifs.tellg();
+            if (sz >= 16 && sz <= 128 * 1024 * 1024) {
+                ifs.seekg(0, std::ios::beg);
+                std::vector<uint8_t> raw(static_cast<size_t>(sz));
+                if (ifs.read(reinterpret_cast<char*>(raw.data()), sz)) {
+                    bool isPef = PEFLoader::isPEF(raw.data(), raw.size());
+                    bool isElf = PEFLoader::isELF32PPC(raw.data(), raw.size());
+                    if (isPef || isElf) {
+                        size_t sl = path.find_last_of("/\\");
+                        std::string fname = (sl == std::string::npos) ? path : path.substr(sl + 1);
+                        vol.name = fname;
+                        vol.sourcePath = path;
+                        vol.format = isPef ? "PowerPC PEF" : "PowerPC ELF32";
+                        vol.totalBytes = static_cast<uint32_t>(raw.size());
+                        MacFileRecord rec;
+                        rec.name = fname;
+                        rec.fileType = fourCC("APPL");
+                        rec.creator = fourCC("????");
+                        rec.executable = true;
+                        rec.dataFork = std::move(raw);
+                        vol.files.push_back(std::move(rec));
+                        loadedRawPPC = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!loadedRawPPC && !DiskLoader::loadFile(path, vol, err)) {
         statusMsg = err;
         return false;
     }
@@ -1870,25 +1907,66 @@ bool MacDesktop::mountExternalFile(const std::string& path, std::string& statusM
     // Add floppy/disk icon to desktop
     desktopIcons_.push_back({mv.name, qd_.screenWidth() - 56, 98 + idx * 62, 2, idx, -1, false});
 
-    // If it's a MacBinary, ResourceFork, StuffIt, or BinHex archive containing a single APPL, launch immediately!
-    if (mv.format == "MacBinary" || mv.format == "ResourceFork" ||
-        mv.format == "StuffIt" || mv.format == "StuffIt 5" || mv.format == "BinHex 4.0") {
-        const MacFileRecord* singleApp = nullptr;
-        int appCount = 0;
+    // Smart primary-APPL auto-launch across ALL formats (archives, MacBinary, rsrc, HFS/MFS/DC42, PEF/ELF32)
+    if (autoLaunchApp) {
+        const MacFileRecord* bestApp = nullptr;
+        int64_t bestScore = -1000000;
+        uint64_t bestSize = 0;
+
         for (const auto& f : mv.files) {
             if (f.isFolder) continue;
-            bool isAppCand = (f.fileType == fourCC("APPL") || mv.files.size() == 1) &&
-                             (!f.resourceFork.empty() || PEFLoader::isPEF(f.dataFork.data(), f.dataFork.size()));
-            if (isAppCand) {
-                singleApp = &f;
-                appCount++;
+            bool isRawPPC = PEFLoader::isPEF(f.dataFork.data(), f.dataFork.size()) ||
+                            PEFLoader::isELF32PPC(f.dataFork.data(), f.dataFork.size());
+            bool has68k = false;
+            bool hasPPC = isRawPPC;
+            if (!f.resourceFork.empty()) {
+                ResourceFork rf;
+                if (rf.parse(f.resourceFork)) {
+                    has68k = (rf.find(fourCC("CODE"), 0) != nullptr);
+                    CfrgMember cfrg{};
+                    if (!hasPPC) hasPPC = PEFLoader::findPowerPCApp(rf, cfrg);
+                }
+            }
+            if (!has68k && !hasPPC) continue;
+
+            int64_t score = 0;
+            if (f.fileType == fourCC("APPL")) score += 1000;
+            if (f.executable) score += 250;
+            if (hasPPC && has68k) score += 500;
+            if (archPref_ == ArchPref::PPC && hasPPC) score += 400;
+            else if (archPref_ == ArchPref::M68k && has68k) score += 400;
+            else if (archPref_ == ArchPref::Auto && hasPPC) score += 200;
+
+            std::string low = toLowerCopy(f.name);
+            if (low.find("read me") != std::string::npos || low.find("readme") != std::string::npos ||
+                low.find("helper") != std::string::npos || low.find("installer") != std::string::npos ||
+                low.find("uninstaller") != std::string::npos || low.find("updater") != std::string::npos ||
+                low.find("setup") != std::string::npos || low.find("register") != std::string::npos ||
+                low.find("manual") != std::string::npos) {
+                score -= 600;
+            }
+            uint64_t totalSz = static_cast<uint64_t>(f.dataFork.size()) + static_cast<uint64_t>(f.resourceFork.size());
+            if (!bestApp || score > bestScore || (score == bestScore && totalSz > bestSize)) {
+                bestApp = &f;
+                bestScore = score;
+                bestSize = totalSz;
             }
         }
-        if (appCount == 1 && singleApp) {
+
+        if (bestApp) {
+            // Cleanly stop any currently running 68k or PPC app without triggering single-app process exit
+            if (ppcTb_.isAppRunning() || tb_.isAppRunning()) {
+                switchingApp_ = true;
+                if (ppcTb_.isAppRunning()) ppcTb_.stopApplication();
+                if (tb_.isAppRunning()) tb_.stopApplication();
+                restoreDesktopColors();
+                switchingApp_ = false;
+            }
             std::string launchMsg;
             bootPhase_ = 2;
-            if (launchMacAppRecord(*singleApp, &mv, launchMsg)) {
+            if (launchMacAppRecord(*bestApp, &mv, launchMsg)) {
                 statusMsg = launchMsg;
+                showToast(statusMsg);
                 return true;
             }
         }
@@ -2444,17 +2522,30 @@ void MacDesktop::restoreDesktopColors() {
     if (onAppExited) onAppExited();
 }
 
+void MacDesktop::setSingleAppMode(bool enabled) {
+    singleAppMode_ = enabled;
+    if (enabled && bootPhase_ < 2) bootPhase_ = 2;
+}
+
+std::string MacDesktop::activeAppName() const {
+    if (ppcTb_.isAppRunning()) return ppcTb_.currentAppName();
+    if (tb_.isAppRunning()) return tb_.currentAppName();
+    return "";
+}
+
 void MacDesktop::forceQuitApp() {
     if (ppcTb_.isAppRunning()) {
         ppcTb_.stopApplication();
         showToast("Force quit PowerPC application.");
         restoreDesktopColors();
+        if (singleAppMode_ && !switchingApp_ && onSingleAppExit) onSingleAppExit();
         return;
     }
     if (tb_.isAppRunning()) {
         tb_.stopApplication();
         showToast("Force quit 68k application.");
         restoreDesktopColors();
+        if (singleAppMode_ && !switchingApp_ && onSingleAppExit) onSingleAppExit();
     }
 }
 
@@ -2515,8 +2606,8 @@ CursorType MacDesktop::activeCursor() const {
             if (w->kind == DeskWinKind::WebBrowser) {
                 int lx = mousePos_.h - w->rect.left;
                 int ly = mousePos_.v - w->rect.top;
-                if (ly >= 22 && ly <= 38 && lx >= 4 && lx <= w->rect.width() - 52) return CURSOR_IBEAM;
-                if (webFindOpen_ && ly >= 45 && ly <= 61 && lx >= 36 && lx <= w->rect.width() - 150) return CURSOR_IBEAM;
+                if (ly >= 46 && ly <= 65 && lx >= 66 && lx <= w->rect.width() - 52) return CURSOR_IBEAM;
+                if (webFindOpen_ && ly >= 91 && ly <= 109 && lx >= 36 && lx <= w->rect.width() - 150) return CURSOR_IBEAM;
                 std::string cur = webCursorName();
                 if (cur == "text" || cur == "vertical-text") return CURSOR_IBEAM;
                 if (cur == "crosshair") return CURSOR_CROSS;
@@ -4364,95 +4455,465 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
     int vh = w.rect.height() - 16;
     auto& web = tb_.webEngine();
 
-    qd_.penNormal();
-    // Classic System 7.5 platinum toolbar (42px tall)
-    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, 42, static_cast<int16_t>(vw)}, {224, 226, 238});
-    else qd_.fillRect({0, 0, 42, static_cast<int16_t>(vw)}, QuickDraw::PAT_LTGRAY);
-    qd_.moveTo(0, 42); qd_.lineTo(static_cast<int16_t>(vw), 42);
-
-    // Row 1 Buttons (y=3..19): <, >, Reload, Home, MacRepo, JS Test, JS:On/Off, Up, Dn
-    auto drawBtn = [&](int x0, int x1, const std::string& lbl, bool lit = false) {
-        MacRect br = {3, static_cast<int16_t>(x0), 19, static_cast<int16_t>(x1)};
-        if (qd_.colorMode()) qd_.fillRectRGB(br, lit ? RGBColor{188, 214, 248} : RGBColor{246, 246, 252});
-        else qd_.fillRect(br, QuickDraw::PAT_WHITE);
-        qd_.frameRect(br);
-        qd_.state().txFont = FONT_GENEVA;
-        qd_.drawCenteredString(br, lbl);
+    auto drawBevel3D = [&](MacRect r, RGBColor fill, bool sunken, bool outerBlack) {
+        if (qd_.colorMode()) {
+            qd_.fillRectRGB(r, fill);
+            RGBColor hi = sunken ? RGBColor{112, 112, 112} : RGBColor{255, 255, 255};
+            RGBColor lo = sunken ? RGBColor{255, 255, 255} : RGBColor{112, 112, 112};
+            int16_t off = outerBlack ? 1 : 0;
+            qd_.setForeColor(hi);
+            qd_.moveTo(static_cast<int16_t>(r.left + off), static_cast<int16_t>(r.top + off));
+            qd_.lineTo(static_cast<int16_t>(r.right - 1 - off), static_cast<int16_t>(r.top + off));
+            qd_.moveTo(static_cast<int16_t>(r.left + off), static_cast<int16_t>(r.top + off));
+            qd_.lineTo(static_cast<int16_t>(r.left + off), static_cast<int16_t>(r.bottom - 1 - off));
+            qd_.setForeColor(lo);
+            qd_.moveTo(static_cast<int16_t>(r.left + off), static_cast<int16_t>(r.bottom - 1 - off));
+            qd_.lineTo(static_cast<int16_t>(r.right - 1 - off), static_cast<int16_t>(r.bottom - 1 - off));
+            qd_.moveTo(static_cast<int16_t>(r.right - 1 - off), static_cast<int16_t>(r.top + off));
+            qd_.lineTo(static_cast<int16_t>(r.right - 1 - off), static_cast<int16_t>(r.bottom - 1 - off));
+            qd_.setForeColor({0, 0, 0});
+        } else {
+            qd_.fillRect(r, QuickDraw::PAT_WHITE);
+        }
+        if (outerBlack) qd_.frameRect(r);
     };
-    drawBtn(4,   20,  "<");
-    drawBtn(22,  38,  ">");
-    drawBtn(41,  81,  "Reload");
-    drawBtn(84,  116, "Home");
-    drawBtn(119, 165, "MacRepo");
-    drawBtn(168, 208, "JS Test");
-    drawBtn(211, 247, web.jsEnabled() ? "JS:On" : "JS:Off", web.jsEnabled());
-    if (vw >= 360) drawBtn(250, 298, "Reader", web.isReaderMode());
-    if (vw >= 406) drawBtn(301, 345, "Bkmk", webBookmarksOpen_);
-    if (vw >= 436) drawBtn(348, 376, "+Bm", false);
-    if (vw >= 470) drawBtn(379, 411, "Hist", webHistoryOpen_);
-    if (vw >= 506) drawBtn(414, 446, "Dark", web.prefersDarkMode());
-    if (vw >= 540) drawBtn(449, 477, "Img", web.loadImages());
-    drawBtn(vw - 54, vw - 30, "Up");
-    drawBtn(vw - 28, vw - 4,  "Dn");
 
-    // Row 2 URL Bar (y=22..38) + Go button
-    MacRect urlBox = {22, 4, 38, static_cast<int16_t>(vw - 36)};
+    // Clean-room 16x16 palette-indexed pixel-art icons for 1996 Navigator 3.0 toolbar
+    static constexpr const char* kNavBack16[16] = {
+        "................",
+        "................",
+        ".......kk.......",
+        "......kbk.......",
+        ".....kcck.......",
+        "....kccbk.......",
+        "...kccbkkkkkkkk.",
+        "..kccbbccccbbbk.",
+        "..kbbbbbbbbbbbk.",
+        "...kbnbbbbbbbbk.",
+        "....kbnbkkkkkkk.",
+        ".....kbk........",
+        "......kk........",
+        "................",
+        "................",
+        "................"
+    };
+    static constexpr const char* kNavFwd16[16] = {
+        "................",
+        "................",
+        ".......kk.......",
+        ".......kbk......",
+        ".......kcck.....",
+        ".......kccbk....",
+        ".kkkkkkkkccbk...",
+        ".kccccbbccbbk...",
+        ".kbbbbbbbbbbk...",
+        ".kbbbbbbbbnbk...",
+        ".kkkkkkkbnbbk...",
+        "........kbk.....",
+        ".......kk.......",
+        "................",
+        "................",
+        "................"
+    };
+    static constexpr const char* kNavHome16[16] = {
+        "................",
+        ".......kk.......",
+        "......krrk......",
+        ".....krorrk.....",
+        "....krororrk....",
+        "...krorororrk...",
+        "..krrokkkkorrk..",
+        ".krrrkwwwwkrrrk.",
+        "..kkkwbccwkskk..",
+        "...kwkwwwwkwk...",
+        "...kwkwoowkwk...",
+        "...kwkwoowkwk...",
+        ".ggkkkkkkkkkkgg.",
+        "gggggggggggggggg",
+        "................",
+        "................"
+    };
+    static constexpr const char* kNavReload16[16] = {
+        "................",
+        ".....kkkkkk.....",
+        "...kkgttttgkk...",
+        "..kgttwwwwttgk..",
+        ".kgttkk..kk.kg..",
+        ".kgtk......kkk..",
+        ".kgk.......ktk..",
+        ".kgtk..g........",
+        "..kgg.kgk...kk..",
+        "..kkkkkgtkkgtk..",
+        "...kttwwwwttgk..",
+        "....kggttggkk...",
+        ".....kkkkkk.....",
+        "................",
+        "................",
+        "................"
+    };
+    static constexpr const char* kNavImages16[16] = {
+        "................",
+        ".kkkkkkkkkkkkkk.",
+        ".kccbbbbbccyyyk.",
+        ".kccbbbbcccyyyk.",
+        ".kcccccbbbbcyck.",
+        ".kbbbccbbbbbbbk.",
+        ".kbbppbbbbggbbk.",
+        ".kbppppbbgggggk.",
+        ".kpppppgggggggk.",
+        ".kggggggggggggk.",
+        ".kggttttggggggk.",
+        ".kssssssssssssk.",
+        ".kkkkkkkkkkkkkk.",
+        "................",
+        "................",
+        "................"
+    };
+    static constexpr const char* kNavBkmks16[16] = {
+        "................",
+        "..kkkkkkkkkkk...",
+        ".krrkwwwwwwwwk..",
+        ".krrkwssswsswk..",
+        ".krrkwwwwwwwwk..",
+        ".krrkwssswrswk..",
+        ".krrkwwwwwrrwk..",
+        ".krrkwssswrrwk..",
+        ".krrkwwwwwrrwk..",
+        ".krrkwwwwwrrwk..",
+        ".krrkwssssrswk..",
+        ".krrkwwwwwrkwk..",
+        "..kkkkkkkkkkk...",
+        "................",
+        "................",
+        "................"
+    };
+    static constexpr const char* kNavFind16[16] = {
+        "................",
+        "....kkkkkk......",
+        "..kksssssskk....",
+        ".ksswwccccssk...",
+        ".kswcwbbbbcsbk..",
+        ".ksccbbbbbbssk..",
+        ".kscbbbbbbbssk..",
+        ".kssbbbbbbsssk..",
+        "..kkssssssskk...",
+        "....kkkkkkkok...",
+        "..........koork.",
+        "...........koork",
+        "............kook",
+        ".............kk.",
+        "................",
+        "................"
+    };
+    static constexpr const char* kNavStop16[16] = {
+        "................",
+        ".....kkkkkk.....",
+        "....kwwwwwwk....",
+        "...kwrrrrrrwk...",
+        "..kwrrororrrwk..",
+        ".kwrrorrrrrrrwk.",
+        ".kwrrrrrrwwrrwk.",
+        ".kwrrrrrrrrrrwk.",
+        ".kwrrrrrrrrrrwk.",
+        ".kwrrddddddrrwk.",
+        "..kwddddddddwk..",
+        "...kwddddddwk...",
+        "....kwwwwwwk....",
+        ".....kkkkkk.....",
+        "................",
+        "................"
+    };
+
+    auto navColor = [](char ch) -> RGBColor {
+        switch (ch) {
+            case 'k': return {28, 32, 42};
+            case 'w': return {252, 252, 255};
+            case 's': return {192, 198, 210};
+            case 'r': return {214, 52, 48};
+            case 'd': return {148, 24, 24};
+            case 'o': return {232, 138, 44};
+            case 'y': return {248, 212, 64};
+            case 'g': return {46, 154, 68};
+            case 't': return {44, 178, 172};
+            case 'c': return {124, 210, 248};
+            case 'b': return {42, 108, 214};
+            case 'n': return {22, 54, 128};
+            case 'p': return {128, 76, 168};
+            default:  return {204, 204, 204};
+        }
+    };
+    auto drawNavIcon16 = [&](const char* const rows[16], int ix, int iy) {
+        if (qd_.colorMode()) {
+            for (int r = 0; r < 16; ++r) {
+                for (int c = 0; c < 16; ++c) {
+                    char ch = rows[r][c];
+                    if (ch == '.') continue;
+                    RGBColor col = navColor(ch);
+                    qd_.fillRectRGB({static_cast<int16_t>(iy + r), static_cast<int16_t>(ix + c),
+                                     static_cast<int16_t>(iy + r + 1), static_cast<int16_t>(ix + c + 1)}, col);
+                }
+            }
+        } else {
+            for (int r = 0; r < 16; ++r) {
+                for (int c = 0; c < 16; ++c) {
+                    char ch = rows[r][c];
+                    if (ch == '.' || ch == 'w') continue;
+                    qd_.fillRect({static_cast<int16_t>(iy + r), static_cast<int16_t>(ix + c),
+                                  static_cast<int16_t>(iy + r + 1), static_cast<int16_t>(ix + c + 1)},
+                                 QuickDraw::PAT_BLACK);
+                }
+            }
+        }
+    };
+
+    qd_.penNormal();
+    // Classic 1996 Navigator 3.0 platinum chrome (#CCCCCC), 89px tall (Rows 1+2+3)
+    const int chromeH = 89;
+    if (qd_.colorMode()) {
+        qd_.fillRectRGB({0, 0, static_cast<int16_t>(chromeH), static_cast<int16_t>(vw)}, {204, 204, 204});
+        // Row 1 top highlight & bottom groove at y=43
+        qd_.setForeColor({255, 255, 255});
+        qd_.moveTo(0, 0); qd_.lineTo(static_cast<int16_t>(vw - 1), 0);
+        qd_.moveTo(0, 0); qd_.lineTo(0, 42);
+        qd_.setForeColor({128, 128, 128});
+        qd_.moveTo(0, 43); qd_.lineTo(static_cast<int16_t>(vw - 1), 43);
+        // Row 2 highlight & bottom groove at y=67
+        qd_.setForeColor({255, 255, 255});
+        qd_.moveTo(0, 44); qd_.lineTo(static_cast<int16_t>(vw - 1), 44);
+        qd_.setForeColor({128, 128, 128});
+        qd_.moveTo(0, 67); qd_.lineTo(static_cast<int16_t>(vw - 1), 67);
+        // Row 3 highlight & bottom groove at y=88
+        qd_.setForeColor({255, 255, 255});
+        qd_.moveTo(0, 68); qd_.lineTo(static_cast<int16_t>(vw - 1), 68);
+        qd_.setForeColor({112, 112, 112});
+        qd_.moveTo(0, 88); qd_.lineTo(static_cast<int16_t>(vw - 1), 88);
+        qd_.setForeColor({0, 0, 0});
+    } else {
+        qd_.fillRect({0, 0, static_cast<int16_t>(chromeH), static_cast<int16_t>(vw)}, QuickDraw::PAT_LTGRAY);
+        qd_.moveTo(0, 43); qd_.lineTo(static_cast<int16_t>(vw), 43);
+        qd_.moveTo(0, 67); qd_.lineTo(static_cast<int16_t>(vw), 67);
+        qd_.moveTo(0, 88); qd_.lineTo(static_cast<int16_t>(vw), 88);
+    }
+
+    // Big 36x36 starry midnight-navy Throbber (clean-room compass star + "M" crest, no trademarked N!)
+    int throbLeft = vw - 40;
+    if (vw >= 120) {
+        MacRect throbFrame = {3, static_cast<int16_t>(throbLeft), 39, static_cast<int16_t>(vw - 4)};
+        drawBevel3D(throbFrame, {12, 20, 52}, true, true);
+        MacRect sky = {static_cast<int16_t>(throbFrame.top + 2), static_cast<int16_t>(throbFrame.left + 2),
+                       static_cast<int16_t>(throbFrame.bottom - 2), static_cast<int16_t>(throbFrame.right - 2)};
+        if (qd_.colorMode()) {
+            // Midnight-navy to deep-teal horizon gradient
+            for (int row = 0; row < sky.bottom - sky.top; ++row) {
+                int t = row * 100 / std::max(1, sky.bottom - sky.top);
+                RGBColor rc = {
+                    static_cast<uint8_t>(6 + (t > 65 ? (t - 65) * 14 / 35 : 0)),
+                    static_cast<uint8_t>(14 + t * 54 / 100),
+                    static_cast<uint8_t>(44 + t * 52 / 100)
+                };
+                qd_.fillRectRGB({static_cast<int16_t>(sky.top + row), sky.left,
+                                 static_cast<int16_t>(sky.top + row + 1), sky.right}, rc);
+            }
+            // Subtle twinkling stars & meteor streaks (animated while loading)
+            int phase = web.isLoading() ? static_cast<int>((frameCount_ / 3) % 6) : 0;
+            auto putPx = [&](int px, int py, RGBColor c) {
+                if (px >= sky.left && px < sky.right && py >= sky.top && py < sky.bottom) {
+                    qd_.fillRectRGB({static_cast<int16_t>(py), static_cast<int16_t>(px),
+                                     static_cast<int16_t>(py + 1), static_cast<int16_t>(px + 1)}, c);
+                }
+            };
+            putPx(sky.left + 4 + (phase % 3), sky.top + 4, {236, 244, 255});
+            putPx(sky.right - 6, sky.top + 5 + (phase % 2), {255, 224, 148});
+            putPx(sky.left + 6, sky.bottom - 8, {168, 218, 255});
+            putPx(sky.right - 5, sky.bottom - 7, {220, 236, 255});
+            putPx(sky.left + 12, sky.top + 3, {180, 216, 255});
+            // Diagonal meteor trail
+            for (int m = 0; m < 7; ++m) {
+                int mx = sky.left + 3 + m + (phase * 2) % 8;
+                int my = sky.top + 8 + m / 2;
+                putPx(mx, my, m > 4 ? RGBColor{255, 242, 180} : RGBColor{110, 184, 232});
+            }
+            // Clean-room 3D compass star + bold geometric "M" monogram centered inside
+            int cx = (sky.left + sky.right) / 2;
+            int cy = (sky.top + sky.bottom) / 2;
+            for (int d = -10; d <= 10; ++d) {
+                RGBColor ray = (std::abs(d) <= 4) ? RGBColor{252, 226, 128} : RGBColor{122, 216, 255};
+                putPx(cx + d, cy, ray);
+                putPx(cx, cy + d, ray);
+            }
+            for (int d = -6; d <= 6; ++d) {
+                putPx(cx + d, cy + d, {172, 212, 244});
+                putPx(cx + d, cy - d, {172, 212, 244});
+            }
+            // Bold silver-white & gold "M" crest (9px tall, 11px wide)
+            RGBColor mShadow = {16, 28, 72};
+            RGBColor mFace = {244, 246, 252};
+            RGBColor mTrim = {248, 206, 84};
+            static constexpr const char* kCrestM[9] = {
+                "kk.......kk",
+                "kfk.....kfk",
+                "kffk...kffk",
+                "kfgtk.ktgfk",
+                "kfk.kgk.kfk",
+                "kfk..k..kfk",
+                "kfk.....kfk",
+                "kfk.....kfk",
+                "kkk.....kkk"
+            };
+            int mx0 = cx - 5;
+            int my0 = cy - 4;
+            for (int r = 0; r < 9; ++r) {
+                for (int c = 0; c < 11; ++c) {
+                    char ch = kCrestM[r][c];
+                    if (ch == '.') continue;
+                    RGBColor mc = (ch == 'k') ? mShadow : (ch == 'f' ? mFace : (ch == 'g' ? mTrim : RGBColor{140, 218, 255}));
+                    putPx(mx0 + c, my0 + r, mc);
+                }
+            }
+            // Subtle horizon curve glow
+            qd_.setForeColor({64, 152, 188});
+            qd_.moveTo(sky.left, static_cast<int16_t>(sky.bottom - 3));
+            qd_.lineTo(static_cast<int16_t>(sky.right - 1), static_cast<int16_t>(sky.bottom - 3));
+            qd_.setForeColor({0, 0, 0});
+        } else {
+            qd_.fillRect(sky, QuickDraw::PAT_BLACK);
+            qd_.fillRect({static_cast<int16_t>(sky.top + 10), static_cast<int16_t>(sky.left + 10),
+                          static_cast<int16_t>(sky.bottom - 10), static_cast<int16_t>(sky.right - 10)},
+                         QuickDraw::PAT_WHITE);
+        }
+    }
+
+    // Row 1 (y=3..40): 8 sculpted 3D bevel Icon+Label buttons
+    auto drawIconBtn = [&](int x0, int x1, const char* const icon[16], const std::string& lbl, bool pressed = false) {
+        if (x1 > throbLeft - 4) return;
+        MacRect br = {3, static_cast<int16_t>(x0), 40, static_cast<int16_t>(x1)};
+        drawBevel3D(br, pressed ? RGBColor{182, 198, 224} : RGBColor{212, 212, 212}, pressed, true);
+        int ix = (x0 + x1 - 16) / 2 + (pressed ? 1 : 0);
+        int iy = 6 + (pressed ? 1 : 0);
+        drawNavIcon16(icon, ix, iy);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = srcOr;
+        MacRect lr = {static_cast<int16_t>(25 + (pressed ? 1 : 0)), static_cast<int16_t>(x0 + 1),
+                      static_cast<int16_t>(39 + (pressed ? 1 : 0)), static_cast<int16_t>(x1 - 1)};
+        qd_.drawCenteredString(lr, lbl);
+    };
+    drawIconBtn(4,   52,  kNavBack16,   "Back",      false);
+    drawIconBtn(54,  102, kNavFwd16,    "Forward",   false);
+    drawIconBtn(104, 152, kNavHome16,   "Home",      false);
+    drawIconBtn(154, 202, kNavReload16, "Reload",    false);
+    drawIconBtn(204, 252, kNavImages16, "Images",    web.loadImages());
+    drawIconBtn(254, 312, kNavBkmks16,  "Bookmarks", webBookmarksOpen_);
+    drawIconBtn(314, 362, kNavFind16,   "Find",      webFindOpen_);
+    drawIconBtn(364, 412, kNavStop16,   "Stop",      false);
+
+    // Row 2 (y=44..67): "Location:" label + mini globe/page badge + double-inset URL box + Go
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.state().txMode = srcOr;
+    qd_.drawStringAt(6, 59, "Location:");
+    // Tiny page/globe badge inside x=51..63, y=50..62
+    if (qd_.colorMode()) {
+        qd_.fillRectRGB({51, 51, 62, 61}, {255, 255, 255});
+        qd_.frameRect({50, 50, 62, 62});
+        qd_.fillRectRGB({53, 53, 59, 59}, {72, 148, 224});
+        qd_.fillRectRGB({54, 54, 57, 56}, {92, 196, 112});
+        qd_.fillRectRGB({57, 56, 59, 58}, {92, 196, 112});
+    } else {
+        qd_.frameRect({50, 50, 62, 62});
+    }
+
+    MacRect urlBox = {47, 66, 64, static_cast<int16_t>(vw - 36)};
     qd_.fillRect(urlBox, QuickDraw::PAT_WHITE);
-    qd_.frameRect(urlBox);
+    if (qd_.colorMode()) {
+        qd_.setForeColor({120, 120, 120});
+        qd_.moveTo(urlBox.left, urlBox.top); qd_.lineTo(urlBox.right, urlBox.top);
+        qd_.moveTo(urlBox.left, urlBox.top); qd_.lineTo(urlBox.left, urlBox.bottom);
+        qd_.setForeColor({64, 64, 64});
+        qd_.moveTo(static_cast<int16_t>(urlBox.left + 1), static_cast<int16_t>(urlBox.top + 1));
+        qd_.lineTo(static_cast<int16_t>(urlBox.right - 1), static_cast<int16_t>(urlBox.top + 1));
+        qd_.moveTo(static_cast<int16_t>(urlBox.left + 1), static_cast<int16_t>(urlBox.top + 1));
+        qd_.lineTo(static_cast<int16_t>(urlBox.left + 1), static_cast<int16_t>(urlBox.bottom - 1));
+        qd_.setForeColor({255, 255, 255});
+        qd_.moveTo(urlBox.left, urlBox.bottom); qd_.lineTo(urlBox.right, urlBox.bottom);
+        qd_.moveTo(urlBox.right, urlBox.top); qd_.lineTo(urlBox.right, urlBox.bottom);
+        qd_.setForeColor({216, 216, 216});
+        qd_.moveTo(static_cast<int16_t>(urlBox.left + 1), static_cast<int16_t>(urlBox.bottom - 1));
+        qd_.lineTo(static_cast<int16_t>(urlBox.right - 1), static_cast<int16_t>(urlBox.bottom - 1));
+        qd_.moveTo(static_cast<int16_t>(urlBox.right - 1), static_cast<int16_t>(urlBox.top + 1));
+        qd_.lineTo(static_cast<int16_t>(urlBox.right - 1), static_cast<int16_t>(urlBox.bottom - 1));
+        qd_.setForeColor({0, 0, 0});
+    } else {
+        qd_.frameRect(urlBox);
+    }
     if (webUrlFocused_ && qd_.colorMode()) {
         qd_.setForeColor({44, 92, 196});
-        qd_.frameRect({21, 3, 39, static_cast<int16_t>(vw - 35)});
+        qd_.frameRect({46, 65, 65, static_cast<int16_t>(vw - 35)});
         qd_.setForeColor({0, 0, 0});
     }
     const_cast<MacDesktop*>(this)->renderSingleLineFieldText(
         webUrlInput_, webUrlCursor_, webUrlSelAnchor_, webUrlFocused_, active,
-        urlBox, 8, 33, const_cast<MacDesktop*>(this)->webUrlViewStart_);
+        urlBox, 70, 59, const_cast<MacDesktop*>(this)->webUrlViewStart_);
 
-    MacRect goBtn = {22, static_cast<int16_t>(vw - 32), 38, static_cast<int16_t>(vw - 4)};
-    if (qd_.colorMode()) qd_.fillRectRGB(goBtn, {204, 218, 244});
-    else qd_.fillRect(goBtn, QuickDraw::PAT_WHITE);
-    qd_.frameRect(goBtn);
+    MacRect goBtn = {47, static_cast<int16_t>(vw - 32), 64, static_cast<int16_t>(vw - 4)};
+    drawBevel3D(goBtn, {204, 218, 240}, false, true);
     qd_.drawCenteredString(goBtn, "Go");
 
-    int vpTop = 43;
+    // Row 3 (y=68..88): Slim Directory/Tools bar + right-aligned Up/Dn scroll pills
+    auto drawDirBtn = [&](int x0, int x1, const std::string& lbl, bool lit = false) {
+        if (x1 > vw - 60) return;
+        MacRect br = {70, static_cast<int16_t>(x0), 86, static_cast<int16_t>(x1)};
+        drawBevel3D(br, lit ? RGBColor{184, 206, 238} : RGBColor{216, 216, 216}, lit, true);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = srcOr;
+        qd_.drawCenteredString(br, lbl);
+    };
+    drawDirBtn(4,   56,  "MacRepo", false);
+    drawDirBtn(59,  103, "JS Test", false);
+    drawDirBtn(106, 150, web.jsEnabled() ? "JS:On" : "JS:Off", web.jsEnabled());
+    drawDirBtn(153, 197, "Reader", web.isReaderMode());
+    drawDirBtn(200, 236, "+Add", false);
+    drawDirBtn(239, 283, "History", webHistoryOpen_);
+    drawDirBtn(286, 322, "Dark", web.prefersDarkMode());
+    drawDirBtn(325, 361, "Print", false);
+    drawBevel3D({70, static_cast<int16_t>(vw - 54), 86, static_cast<int16_t>(vw - 30)}, {216, 216, 216}, false, true);
+    qd_.drawCenteredString({70, static_cast<int16_t>(vw - 54), 86, static_cast<int16_t>(vw - 30)}, "Up");
+    drawBevel3D({70, static_cast<int16_t>(vw - 28), 86, static_cast<int16_t>(vw - 4)}, {216, 216, 216}, false, true);
+    qd_.drawCenteredString({70, static_cast<int16_t>(vw - 28), 86, static_cast<int16_t>(vw - 4)}, "Dn");
+
+    // Optional Row 4: Inline Find bar (y=89..111 when webFindOpen_)
     if (webFindOpen_) {
-        vpTop = 65;
-        MacRect findBar = {42, 0, 64, static_cast<int16_t>(vw)};
-        if (qd_.colorMode()) qd_.fillRectRGB(findBar, {236, 238, 248});
+        MacRect findBar = {89, 0, 111, static_cast<int16_t>(vw)};
+        if (qd_.colorMode()) qd_.fillRectRGB(findBar, {230, 234, 244});
         else qd_.fillRect(findBar, QuickDraw::PAT_WHITE);
-        qd_.moveTo(0, 64); qd_.lineTo(static_cast<int16_t>(vw), 64);
+        qd_.moveTo(0, 111); qd_.lineTo(static_cast<int16_t>(vw), 111);
 
         qd_.state().txFont = FONT_GENEVA;
-        qd_.drawStringAt(6, 56, "Find:");
+        qd_.drawStringAt(6, 103, "Find:");
 
         int inputRight = std::max(100, vw - 134);
-        MacRect findBox = {45, 36, 61, static_cast<int16_t>(inputRight)};
+        MacRect findBox = {92, 36, 108, static_cast<int16_t>(inputRight)};
         qd_.fillRect(findBox, QuickDraw::PAT_WHITE);
         qd_.frameRect(findBox);
         if (webFindFocused_ && !webUrlFocused_ && qd_.colorMode()) {
             qd_.setForeColor({44, 92, 196});
-            qd_.frameRect({44, 35, 62, static_cast<int16_t>(inputRight + 1)});
+            qd_.frameRect({91, 35, 109, static_cast<int16_t>(inputRight + 1)});
             qd_.setForeColor({0, 0, 0});
         }
         const_cast<MacDesktop*>(this)->renderSingleLineFieldText(
             webFindInput_, webFindCursor_, webFindSelAnchor_, webFindFocused_ && !webUrlFocused_, active,
-            findBox, 40, 56, const_cast<MacDesktop*>(this)->webFindViewStart_);
+            findBox, 40, 103, const_cast<MacDesktop*>(this)->webFindViewStart_);
 
-        // Live match counter ("1/5" or "0/0")
         int mc = web.findMatchCount();
         int ci = web.findCurrentIndex();
         char cntBuf[32];
         if (webFindInput_.empty()) cntBuf[0] = '\0';
         else if (mc > 0) std::snprintf(cntBuf, sizeof(cntBuf), "%d/%d", ci + 1, mc);
         else std::snprintf(cntBuf, sizeof(cntBuf), "0/0");
-        MacRect cntR = {45, static_cast<int16_t>(inputRight + 4), 61, static_cast<int16_t>(vw - 74)};
+        MacRect cntR = {92, static_cast<int16_t>(inputRight + 4), 108, static_cast<int16_t>(vw - 74)};
         qd_.drawCenteredString(cntR, cntBuf);
 
         auto drawFindBtn = [&](int x0, int x1, const char* lbl) {
-            MacRect br = {45, static_cast<int16_t>(x0), 61, static_cast<int16_t>(x1)};
-            if (qd_.colorMode()) qd_.fillRectRGB(br, {246, 246, 252});
-            else qd_.fillRect(br, QuickDraw::PAT_WHITE);
-            qd_.frameRect(br);
+            MacRect br = {92, static_cast<int16_t>(x0), 108, static_cast<int16_t>(x1)};
+            drawBevel3D(br, {224, 226, 234}, false, true);
             qd_.drawCenteredString(br, lbl);
         };
         drawFindBtn(vw - 72, vw - 52, "<");
@@ -4460,13 +4921,13 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
         drawFindBtn(vw - 26, vw - 6,  "X");
     }
 
-    // Classic Mac OS 7.5.5 Folder-Tab Strip (right above the page viewport!)
+    // Classic Mac OS 7.5.5 Folder-Tab Strip (right above page viewport!)
     const_cast<MacDesktop*>(this)->syncActiveWebTabFromEngine();
-    int tabBarTop = webFindOpen_ ? 64 : 42;
+    int tabBarTop = webFindOpen_ ? 111 : 89;
     int tabBarBot = tabBarTop + 20;
-    vpTop = tabBarBot + 1;
+    int vpTop = tabBarBot + 1; // 110 (closed Find) or 132 (open Find)
     MacRect tabBg = {static_cast<int16_t>(tabBarTop), 0, static_cast<int16_t>(tabBarBot), static_cast<int16_t>(vw)};
-    if (qd_.colorMode()) qd_.fillRectRGB(tabBg, {210, 214, 228});
+    if (qd_.colorMode()) qd_.fillRectRGB(tabBg, {208, 212, 224});
     else qd_.fillRect(tabBg, QuickDraw::PAT_LTGRAY);
     qd_.moveTo(0, static_cast<int16_t>(tabBarBot)); qd_.lineTo(static_cast<int16_t>(vw), static_cast<int16_t>(tabBarBot));
 
@@ -4482,11 +4943,10 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
         MacRect tr = {static_cast<int16_t>(tabBarTop + (isAct ? 2 : 4)), static_cast<int16_t>(curX),
                       static_cast<int16_t>(tabBarBot + (isAct ? 1 : 0)), static_cast<int16_t>(x1)};
         if (qd_.colorMode()) {
-            qd_.fillRectRGB(tr, isAct ? RGBColor{255, 255, 255} : RGBColor{224, 228, 240});
+            qd_.fillRectRGB(tr, isAct ? RGBColor{255, 255, 255} : RGBColor{222, 226, 238});
         } else {
             qd_.fillRect(tr, isAct ? QuickDraw::PAT_WHITE : QuickDraw::PAT_LTGRAY);
         }
-        // Top, left, right borders (active tab blends cleanly into viewport below!)
         qd_.moveTo(tr.left, tr.bottom); qd_.lineTo(tr.left, tr.top);
         qd_.lineTo(tr.right, tr.top); qd_.lineTo(tr.right, tr.bottom);
         if (!isAct) {
@@ -4503,7 +4963,6 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
         qd_.state().txMode = srcOr;
         qd_.drawStringAt(static_cast<int16_t>(curX + 6), static_cast<int16_t>(tabBarTop + 14), tLabel);
 
-        // Per-tab close 'x' button when > 1 tab
         if (tCount > 1) {
             MacRect xr = {static_cast<int16_t>(tabBarTop + 5), static_cast<int16_t>(x1 - 13),
                           static_cast<int16_t>(tabBarTop + 16), static_cast<int16_t>(x1 - 3)};
@@ -4511,28 +4970,82 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
         }
         curX += tabW;
     }
-    // New Tab [+] button right after last tab
     int plusX = std::min(vw - 22, curX + 2);
     MacRect plusR = {static_cast<int16_t>(tabBarTop + 3), static_cast<int16_t>(plusX),
                      static_cast<int16_t>(tabBarBot - 2), static_cast<int16_t>(plusX + 18)};
-    if (qd_.colorMode()) qd_.fillRectRGB(plusR, {242, 244, 252});
-    else qd_.fillRect(plusR, QuickDraw::PAT_WHITE);
-    qd_.frameRect(plusR);
+    drawBevel3D(plusR, {236, 240, 248}, false, true);
     qd_.drawCenteredString(plusR, "+");
 
-    // Page viewport (vpTop .. vh - 16)
-    MacRect vp = {static_cast<int16_t>(vpTop), 2, static_cast<int16_t>(vh - 16), static_cast<int16_t>(vw - 2)};
+    // Page viewport (vpTop .. vh - 21)
+    MacRect vp = {static_cast<int16_t>(vpTop), 2, static_cast<int16_t>(vh - 21), static_cast<int16_t>(vw - 2)};
     const_cast<MacDesktop*>(this)->webLastVp_ = vp;
     web.render(vp);
 
-    // Bottom browser status strip (shows hovered link URL when hovering a link!)
-    MacRect stR = {static_cast<int16_t>(vh - 15), 0, static_cast<int16_t>(vh), static_cast<int16_t>(vw)};
-    if (qd_.colorMode()) qd_.fillRectRGB(stR, {228, 230, 240});
-    else qd_.fillRect(stR, QuickDraw::PAT_WHITE);
-    qd_.moveTo(0, static_cast<int16_t>(vh - 15)); qd_.lineTo(static_cast<int16_t>(vw), static_cast<int16_t>(vh - 15));
+    // Bottom 20px recessed Navigator 3.0 status bar with Security Key well, Status well, Progress well
+    MacRect stR = {static_cast<int16_t>(vh - 20), 0, static_cast<int16_t>(vh), static_cast<int16_t>(vw)};
+    if (qd_.colorMode()) {
+        qd_.fillRectRGB(stR, {204, 204, 204});
+        qd_.setForeColor({128, 128, 128});
+        qd_.moveTo(0, static_cast<int16_t>(vh - 20)); qd_.lineTo(static_cast<int16_t>(vw - 1), static_cast<int16_t>(vh - 20));
+        qd_.setForeColor({255, 255, 255});
+        qd_.moveTo(0, static_cast<int16_t>(vh - 19)); qd_.lineTo(static_cast<int16_t>(vw - 1), static_cast<int16_t>(vh - 19));
+        qd_.setForeColor({0, 0, 0});
+    } else {
+        qd_.fillRect(stR, QuickDraw::PAT_WHITE);
+        qd_.moveTo(0, static_cast<int16_t>(vh - 20)); qd_.lineTo(static_cast<int16_t>(vw), static_cast<int16_t>(vh - 20));
+    }
+
+    // 1. Far-left sunken Security Key well (golden brass key on navy for https://, broken gray otherwise)
+    bool isHttps = (web.currentUrl().rfind("https://", 0) == 0);
+    MacRect keyWell = {static_cast<int16_t>(vh - 17), 3, static_cast<int16_t>(vh - 2), 25};
+    drawBevel3D(keyWell, isHttps ? RGBColor{16, 28, 68} : RGBColor{192, 192, 192}, true, false);
+    int ky = vh - 12;
+    if (qd_.colorMode()) {
+        RGBColor kCol = isHttps ? RGBColor{244, 198, 56} : RGBColor{116, 120, 130};
+        qd_.fillRectRGB({static_cast<int16_t>(ky - 1), 6, static_cast<int16_t>(ky + 5), 11}, kCol);
+        qd_.fillRectRGB({static_cast<int16_t>(ky + 1), 8, static_cast<int16_t>(ky + 3), 9},
+                        isHttps ? RGBColor{16, 28, 68} : RGBColor{192, 192, 192});
+        if (isHttps) {
+            qd_.fillRectRGB({static_cast<int16_t>(ky + 1), 11, static_cast<int16_t>(ky + 3), 21}, kCol);
+            qd_.fillRectRGB({static_cast<int16_t>(ky + 3), 16, static_cast<int16_t>(ky + 5), 18}, kCol);
+            qd_.fillRectRGB({static_cast<int16_t>(ky + 3), 19, static_cast<int16_t>(ky + 5), 20}, kCol);
+        } else {
+            qd_.fillRectRGB({static_cast<int16_t>(ky + 1), 14, static_cast<int16_t>(ky + 3), 21}, kCol);
+            qd_.fillRectRGB({static_cast<int16_t>(ky + 3), 18, static_cast<int16_t>(ky + 5), 20}, kCol);
+        }
+    } else {
+        qd_.frameRect({static_cast<int16_t>(ky - 1), 6, static_cast<int16_t>(ky + 5), 11});
+        qd_.moveTo(isHttps ? 11 : 14, static_cast<int16_t>(ky + 2));
+        qd_.lineTo(20, static_cast<int16_t>(ky + 2));
+    }
+
+    // 2. Right sunken navy progress bar well
+    int progW = std::min(100, std::max(44, vw / 5));
+    int progLeft = std::max(60, vw - progW - 3);
+    MacRect progWell = {static_cast<int16_t>(vh - 17), static_cast<int16_t>(progLeft),
+                        static_cast<int16_t>(vh - 2), static_cast<int16_t>(vw - 3)};
+    drawBevel3D(progWell, {204, 204, 204}, true, false);
+    if (qd_.colorMode() && web.isLoading()) {
+        int innerW = std::max(4, progWell.right - progWell.left - 4);
+        int fillW = std::max(8, innerW * static_cast<int>((frameCount_ * 7) % 100) / 100);
+        qd_.fillRectRGB({static_cast<int16_t>(progWell.top + 2), static_cast<int16_t>(progWell.left + 2),
+                         static_cast<int16_t>(progWell.bottom - 2),
+                         static_cast<int16_t>(progWell.left + 2 + fillW)}, {36, 72, 168});
+    }
+
+    // 3. Center sunken status message well
+    MacRect msgWell = {static_cast<int16_t>(vh - 17), 28,
+                       static_cast<int16_t>(vh - 2), static_cast<int16_t>(progLeft - 3)};
+    drawBevel3D(msgWell, {204, 204, 204}, true, false);
     qd_.state().txFont = FONT_GENEVA;
+    qd_.state().txMode = srcOr;
     const std::string& hovUrl = web.hoveredUrl();
-    qd_.drawStringAt(6, static_cast<int16_t>(vh - 4), hovUrl.empty() ? web.statusText() : hovUrl);
+    std::string statusLbl = hovUrl.empty() ? ("Document: " + web.statusText()) : hovUrl;
+    int maxMsgPx = std::max(24, msgWell.right - msgWell.left - 10);
+    while (statusLbl.size() > 4 && BitmapFonts::stringWidth(FONT_GENEVA, statusLbl) > maxMsgPx) {
+        statusLbl.pop_back();
+    }
+    qd_.drawStringAt(33, static_cast<int16_t>(vh - 6), statusLbl);
 }
 
 bool MacDesktop::isControlStripVisible() const {
@@ -7452,7 +7965,7 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
     if (webUrlSelecting_ && buttonDown) {
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
             int lx = x - tw->rect.left;
-            size_t nc = hitTestSingleLineField(webUrlInput_, lx, 8, webUrlViewStart_);
+            size_t nc = hitTestSingleLineField(webUrlInput_, lx, 70, webUrlViewStart_);
             if (nc != webUrlCursor_) {
                 webUrlCursor_ = nc;
                 render();
@@ -8076,6 +8589,10 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         }
     }
     if (cmd && (ascii == 'q' || ascii == 'Q')) {
+        if (singleAppMode_ && onSingleAppExit) {
+            onSingleAppExit();
+            return;
+        }
         showToast("Already in Finder (use Special -> Shut Down to quit).");
         render();
         return;
@@ -9390,52 +9907,55 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
     int vw = w.rect.width() - 16;
     int vh = w.rect.height() - 16;
     auto& web = tb_.webEngine();
+    int throbLeft = vw - 40;
 
-    // Row 1 buttons: <, >, Reload, Home, MacRepo, JS Test, JS:On/Off, Up, Dn
-    if (ly >= 2 && ly <= 20) {
+    // Row 1 (y=3..40): Back, Forward, Home, Reload, Images, Bookmarks, Find, Stop
+    if (ly >= 2 && ly <= 42) {
         webUrlFocused_ = false;
         webFindFocused_ = false;
-        if (lx >= 4 && lx <= 20) { web.goBack(); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
-        else if (lx >= 22 && lx <= 38) { web.goForward(); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
-        else if (lx >= 41 && lx <= 81 && activeWebTab_ >= 0 && activeWebTab_ < static_cast<int>(webTabs_.size()) &&
+        if (lx >= 4 && lx <= 52 && 52 <= throbLeft - 4) { web.goBack(); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
+        else if (lx >= 54 && lx <= 102 && 102 <= throbLeft - 4) { web.goForward(); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
+        else if (lx >= 104 && lx <= 152 && 152 <= throbLeft - 4) { web.goHome(); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
+        else if (lx >= 154 && lx <= 202 && 202 <= throbLeft - 4 && activeWebTab_ >= 0 &&
+                 activeWebTab_ < static_cast<int>(webTabs_.size()) &&
                  !webTabs_[static_cast<size_t>(activeWebTab_)].customHtml.empty()) {
             const auto& gt = webTabs_[static_cast<size_t>(activeWebTab_)];
             web.loadHtml(gt.url, gt.customHtml, false);
             webUrlInput_ = gt.url;
             webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
         }
-        else if (lx >= 41 && lx <= 81) {
+        else if (lx >= 154 && lx <= 202 && 202 <= throbLeft - 4) {
             web.reload();
             webUrlInput_ = web.currentUrl();
             webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
             showToast("Reloading " + webUrlInput_);
         }
-        else if (lx >= 84 && lx <= 116) { web.goHome(); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
-        else if (lx >= 119 && lx <= 165) { web.navigate("https://www.macintoshrepository.org/"); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
-        else if (lx >= 168 && lx <= 208) { web.navigate("about:jstest"); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
-        else if (lx >= 211 && lx <= 247) { web.setJsEnabled(!web.jsEnabled()); web.reload(); }
-        else if (vw >= 360 && lx >= 250 && lx <= 298) { toggleWebReaderMode(); }
-        else if (vw >= 406 && lx >= 301 && lx <= 345) {
+        else if (lx >= 204 && lx <= 252 && 252 <= throbLeft - 4) { setWebLoadImages(!web.loadImages()); }
+        else if (lx >= 254 && lx <= 312 && 312 <= throbLeft - 4) {
             webBookmarksOpen_ = !webBookmarksOpen_;
             webBookmarkHover_ = -1;
             webHistoryOpen_ = false;
         }
-        else if (vw >= 436 && lx >= 348 && lx <= 376) { addCurrentWebBookmark(); }
-        else if (vw >= 470 && lx >= 379 && lx <= 411) {
-            noteWebHistoryVisit();
-            webHistoryOpen_ = !webHistoryOpen_;
-            webHistoryHover_ = -1;
-            webBookmarksOpen_ = false;
+        else if (lx >= 314 && lx <= 362 && 362 <= throbLeft - 4) {
+            webFindOpen_ = !webFindOpen_;
+            if (webFindOpen_) {
+                webFindFocused_ = true;
+                webFindCursor_ = webFindSelAnchor_ = webFindInput_.size();
+            } else {
+                webFindFocused_ = false;
+                webFindSelecting_ = false;
+                web.clearFind();
+            }
         }
-        else if (vw >= 506 && lx >= 414 && lx <= 446) { setWebDarkMode(!web.prefersDarkMode()); }
-        else if (vw >= 540 && lx >= 449 && lx <= 477) { setWebLoadImages(!web.loadImages()); }
-        else if (lx >= vw - 54 && lx <= vw - 30) { web.scrollBy(-64); }
-        else if (lx >= vw - 28 && lx <= vw - 4)  { web.scrollBy(64); }
+        else if (lx >= 364 && lx <= 412 && 412 <= throbLeft - 4) {
+            web.stopAllMedia();
+            showToast("Stopped.");
+        }
         return;
     }
 
-    // Row 2 URL box / Go button (full click-drag, double-click word select, triple-click select-all!)
-    if (ly >= 22 && ly <= 39) {
+    // Row 2 (y=44..67): URL box / Go button (full click-drag, double-click word select, triple-click select-all!)
+    if (ly >= 44 && ly <= 67) {
         webFindFocused_ = false;
         if (lx >= vw - 32 && lx <= vw - 4) {
             webUrlFocused_ = false;
@@ -9455,7 +9975,7 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
             }
             webUrlLastClickFrame_ = frameCount_;
 
-            size_t hit = hitTestSingleLineField(webUrlInput_, lx, 8, webUrlViewStart_);
+            size_t hit = hitTestSingleLineField(webUrlInput_, lx, 70, webUrlViewStart_);
             if (webUrlClickCount_ >= 3) {
                 webUrlSelAnchor_ = 0;
                 webUrlCursor_ = webUrlInput_.size();
@@ -9473,11 +9993,45 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
         return;
     }
 
-    // Optional Row 3 Find-in-Page Bar (y = 43..64 when webFindOpen_)
-    int vpTop = 43;
+    // Row 3 (y=68..88): Slim Directory/Tools bar + right-aligned Up/Dn scroll pills
+    if (ly >= 68 && ly <= 88) {
+        webUrlFocused_ = false;
+        webFindFocused_ = false;
+        if (lx >= 4 && lx <= 56 && 56 <= vw - 60) {
+            web.navigate("https://www.macintoshrepository.org/");
+            webUrlInput_ = web.currentUrl();
+            webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
+        } else if (lx >= 59 && lx <= 103 && 103 <= vw - 60) {
+            web.navigate("about:jstest");
+            webUrlInput_ = web.currentUrl();
+            webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
+        } else if (lx >= 106 && lx <= 150 && 150 <= vw - 60) {
+            web.setJsEnabled(!web.jsEnabled());
+            web.reload();
+        } else if (lx >= 153 && lx <= 197 && 197 <= vw - 60) {
+            toggleWebReaderMode();
+        } else if (lx >= 200 && lx <= 236 && 236 <= vw - 60) {
+            addCurrentWebBookmark();
+        } else if (lx >= 239 && lx <= 283 && 283 <= vw - 60) {
+            noteWebHistoryVisit();
+            webHistoryOpen_ = !webHistoryOpen_;
+            webHistoryHover_ = -1;
+            webBookmarksOpen_ = false;
+        } else if (lx >= 286 && lx <= 322 && 322 <= vw - 60) {
+            setWebDarkMode(!web.prefersDarkMode());
+        } else if (lx >= 325 && lx <= 361 && 361 <= vw - 60) {
+            openPrintDialog();
+        } else if (lx >= vw - 54 && lx <= vw - 30) {
+            web.scrollBy(-64);
+        } else if (lx >= vw - 28 && lx <= vw - 4) {
+            web.scrollBy(64);
+        }
+        return;
+    }
+
+    // Optional Row 4 Find-in-Page Bar (y = 89..111 when webFindOpen_)
     if (webFindOpen_) {
-        vpTop = 65;
-        if (ly >= 42 && ly <= 64) {
+        if (ly >= 89 && ly <= 111) {
             webUrlFocused_ = false;
             webFindFocused_ = true;
             if (lx >= vw - 72 && lx <= vw - 52) {
@@ -9519,9 +10073,9 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
     }
 
     // Folder-Tab Strip (y = tabBarTop..tabBarBot right above viewport!)
-    int tabBarTop = webFindOpen_ ? 64 : 42;
+    int tabBarTop = webFindOpen_ ? 111 : 89;
     int tabBarBot = tabBarTop + 20;
-    vpTop = tabBarBot + 1;
+    int vpTop = tabBarBot + 1;
     if (ly >= tabBarTop && ly <= tabBarBot) {
         webUrlFocused_ = false;
         webFindFocused_ = false;
@@ -9553,7 +10107,7 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
     // (including delegating drag-selection directly into focused HTML <input>/<textarea>/contenteditable!)
     webUrlFocused_ = false;
     webFindFocused_ = false;
-    MacRect vp = {static_cast<int16_t>(vpTop), 2, static_cast<int16_t>(vh - 16), static_cast<int16_t>(vw - 2)};
+    MacRect vp = {static_cast<int16_t>(vpTop), 2, static_cast<int16_t>(vh - 21), static_cast<int16_t>(vw - 2)};
     webLastVp_ = vp;
     if (vp.contains(lx, ly)) {
         int vx = lx - vp.left;
@@ -10968,7 +11522,7 @@ void MacDesktop::getWindowScrollMetrics(const DeskWindow& w, int& scrollPos, int
     if (w.kind == DeskWinKind::WebBrowser) {
         const auto& web = tb_.webEngine();
         int vh = w.rect.height() - 16;
-        pageSize = std::max(40, (vh - 16) - (webFindOpen_ ? 85 : 63));
+        pageSize = std::max(40, (vh - 21) - (webFindOpen_ ? 132 : 110));
         maxScroll = std::max(0, web.contentHeight() - pageSize);
         scrollPos = std::clamp(web.scrollY(), 0, maxScroll);
     } else if (w.kind == DeskWinKind::TeachText) {
@@ -12589,8 +13143,8 @@ MacRect MacDesktop::webBookmarksDropdownRect() const {
         popW = std::max(popW, std::min(300, BitmapFonts::stringWidth(FONT_CHICAGO, bm.title) + 28));
     }
     int totalH = 4 + 16 + 9 + static_cast<int>(webBookmarks_.size()) * 16 + 9 + 2 * 16;
-    int left = std::clamp<int>(wb->rect.left + 301, 4, std::max(4, qd_.screenWidth() - popW - 4));
-    int top = wb->rect.top + 20;
+    int left = std::clamp<int>(wb->rect.left + 254, 4, std::max(4, qd_.screenWidth() - popW - 4));
+    int top = wb->rect.top + 41;
     return {static_cast<int16_t>(top), static_cast<int16_t>(left),
             static_cast<int16_t>(std::min(qd_.screenHeight() - 4, top + totalH)),
             static_cast<int16_t>(left + popW)};
@@ -12795,8 +13349,8 @@ MacRect MacDesktop::webHistoryDropdownRect() const {
     }
     int rows = std::max<int>(1, static_cast<int>(shown));
     int totalH = 4 + rows * 16 + 9 + 16;
-    int left = std::clamp<int>(wb->rect.left + 379, 4, std::max(4, qd_.screenWidth() - popW - 4));
-    int top = wb->rect.top + 20;
+    int left = std::clamp<int>(wb->rect.left + 239, 4, std::max(4, qd_.screenWidth() - popW - 4));
+    int top = wb->rect.top + 87;
     return {static_cast<int16_t>(top), static_cast<int16_t>(left),
             static_cast<int16_t>(std::min(qd_.screenHeight() - 4, top + totalH)),
             static_cast<int16_t>(left + popW)};

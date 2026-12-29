@@ -13,6 +13,7 @@
 #include "../apps/script_editor/src/script_editor_core.h"
 #include "../apps/disk_first_aid/src/disk_first_aid_core.h"
 #include "../apps/system_profiler/src/system_profiler_core.h"
+#include "../baremetal/include/bm/sandbox.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -12726,6 +12727,87 @@ TEST(ToolboxAppsTest, TrapNameAuditCoverageForMR68kTrapsS32) {
         std::string nm = Toolbox::trapName(op);
         EXPECT_NE(nm, "_UnknownTrap") << "trap 0x" << std::hex << op;
     }
+}
+
+TEST(ToolboxAppsTest, BareMetalSandboxPreemptiveWatchdogAndFaultPolicyS33) {
+    bm::AppSandbox sb;
+    sb.name = "FrozenGuest";
+    sb.policy.watchdogTicks = 3;
+    sb.arenaBytes = 8u * 1024u * 1024u;
+    EXPECT_EQ(sb.state, bm::SandboxState::Ready);
+
+    sb.beginSlice(100);
+    EXPECT_EQ(sb.state, bm::SandboxState::Running);
+    EXPECT_FALSE(sb.onTimerTick(101));
+    EXPECT_FALSE(sb.onTimerTick(102));
+    EXPECT_FALSE(sb.preemptRequested);
+    EXPECT_TRUE(sb.onTimerTick(103)); // 3 ticks elapsed -> watchdog trips!
+    EXPECT_EQ(sb.state, bm::SandboxState::NotResponding);
+    EXPECT_TRUE(sb.preemptRequested);
+    EXPECT_EQ(sb.preemptCount, 1u);
+
+    uint32_t reclaimed = sb.forceQuitAndReclaim();
+    EXPECT_EQ(reclaimed, 8u * 1024u * 1024u);
+    EXPECT_EQ(sb.arenaBytes, 0u);
+    EXPECT_EQ(sb.state, bm::SandboxState::ForceQuit);
+    EXPECT_STREQ(bm::sandboxStateName(sb.state), "FORCE QUIT");
+
+    bm::AppSandbox faultSb;
+    faultSb.beginSlice(200);
+    bm::hal::FaultInfo fi{bm::hal::FaultKind::PageFault, 2, 0x1029D0u, 0x00E00000u};
+    faultSb.recordFault(fi);
+    EXPECT_TRUE(faultSb.fault.valid);
+    EXPECT_EQ(faultSb.fault.kind, bm::hal::FaultKind::PageFault);
+    EXPECT_EQ(faultSb.fault.faultAddr, 0x00E00000u);
+    EXPECT_EQ(faultSb.state, bm::SandboxState::Faulted);
+    EXPECT_TRUE(faultSb.preemptRequested);
+}
+
+TEST(ToolboxAppsTest, BareMetalKernelMultibootHeaderSanityS33) {
+    namespace fs = std::filesystem;
+    fs::path elfPath = "baremetal/build/classicmac-os.elf";
+    if (!fs::exists(elfPath)) {
+        elfPath = "/usr/local/google/home/ffred/workspace-pub/classicmac/baremetal/build/classicmac-os.elf";
+    }
+    if (!fs::exists(elfPath)) {
+        GTEST_SKIP() << "baremetal/build/classicmac-os.elf not built on this host";
+    }
+    std::ifstream ifs(elfPath, std::ios::binary);
+    std::vector<uint8_t> head(8192, 0);
+    ifs.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
+    size_t got = static_cast<size_t>(ifs.gcount());
+    ASSERT_GE(got, 64u);
+    // ELF32 wrapper required by qemu-system-x86_64 -kernel
+    EXPECT_EQ(head[0], 0x7Fu);
+    EXPECT_EQ(head[1], 'E');
+    EXPECT_EQ(head[2], 'L');
+    EXPECT_EQ(head[3], 'F');
+    EXPECT_EQ(head[4], 1u); // ELFCLASS32
+    uint16_t eMachine = static_cast<uint16_t>(head[18] | (head[19] << 8));
+    EXPECT_EQ(eMachine, 3u); // EM_386
+
+    // Valid Multiboot1 header within first 8 KB
+    bool foundMB = false;
+    for (size_t i = 0; i + 12u <= got; i += 4) {
+        uint32_t magic = static_cast<uint32_t>(head[i]) |
+                         (static_cast<uint32_t>(head[i + 1]) << 8) |
+                         (static_cast<uint32_t>(head[i + 2]) << 16) |
+                         (static_cast<uint32_t>(head[i + 3]) << 24);
+        if (magic == 0x1BADB002u) {
+            uint32_t flags = static_cast<uint32_t>(head[i + 4]) |
+                             (static_cast<uint32_t>(head[i + 5]) << 8) |
+                             (static_cast<uint32_t>(head[i + 6]) << 16) |
+                             (static_cast<uint32_t>(head[i + 7]) << 24);
+            uint32_t check = static_cast<uint32_t>(head[i + 8]) |
+                             (static_cast<uint32_t>(head[i + 9]) << 8) |
+                             (static_cast<uint32_t>(head[i + 10]) << 16) |
+                             (static_cast<uint32_t>(head[i + 11]) << 24);
+            EXPECT_EQ(static_cast<uint32_t>(magic + flags + check), 0u);
+            foundMB = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(foundMB);
 }
 
 } // namespace

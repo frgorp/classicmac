@@ -587,6 +587,15 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     }
     if (opts_.cliSetAutoFitRes) autoFitResolution_ = opts_.autoFitResolution;
     if (opts_.cliSetImmersive)  immersiveMode_     = opts_.immersiveMode;
+    singleAppMode_ = opts_.singleAppMode;
+    if (singleAppMode_) {
+        showHostChrome_ = false;
+        menuBarH_ = 0;
+        statusBarH_ = 0;
+        bezel_ = false;
+    }
+    desktop_.setSingleAppMode(singleAppMode_);
+    desktop_.onSingleAppExit = [this]() { running_ = false; };
     desktop_.setTurboSpeed(opts_.turboSpeed);
     desktop_.setForce640x480(opts_.force640x480);
     desktop_.onRequestResolution = [this](int w, int h) {
@@ -1759,20 +1768,26 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         }
     }
 
-    // Native drag-and-drop (folder, .sit, .hqx, .bin, .dsk, .img, .rsrc, or .frag shader!) onto the window
+    // Native drag-and-drop (folder, wallpaper image, .frag/.glsl shader, or Mac app/archive/disk/PEF/ELF!)
     if (ev.type == SDL_DROPFILE && ev.drop.file) {
         std::string dropped = ev.drop.file;
         SDL_free(ev.drop.file);
-        screenshotNotice_ = "Dropping " + std::filesystem::path(dropped).filename().string() + "...";
-        screenshotNoticeUntilMs_ = static_cast<uint64_t>(SDL_GetTicks64()) + 4000u;
+        std::string fname = std::filesystem::path(dropped).filename().string();
         std::error_code ec;
-        if (std::filesystem::is_directory(dropped, ec)) {
+        DropAction act = classifyDropAction(dropped, std::filesystem::is_directory(dropped, ec));
+        if (act == DropAction::MountDirectory) {
             executeFileAction(3, dropped);
-        } else if (dropped.size() >= 5 && (dropped.substr(dropped.size() - 5) == ".frag" ||
-                                           dropped.substr(dropped.size() - 5) == ".glsl")) {
+        } else if (act == DropAction::LoadShader) {
             executeFileAction(1, dropped);
+        } else if (act == DropAction::SetWallpaper) {
+            desktop_.setWallpaper(dropped);
+            saveConfigNow(false);
+            screenshotNotice_ = "Set wallpaper " + fname;
+            screenshotNoticeUntilMs_ = static_cast<uint64_t>(SDL_GetTicks64()) + 4000u;
+            texDirty_ = true;
         } else {
             executeFileAction(0, dropped);
+            texDirty_ = true;
         }
         return;
     }
@@ -1797,6 +1812,14 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         // Keyboard Shortcuts cheat sheet (F1 when not typing in a text field)
         if (sym == SDLK_F1 && !io.WantTextInput) {
             showShortcutsWin_ = !showShortcutsWin_;
+            return;
+        }
+        // Toggle host menu/status bar in single-app mode (Ctrl+Shift+M)
+        if (ctrl && shift && !alt && sym == SDLK_m) {
+            showHostChrome_ = !showHostChrome_;
+            menuBarH_ = showHostChrome_ ? 22 : 0;
+            statusBarH_ = showHostChrome_ ? 22 : 0;
+            texDirty_ = true;
             return;
         }
         // Fullscreen Immersive Mode toggle (Ctrl+Shift+F works globally!)
@@ -4381,7 +4404,7 @@ void ClassicMacApp::renderImGui(int winW, int winH) {
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
 
-    if (!immersiveMode_) {
+    if (!immersiveMode_ && showHostChrome_) {
         renderMainMenuBar();
         renderStatusBar(winW, winH);
     }
@@ -4446,12 +4469,14 @@ int ClassicMacApp::run() {
     int pad = bezel_ ? 24 : 0;
     int curScrW = static_cast<int>(mem_.screenWidth());
     int curScrH = static_cast<int>(mem_.screenHeight());
-    int initW = (curScrW > static_cast<int>(HIRES_SCREEN_WIDTH) || curScrH > static_cast<int>(HIRES_SCREEN_HEIGHT))
+    int initW = singleAppMode_ ? curScrW
+              : ((curScrW > static_cast<int>(HIRES_SCREEN_WIDTH) || curScrH > static_cast<int>(HIRES_SCREEN_HEIGHT))
                     ? (curScrW + pad)
-                    : (static_cast<int>(SCREEN_WIDTH) * scale_ + pad);
-    int initH = (curScrW > static_cast<int>(HIRES_SCREEN_WIDTH) || curScrH > static_cast<int>(HIRES_SCREEN_HEIGHT))
+                    : (static_cast<int>(SCREEN_WIDTH) * scale_ + pad));
+    int initH = singleAppMode_ ? curScrH
+              : ((curScrW > static_cast<int>(HIRES_SCREEN_WIDTH) || curScrH > static_cast<int>(HIRES_SCREEN_HEIGHT))
                     ? (curScrH + pad + menuBarH_ + statusBarH_)
-                    : (static_cast<int>(SCREEN_HEIGHT) * scale_ + pad + menuBarH_ + statusBarH_);
+                    : (static_cast<int>(SCREEN_HEIGHT) * scale_ + pad + menuBarH_ + statusBarH_));
     SDL_Rect primaryUsable{};
     if (SDL_GetDisplayUsableBounds(0, &primaryUsable) == 0 && primaryUsable.w > 512 && primaryUsable.h > 390) {
         initW = std::min(initW, primaryUsable.w - 32);
@@ -4654,7 +4679,14 @@ int ClassicMacApp::run() {
             char titleBuf[192];
             int mw = static_cast<int>(mem_.screenWidth());
             int mh = static_cast<int>(mem_.screenHeight());
-            if (desktop_.isRunningPPCApp()) {
+            if (singleAppMode_) {
+                std::string an = desktop_.activeAppName();
+                if (an.empty()) {
+                    std::snprintf(titleBuf, sizeof(titleBuf), "ClassicMac (%dx%d)", mw, mh);
+                } else {
+                    std::snprintf(titleBuf, sizeof(titleBuf), "%s - ClassicMac", an.c_str());
+                }
+            } else if (desktop_.isRunningPPCApp()) {
                 const std::string& an = desktop_.ppcToolbox().currentAppName();
                 std::snprintf(titleBuf, sizeof(titleBuf), "ClassicMac - %s (%dx%d)",
                               an.empty() ? "PowerPC App" : an.c_str(), mw, mh);

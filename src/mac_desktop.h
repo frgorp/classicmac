@@ -299,8 +299,14 @@ public:
     bool cutToHostClipboard();
     bool pasteFromHostClipboard();
 
-    // Mount an external disk image / StuffIt (.sit/.sea) / BinHex (.hqx) / MacBinary / rsrc onto the desktop
-    bool mountExternalFile(const std::string& path, std::string& statusMsg);
+    // Mount an external disk image / StuffIt (.sit/.sea) / BinHex (.hqx) / MacBinary / rsrc / raw PEF / ELF32
+    // onto the desktop, smartly auto-launching the primary APPL when autoLaunchApp is true.
+    bool mountExternalFile(const std::string& path, std::string& statusMsg, bool autoLaunchApp = true);
+
+    // Single-app direct-launch mode (--single-app / --app)
+    bool singleAppMode() const { return singleAppMode_; }
+    void setSingleAppMode(bool enabled);
+    std::string activeAppName() const;
 
     // Bind a host filesystem directory as a persistent mounted Classic Mac volume
     bool mountHostDirectory(const std::string& dirPath, const std::string& volumeName, std::string& statusMsg,
@@ -1140,6 +1146,7 @@ public:
     std::function<void(int, int)> onRequestResolution;
     std::function<std::string()> onBrowseWallpaperImage;
     std::function<void()> onAppExited;
+    std::function<void()> onSingleAppExit;
 
 private:
     Memory& mem_;
@@ -1540,6 +1547,8 @@ private:
     bool wallpapersScanned_ = false;
     int wallpaperListScroll_ = 0;
     bool appDisplaySaved_ = false;
+    bool singleAppMode_ = false;
+    bool switchingApp_ = false;
     int savedAppDisplayW_ = 512;
     int savedAppDisplayH_ = 342;
     bool savedAppColorMode_ = true;

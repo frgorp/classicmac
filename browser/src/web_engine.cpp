@@ -975,15 +975,279 @@ static std::string extractJsonStringField(const std::string& json, const std::st
     return out;
 }
 
+struct YtVideoCard {
+    std::string id;
+    std::string title;
+    std::string channel;
+    std::string views;
+    std::string published;
+    std::string duration;
+    std::string snippet;
+};
+
+static std::string unescapeJsonLite(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 1 < raw.size()) {
+            char n = raw[++i];
+            if (n == 'n') out.push_back(' ');
+            else if (n == 't') out.push_back(' ');
+            else if (n == 'r') {}
+            else if (n == '"' || n == '\\' || n == '/') out.push_back(n);
+            else if (n == 'u' && i + 4 < raw.size()) {
+                unsigned cp = 0;
+                if (std::sscanf(raw.c_str() + i + 1, "%4x", &cp) == 1) {
+                    if (cp < 0x80u) out.push_back(static_cast<char>(cp));
+                    else if (cp < 0x800u) {
+                        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                    } else if (cp < 0xD800u || cp > 0xDFFFu) {
+                        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                    }
+                    i += 4;
+                }
+            } else {
+                out.push_back(n);
+            }
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return out;
+}
+
+static std::string ytFindJsonObjectAt(const std::string& json, size_t openBrace) {
+    if (openBrace >= json.size() || json[openBrace] != '{') return {};
+    int depth = 0;
+    bool inStr = false;
+    for (size_t i = openBrace; i < json.size(); ++i) {
+        char c = json[i];
+        if (inStr) {
+            if (c == '\\') { ++i; continue; }
+            if (c == '"') inStr = false;
+        } else {
+            if (c == '"') inStr = true;
+            else if (c == '{') ++depth;
+            else if (c == '}') {
+                --depth;
+                if (depth == 0) return json.substr(openBrace, i - openBrace + 1);
+            }
+        }
+    }
+    return {};
+}
+
+static std::string ytReadRunsOrSimple(const std::string& obj, const char* key) {
+    std::string needle = std::string("\"") + key + "\":";
+    size_t p = obj.find(needle);
+    if (p == std::string::npos) return {};
+    size_t ob = obj.find('{', p + needle.size());
+    if (ob == std::string::npos || ob > p + needle.size() + 8) return {};
+    std::string sub = ytFindJsonObjectAt(obj, ob);
+    if (sub.empty()) return {};
+    size_t sp = sub.find("\"simpleText\":\"");
+    if (sp != std::string::npos) {
+        sp += 14;
+        std::string raw;
+        for (size_t i = sp; i < sub.size(); ++i) {
+            if (sub[i] == '\\' && i + 1 < sub.size()) { raw.push_back(sub[i]); raw.push_back(sub[++i]); }
+            else if (sub[i] == '"') break;
+            else raw.push_back(sub[i]);
+        }
+        return unescapeJsonLite(raw);
+    }
+    size_t rp = sub.find("\"runs\":[");
+    if (rp != std::string::npos) {
+        std::string acc;
+        size_t cur = rp + 8;
+        while (cur < sub.size()) {
+            size_t tpos = sub.find("\"text\":\"", cur);
+            size_t arrEnd = sub.find(']', cur);
+            if (tpos == std::string::npos || (arrEnd != std::string::npos && tpos > arrEnd)) break;
+            tpos += 8;
+            std::string raw;
+            size_t i = tpos;
+            for (; i < sub.size(); ++i) {
+                if (sub[i] == '\\' && i + 1 < sub.size()) { raw.push_back(sub[i]); raw.push_back(sub[++i]); }
+                else if (sub[i] == '"') break;
+                else raw.push_back(sub[i]);
+            }
+            acc += unescapeJsonLite(raw);
+            cur = i + 1;
+            if (acc.size() > 220) break;
+        }
+        return acc;
+    }
+    return {};
+}
+
+static std::vector<YtVideoCard> parseYtInitialDataVideos(const std::string& html, size_t maxItems = 20) {
+    std::vector<YtVideoCard> out;
+    size_t marker = html.find("var ytInitialData =");
+    if (marker == std::string::npos) marker = html.find("var ytInitialData=");
+    if (marker == std::string::npos) return out;
+    size_t ob = html.find('{', marker);
+    if (ob == std::string::npos) return out;
+    std::string json = ytFindJsonObjectAt(html, ob);
+    if (json.empty()) return out;
+
+    std::unordered_set<std::string> seen;
+    for (const char* tag : {"\"videoRenderer\":{", "\"compactVideoRenderer\":{"}) {
+        size_t tlen = std::strlen(tag);
+        size_t pos = 0;
+        while (out.size() < maxItems && (pos = json.find(tag, pos)) != std::string::npos) {
+            size_t objStart = pos + tlen - 1;
+            std::string obj = ytFindJsonObjectAt(json, objStart);
+            pos = objStart + (obj.empty() ? 1u : obj.size());
+            if (obj.empty()) continue;
+            std::string id = extractJsonStringField(obj, "videoId");
+            if (id.size() < 6 || id.size() > 24 || seen.count(id)) continue;
+            std::string title = ytReadRunsOrSimple(obj, "title");
+            if (title.empty()) continue;
+            seen.insert(id);
+            YtVideoCard c;
+            c.id = id;
+            c.title = unescapeJsonLite(title);
+            c.channel = ytReadRunsOrSimple(obj, "ownerText");
+            if (c.channel.empty()) c.channel = ytReadRunsOrSimple(obj, "shortBylineText");
+            if (c.channel.empty()) c.channel = ytReadRunsOrSimple(obj, "longBylineText");
+            c.views = ytReadRunsOrSimple(obj, "shortViewCountText");
+            if (c.views.empty()) c.views = ytReadRunsOrSimple(obj, "viewCountText");
+            c.published = ytReadRunsOrSimple(obj, "publishedTimeText");
+            c.duration = ytReadRunsOrSimple(obj, "lengthText");
+            size_t sn = obj.find("\"snippetText\":");
+            if (sn != std::string::npos) {
+                c.snippet = ytReadRunsOrSimple(obj.substr(sn, std::min<size_t>(1200, obj.size() - sn)), "snippetText");
+            }
+            out.push_back(std::move(c));
+        }
+    }
+    return out;
+}
+
+static std::string extractYtQueryParam(const std::string& url, const std::string& key) {
+    std::string needle = key + "=";
+    size_t q = url.find('?');
+    if (q == std::string::npos) return {};
+    size_t p = url.find(needle, q + 1);
+    if (p == std::string::npos) return {};
+    p += needle.size();
+    size_t e = url.find_first_of("&#", p);
+    std::string raw = (e == std::string::npos) ? url.substr(p) : url.substr(p, e - p);
+    for (char& ch : raw) if (ch == '+') ch = ' ';
+    return percentDecode(raw);
+}
+
+static std::string buildYouTubeHeaderHtml(const std::string& hostOrigin, const std::string& queryVal) {
+    return
+        "<div class=\"yt-hdr\">"
+        "  <a class=\"yt-brand\" href=\"" + hostOrigin + "/\">"
+        "    <svg width=\"30\" height=\"22\" viewBox=\"0 0 30 22\"><rect x=\"0\" y=\"0\" width=\"30\" height=\"22\" rx=\"6\" fill=\"#FF0000\"/><polygon points=\"12,6 12,16 21,11\" fill=\"#FFFFFF\"/></svg>"
+        "    <span>YouTube</span>"
+        "  </a>"
+        "  <form action=\"" + hostOrigin + "/results\" method=\"get\" class=\"yt-search\">"
+        "    <input name=\"search_query\" value=\"" + escapeHtml(queryVal) + "\" placeholder=\"Search\" style=\"border:0;width:375px;height:28px;background:transparent;\">"
+        "    <input type=\"submit\" value=\"Search\" style=\"border:0;background:#f0f0f0;border-radius:14px;width:68px;height:28px;color:#0f0f0f;\">"
+        "  </form>"
+        "</div>";
+}
+
 static std::string maybeEnhanceYouTubeWatchHtml(const std::string& url, const std::string& html) {
     std::string lowUrl = toLowerASCII(url);
-    bool isYtWatch = (lowUrl.find("youtube.com/watch") != std::string::npos ||
-                      lowUrl.find("youtu.be/") != std::string::npos);
-    if (!isYtWatch) return html;
-    // If page already has a visible <video> tag with a playable src, leave it untouched
+    bool isYtHost = (lowUrl.find("youtube.com") != std::string::npos ||
+                     lowUrl.find("youtube.ca") != std::string::npos ||
+                     lowUrl.find("youtu.be/") != std::string::npos);
+    if (!isYtHost) return html;
     if (toLowerASCII(html).find("<video") != std::string::npos) return html;
 
-    // Extract video ID
+    std::string hostOrigin = (lowUrl.find("youtube.ca") != std::string::npos)
+                                 ? "https://www.youtube.ca"
+                                 : "https://www.youtube.com";
+    bool isYtWatch = (lowUrl.find("/watch") != std::string::npos || lowUrl.find("youtu.be/") != std::string::npos);
+    bool isYtSearch = (lowUrl.find("/results") != std::string::npos);
+
+    const std::string baseCss =
+        "body { margin: 0; font-family: Arial, sans-serif; background: #ffffff; color: #0f0f0f; }"
+        ".yt-hdr { display: flex; align-items: center; justify-content: space-between; height: 56px; padding: 0 24px; border-bottom: 1px solid #e5e5e5; background: #fff; }"
+        ".yt-brand { display: flex; align-items: center; gap: 6px; font-size: 20px; font-weight: bold; color: #0f0f0f; text-decoration: none; }"
+        ".yt-search { display: flex; align-items: center; width: 460px; border: 1px solid #cccccc; border-radius: 20px; padding: 4px 12px; background: #fff; }"
+        ".yt-main { max-width: 960px; margin: 18px auto; padding: 0 20px; }"
+        ".yt-card { display: flex; gap: 14px; padding: 10px 0; border-bottom: 1px solid #f0f0f0; }"
+        ".yt-thumb-wrap { width: 240px; flex-shrink: 0; position: relative; background: #0f172a; border-radius: 8px; overflow: hidden; }"
+        ".yt-thumb { width: 240px; height: 135px; display: block; }"
+        ".yt-dur { position: absolute; right: 6px; bottom: 6px; background: rgba(0,0,0,0.82); color: #fff; font-size: 11px; font-weight: bold; padding: 2px 5px; border-radius: 4px; }"
+        ".yt-vtitle { font-size: 16px; font-weight: bold; color: #0f0f0f; text-decoration: none; display: block; margin-bottom: 4px; }"
+        ".yt-vtitle:hover { color: #065fd4; }"
+        ".yt-vmeta { font-size: 12px; color: #606060; margin-bottom: 6px; }"
+        ".yt-vchan { font-size: 12px; font-weight: bold; color: #333333; margin-bottom: 4px; }"
+        ".yt-vsnip { font-size: 12px; color: #606060; line-height: 1.4; }"
+        ".yt-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }"
+        ".yt-chip { background: #f2f2f2; color: #0f0f0f; border-radius: 16px; padding: 6px 14px; font-size: 13px; text-decoration: none; }"
+        ".yt-title { font-size: 20px; font-weight: 700; margin: 14px 0 8px 0; color: #0f0f0f; }"
+        ".yt-meta { display: flex; align-items: center; justify-content: space-between; padding: 8px 0 14px 0; border-bottom: 1px solid #e5e5e5; }"
+        ".yt-author { font-size: 15px; font-weight: 600; color: #0f0f0f; text-decoration: none; }"
+        ".yt-pill { background: #f2f2f2; color: #0f0f0f; border-radius: 18px; padding: 8px 16px; font-size: 13px; font-weight: 600; text-decoration: none; }"
+        ".yt-desc { margin-top: 14px; padding: 12px 14px; background: #f2f2f2; border-radius: 12px; font-size: 13px; line-height: 1.5; color: #222; }";
+
+    if (!isYtWatch) {
+        std::string queryVal = isYtSearch ? extractYtQueryParam(url, "search_query") : std::string();
+        auto videos = parseYtInitialDataVideos(html, 20);
+        if (!isYtSearch && videos.empty()) {
+            static const char* kTopics[] = {"Classic Macintosh", "Retro Computing", "Apple History", "Vintage Tech", "Music", "Science"};
+            std::string chips;
+            for (const char* t : kTopics) {
+                chips += "<a class=\"yt-chip\" href=\"" + hostOrigin + "/results?search_query=" +
+                         percentEncodeQuery(t) + "\">" + escapeHtml(t) + "</a>";
+            }
+            return "<!DOCTYPE html><html><head><title>YouTube - MacWeb</title><style>" + baseCss + "</style></head><body>"
+                   + buildYouTubeHeaderHtml(hostOrigin, "") +
+                   "<div class=\"yt-main\">"
+                   "<div style=\"padding:28px;border:1px solid #e5e5e5;border-radius:12px;background:#fafafa;text-align:center;\">"
+                   "<h2 style=\"margin:0 0 8px 0;\">Try searching to get started</h2>"
+                   "<p style=\"color:#606060;font-size:13px;margin:0 0 12px 0;\">Native progressive YouTube rendering powered by ytInitialData (zero-bloat Mode 3).</p>"
+                   "<div class=\"yt-chips\" style=\"justify-content:center;\">" + chips + "</div>"
+                   "</div></div></body></html>";
+        }
+        if (videos.empty()) return html;
+
+        std::string cards;
+        cards.reserve(videos.size() * 480);
+        for (const auto& v : videos) {
+            std::string thumb = "https://i.ytimg.com/vi/" + v.id + "/mqdefault.jpg";
+            std::string watchHref = hostOrigin + "/watch?v=" + v.id;
+            std::string metaLine = v.views;
+            if (!v.published.empty()) {
+                if (!metaLine.empty()) metaLine += " views · ";
+                metaLine += v.published;
+            }
+            cards += "<div class=\"yt-card\">"
+                     "<a class=\"yt-thumb-wrap\" href=\"" + escapeHtml(watchHref) + "\">"
+                     "<img class=\"yt-thumb\" src=\"" + escapeHtml(thumb) + "\" width=\"240\" height=\"135\" alt=\"" + escapeHtml(v.title) + "\">";
+            if (!v.duration.empty()) {
+                cards += "<span class=\"yt-dur\">" + escapeHtml(v.duration) + "</span>";
+            }
+            cards += "</a><div style=\"flex:1;\">"
+                     "<a class=\"yt-vtitle\" href=\"" + escapeHtml(watchHref) + "\">" + escapeHtml(v.title) + "</a>";
+            if (!metaLine.empty()) cards += "<div class=\"yt-vmeta\">" + escapeHtml(metaLine) + "</div>";
+            if (!v.channel.empty()) cards += "<div class=\"yt-vchan\">" + escapeHtml(v.channel) + "</div>";
+            if (!v.snippet.empty()) cards += "<div class=\"yt-vsnip\">" + escapeHtml(v.snippet) + "</div>";
+            cards += "</div></div>";
+        }
+        std::string pageTitle = queryVal.empty() ? "YouTube" : (queryVal + " - YouTube");
+        std::string subBar = queryVal.empty()
+            ? (std::to_string(videos.size()) + " videos")
+            : ("Showing " + std::to_string(videos.size()) + " results for \"" + escapeHtml(queryVal) + "\"");
+        return "<!DOCTYPE html><html><head><title>" + escapeHtml(pageTitle) + "</title><style>" + baseCss + "</style></head><body>"
+               + buildYouTubeHeaderHtml(hostOrigin, queryVal) +
+               "<div class=\"yt-main\">"
+               "<div style=\"font-size:13px;color:#606060;margin-bottom:8px;border-bottom:1px solid #e5e5e5;padding-bottom:6px;\">" + subBar + "</div>"
+               + cards + "</div></body></html>";
+    }
+
+    // Extract video ID for /watch?v=...
     std::string vid;
     size_t vp = url.find("v=");
     if (vp != std::string::npos) {
@@ -1004,50 +1268,47 @@ static std::string maybeEnhanceYouTubeWatchHtml(const std::string& url, const st
     std::string oembedUrl = "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=" +
                             percentEncodeQuery(vid) + "&format=json";
     HttpResponse oe = HttpClient::getCached(oembedUrl, url, 6);
-    if (!oe.ok || oe.body.empty()) return html;
-
-    std::string json = oe.bodyAsString();
-    std::string title = extractJsonStringField(json, "title");
-    std::string author = extractJsonStringField(json, "author_name");
-    std::string authorUrl = extractJsonStringField(json, "author_url");
-    std::string thumb = extractJsonStringField(json, "thumbnail_url");
+    std::string title, author, authorUrl, thumb;
+    if (oe.ok && !oe.body.empty()) {
+        std::string json = oe.bodyAsString();
+        title = extractJsonStringField(json, "title");
+        author = extractJsonStringField(json, "author_name");
+        authorUrl = extractJsonStringField(json, "author_url");
+        thumb = extractJsonStringField(json, "thumbnail_url");
+    }
+    auto related = parseYtInitialDataVideos(html, 8);
     if (title.empty()) title = "YouTube Video (" + vid + ")";
     if (thumb.empty()) thumb = "https://i.ytimg.com/vi/" + vid + "/hqdefault.jpg";
 
-    std::string watchCanonical = "https://www.youtube.com/watch?v=" + vid;
+    std::string relHtml;
+    if (!related.empty()) {
+        relHtml = "<h3 style=\"margin:18px 0 8px 0;font-size:15px;\">Related Videos</h3>";
+        for (const auto& rv : related) {
+            if (rv.id == vid) continue;
+            std::string rhref = hostOrigin + "/watch?v=" + rv.id;
+            relHtml += "<div class=\"yt-card\"><a class=\"yt-thumb-wrap\" style=\"width:168px;\" href=\"" + escapeHtml(rhref) + "\">"
+                       "<img class=\"yt-thumb\" style=\"width:168px;height:94px;\" src=\"https://i.ytimg.com/vi/" + escapeHtml(rv.id) + "/mqdefault.jpg\" width=\"168\" height=\"94\">";
+            if (!rv.duration.empty()) relHtml += "<span class=\"yt-dur\">" + escapeHtml(rv.duration) + "</span>";
+            relHtml += "</a><div><a class=\"yt-vtitle\" style=\"font-size:14px;\" href=\"" + escapeHtml(rhref) + "\">" + escapeHtml(rv.title) + "</a>"
+                       "<div class=\"yt-vchan\">" + escapeHtml(rv.channel) + "</div>"
+                       "<div class=\"yt-vmeta\">" + escapeHtml(rv.views) + "</div></div></div>";
+        }
+    }
+
+    std::string watchCanonical = hostOrigin + "/watch?v=" + vid;
     return
         "<!DOCTYPE html><html><head><title>" + escapeHtml(title) + " - YouTube</title>"
-        "<style>"
-        "body { margin: 0; font-family: Roboto, Arial, sans-serif; background: #ffffff; color: #0f0f0f; }"
-        ".yt-hdr { display: flex; align-items: center; justify-content: space-between; height: 56px; padding: 0 24px; border-bottom: 1px solid #e5e5e5; }"
-        ".yt-brand { display: flex; align-items: center; gap: 6px; font-size: 20px; font-weight: bold; color: #0f0f0f; text-decoration: none; }"
-        ".yt-search { display: flex; align-items: center; width: 460px; border: 1px solid #cccccc; border-radius: 20px; padding: 4px 12px; background: #fff; }"
-        ".yt-main { max-width: 960px; margin: 20px auto; padding: 0 24px; }"
-        ".yt-title { font-size: 20px; font-weight: 700; margin: 14px 0 8px 0; color: #0f0f0f; }"
-        ".yt-meta { display: flex; align-items: center; justify-content: space-between; padding: 8px 0 14px 0; border-bottom: 1px solid #e5e5e5; }"
-        ".yt-author { font-size: 15px; font-weight: 600; color: #0f0f0f; text-decoration: none; }"
-        ".yt-pill { background: #f2f2f2; color: #0f0f0f; border-radius: 18px; padding: 8px 16px; font-size: 13px; font-weight: 600; text-decoration: none; }"
-        ".yt-desc { margin-top: 14px; padding: 12px 14px; background: #f2f2f2; border-radius: 12px; font-size: 14px; line-height: 1.5; color: #222; }"
-        "</style></head><body>"
-        "<div class=\"yt-hdr\">"
-        "  <a class=\"yt-brand\" href=\"https://www.youtube.com/\">"
-        "    <svg width=\"30\" height=\"22\" viewBox=\"0 0 30 22\"><rect x=\"0\" y=\"0\" width=\"30\" height=\"22\" rx=\"6\" fill=\"#FF0000\"/><polygon points=\"12,6 12,16 21,11\" fill=\"#FFFFFF\"/></svg>"
-        "    <span>YouTube</span>"
-        "  </a>"
-        "  <form action=\"https://www.youtube.com/results\" method=\"get\" class=\"yt-search\">"
-        "    <input name=\"search_query\" placeholder=\"Search\" style=\"border:0;width:375px;height:28px;background:transparent;\">"
-        "    <input type=\"submit\" value=\"Search\" style=\"border:0;background:#f0f0f0;border-radius:14px;width:68px;height:28px;color:#0f0f0f;\">"
-        "  </form>"
-        "</div>"
+        "<style>" + baseCss + "</style></head><body>"
+        + buildYouTubeHeaderHtml(hostOrigin, "") +
         "<div class=\"yt-main\">"
         "  <video width=\"854\" height=\"480\" controls poster=\"" + escapeHtml(thumb) + "\" data-yt-url=\"" + escapeHtml(watchCanonical) + "\"></video>"
         "  <div class=\"yt-title\">" + escapeHtml(title) + "</div>"
         "  <div class=\"yt-meta\">"
-        "    <a class=\"yt-author\" href=\"" + escapeHtml(authorUrl.empty() ? "https://www.youtube.com/" : authorUrl) + "\">" + escapeHtml(author.empty() ? "YouTube Channel" : author) + "</a>"
+        "    <a class=\"yt-author\" href=\"" + escapeHtml(authorUrl.empty() ? (hostOrigin + "/") : authorUrl) + "\">" + escapeHtml(author.empty() ? "YouTube Channel" : author) + "</a>"
         "    <span class=\"yt-pill\">Watch on MacWeb</span>"
         "  </div>"
         "  <div class=\"yt-desc\">Source: <a href=\"" + escapeHtml(watchCanonical) + "\">" + escapeHtml(watchCanonical) + "</a></div>"
-        "</div></body></html>";
+        + relHtml + "</div></body></html>";
 }
 
 static std::string extractMetaContent(const std::string& html, const std::string& propName) {
@@ -2334,7 +2595,11 @@ public:
         if (ph) placeholder = ph;
         else {
             const char* ti = get_attr("title");
-            if (ti && tagName_ == "input") placeholder = ti;
+            std::string it = toLowerASCII(get_attr("type", "text"));
+            if (ti && tagName_ == "input" &&
+                (it == "text" || it == "search" || it == "email" || it == "url" || it == "tel" || it == "password" || it == "number")) {
+                placeholder = ti;
+            }
         }
         const char* val = get_attr("value");
         if (val) { value = val; defaultValue = val; }
@@ -2460,9 +2725,19 @@ public:
         return false;
     }
 
+    bool hasBgImage() {
+        const auto* bg = get_background(true);
+        if (!bg) return false;
+        for (const auto& im : bg->m_image) {
+            if (!im.is_empty()) return true;
+        }
+        return false;
+    }
+
     std::string effectiveButtonLabel() {
         if (tagName_ == "button" && hasRichElementChildren()) return {};
         if (!value.empty()) return value;
+        if (hasBgImage()) return {};
         const char* alt = get_attr("alt");
         if (alt && *alt) return alt;
         if (tagName_ == "button") {
@@ -2590,7 +2865,7 @@ public:
 
     void draw_background(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y, const litehtml::position* clip,
                          const litehtml::clipping* clip_chain, const std::shared_ptr<litehtml::render_item>& ri) override {
-        if (nativeCssButton) {
+        if (nativeCssButton || hasBgImage()) {
             litehtml::html_tag::draw_background(hdc, x, y, clip, clip_chain, ri);
         }
     }
@@ -6928,7 +7203,7 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
     } else {
         st.text = value;
     }
-    st.placeholder = placeholder;
+    st.placeholder = isTextEditable() ? placeholder : std::string();
     st.cursorPos = cursor;
     st.selStart = selStart;
     st.selEnd = selEnd;
@@ -6956,7 +7231,8 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
     bool styledPage = (owner_->baseUrl.rfind("http://", 0) == 0 || owner_->baseUrl.rfind("https://", 0) == 0);
     bool darkControls = qd.colorMode() && (cssPrefersDark() || owner_->colorSchemeDark);
     // Keep Classic Mac OS chrome on about: pages & plain unstyled test forms; use modern CSS styling on live styled web controls!
-    if (styledPage && (radPx > 0 || borderNone || (bg && bg->m_color.alpha != 0) ||
+    bool bgHasImg = hasBgImage();
+    if (styledPage && (radPx > 0 || borderNone || bgHasImg || (bg && bg->m_color.alpha != 0) ||
                        c.get_color() != litehtml::web_color::black ||
                        get_attr("class") != nullptr || get_attr("style") != nullptr)) {
         st.hasAuthorStyle = true;
@@ -6964,10 +7240,18 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
         st.hasBorder = !borderNone;
         st.borderWidth = borderNone ? 0 : std::max(1, static_cast<int>(std::lround(bdr.top.width.val())));
         st.borderColor = {bdr.top.color.red, bdr.top.color.green, bdr.top.color.blue};
-        if (bg) {
+        if (bgHasImg) {
+            // Let html_tag::draw_background()'s CSS background-image icon show through!
+            st.hasBgColor = true;
+            st.bgAlpha = 0;
+        } else if (bg) {
             st.hasBgColor = true;
             st.bgColor = {bg->m_color.red, bg->m_color.green, bg->m_color.blue};
             st.bgAlpha = bg->m_color.alpha;
+        } else if (borderNone) {
+            // Explicit `background: none; border: none;` (e.g. DuckDuckGo search__input) stays transparent!
+            st.hasBgColor = true;
+            st.bgAlpha = 0;
         }
         st.hasTextColor = true;
         st.textColor = {c.get_color().red, c.get_color().green, c.get_color().blue};
@@ -6996,6 +7280,9 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
     lastHasAuthorStyle = st.hasAuthorStyle;
     lastFontSizePx = st.fontSizePx;
 
+    if (bgHasImg) {
+        litehtml::html_tag::draw_background(hdc, x, y, clip, clip_chain, ri);
+    }
     if (owner_->widgets) {
         owner_->widgets->drawControl(qd, st);
     } else {

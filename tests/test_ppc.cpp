@@ -2,6 +2,7 @@
 #include "pef_loader.h"
 #include "ppc_toolbox.h"
 #include "ppc_demo_apps.h"
+#include "sdl_app.h"
 #include "../apps/ppc_sdk/classicmac_ppc_sdk.h"
 #include "../apps/ppc_sdk/qd_demo_ppc.cpp"
 #include "web_engine.h"
@@ -10394,6 +10395,75 @@ TEST(PPCToolboxTest, PPCDemoExitRestoresFullSystemClutAfterMutation) {
         EXPECT_EQ(mem.clutRGBA()[static_cast<size_t>(i)], origClut[static_cast<size_t>(i)]) << "idx=" << i;
     }
 #endif
+}
+
+TEST(PPCToolboxTest, SingleAppModePPCLaunchAndOnExitCallback) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(1024, 684, 1);
+    PPCToolbox tb(mem, cpu, qd);
+    bool exitFired = false;
+    tb.onExitToShell = [&]() { exitFired = true; };
+    std::string err;
+#ifdef CLASSICMAC_WITH_PPC_DEMOS
+    ASSERT_TRUE(tb.launchDemo("snake-ppc", err)) << err;
+    for (int i = 0; i < 4; ++i) tb.tickFrame(5000000u);
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_EQ(qd.state().origin.h, 216);
+    EXPECT_EQ(qd.state().origin.v, 134);
+    // Quit via 'q' (triggers ExitToShell -> clean restoration + onExitToShell callback)
+    tb.postKeyDown('q', 0x0C, 0);
+    for (int i = 0; i < 4; ++i) tb.tickFrame(5000000u);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_TRUE(exitFired);
+    EXPECT_FALSE(mem.indexedColorMode());
+    EXPECT_EQ(mem.screenWidth(), 1024u);
+    EXPECT_EQ(mem.screenHeight(), 684u);
+    EXPECT_EQ(qd.state().origin.h, 0);
+    EXPECT_EQ(qd.state().origin.v, 0);
+#endif
+}
+
+TEST(PPCToolboxTest, RawPEFDropLaunchAndEmptyRsrc) {
+    std::vector<uint8_t> dataFork;
+    ResourceFork rsrc;
+    ASSERT_TRUE(buildBouncePPCApp(dataFork, rsrc));
+    ASSERT_TRUE(PEFLoader::isPEF(dataFork.data(), dataFork.size()));
+
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ResourceFork emptyRsrc;
+    ASSERT_TRUE(tb.launchPEF("DroppedPEF", dataFork, emptyRsrc, err)) << err;
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_EQ(tb.currentAppName(), "DroppedPEF");
+    for (int i = 0; i < 3; ++i) tb.tickFrame(5000000u);
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+    tb.stopApplication();
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(PPCToolboxTest, DropFileClassificationImagesAppsShadersAndDirs) {
+    EXPECT_EQ(classifyDropAction("/tmp/photos", true), DropAction::MountDirectory);
+    EXPECT_EQ(classifyDropAction("/tmp/retro.frag", false), DropAction::LoadShader);
+    EXPECT_EQ(classifyDropAction("/tmp/crt.GLSL", false), DropAction::LoadShader);
+    EXPECT_EQ(classifyDropAction("/tmp/scan.fs", false), DropAction::LoadShader);
+    EXPECT_EQ(classifyDropAction("/tmp/Classic.PNG", false), DropAction::SetWallpaper);
+    EXPECT_EQ(classifyDropAction("/tmp/Sunset.jpg", false), DropAction::SetWallpaper);
+    EXPECT_EQ(classifyDropAction("/tmp/Swirl.JPEG", false), DropAction::SetWallpaper);
+    EXPECT_EQ(classifyDropAction("/tmp/Tile.bmp", false), DropAction::SetWallpaper);
+    EXPECT_EQ(classifyDropAction("/tmp/Game.sit", false), DropAction::LaunchMacFile);
+    EXPECT_EQ(classifyDropAction("/tmp/App.dsk", false), DropAction::LaunchMacFile);
+    EXPECT_EQ(classifyDropAction("/tmp/Tool.pef", false), DropAction::LaunchMacFile);
+    EXPECT_EQ(classifyDropAction("/tmp/hello_ppc.elf", false), DropAction::LaunchMacFile);
+    EXPECT_EQ(classifyDropAction("/tmp/rawbinary", false), DropAction::LaunchMacFile);
 }
 
 } // namespace

@@ -7130,3 +7130,77 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint32) {
     web.navigate("https://smoke32.classic.example/#dest", true);
     EXPECT_GT(web.scrollY(), 0);
 }
+
+TEST_F(BrowserRenderingFixture, TransparentInputBackgroundDoesNotOccludeParent) {
+    mac::WebEngine web(qd);
+    // DuckDuckGo HTML pattern: `background: none; border: none;` on <input type="text">
+    // must remain transparent so parent surface color shows right through (no opaque white wash!).
+    web.loadHtml("https://ddg.classic.example/",
+        "<!DOCTYPE html><html><body style='margin:0;padding:12px;background:#ffffff;'>"
+        "<div style='width:240px;height:40px;background:#e0f2fe;padding:4px;'>"
+        "<input type='text' style='display:block;width:100%;height:32px;background:none;border:none;padding:0;' />"
+        "</div></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 30, 20, 180, 38, 0xe0, 0xf2, 0xfe, 12));
+    EXPECT_FALSE(hasRGBNear(qd, 30, 20, 180, 38, 0xff, 0xff, 0xff, 5));
+}
+
+TEST_F(BrowserRenderingFixture, SubmitButtonWithBackgroundImageSuppressesAltFallbackText) {
+    mac::WebEngine web(qd);
+    // DuckDuckGo HTML icon submit button: value="" title="Search" alt="Search" with CSS background-image
+    // must paint the background-image and suppress stamping "Search" text across the icon.
+    // Base64 of: <svg xmlns='http://www.w3.org/2000/svg' width='24' height='24'><rect width='24' height='24' fill='#2563eb'/></svg>
+    const std::string dataSvg = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHdpZHRoPScyNCcgaGVpZ2h0PScyNCc+PHJlY3Qgd2lkdGg9JzI0JyBoZWlnaHQ9JzI0JyBmaWxsPScjMjU2M2ViJy8+PC9zdmc+";
+    web.loadHtml("https://ddg.classic.example/btn",
+        "<!DOCTYPE html><html><body style='margin:0;padding:12px;background:#ffffff;'>"
+        "<input type='submit' value='' title='Search' alt='Search' "
+        "style=\"width:44px;height:36px;border:none;background-color:transparent;background-image:url('" + dataSvg + "');background-repeat:no-repeat;background-position:center;\"/>"
+        "</body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 16, 16, 52, 44, 0x25, 0x63, 0xeb, 20));
+    // Must not stamp dark "Search" fallback text across the blue icon box
+    EXPECT_FALSE(hasRGBNear(qd, 16, 16, 52, 44, 0x3c, 0x40, 0x43, 18));
+}
+
+TEST_F(BrowserRenderingFixture, YouTubeInitialDataSearchAndHomeRendering) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://www.youtube.ca/results?search_query=macintosh",
+        "<!DOCTYPE html><html><body><script>"
+        "var ytInitialData = {\"contents\":{\"videoRenderer\":{\"videoId\":\"dQw4w9WgXcQ\","
+        "\"title\":{\"runs\":[{\"text\":\"Classic Macintosh 128K Tour\"}]},"
+        "\"ownerText\":{\"runs\":[{\"text\":\"RetroMacChannel\"}]},"
+        "\"shortViewCountText\":{\"simpleText\":\"12K\"},"
+        "\"publishedTimeText\":{\"simpleText\":\"2 days ago\"},"
+        "\"lengthText\":{\"simpleText\":\"08:15\"}}}};</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_NE(web.pageTitle().find("macintosh"), std::string::npos);
+    EXPECT_NE(web.pageTitle().find("YouTube"), std::string::npos);
+    // Home fallback when ytInitialData has 0 videos renders topic chips & search form
+    mac::WebEngine web2(qd);
+    web2.loadHtml("https://www.youtube.ca/",
+        "<!DOCTYPE html><html><body><script>var ytInitialData = {};</script></body></html>", true);
+    web2.render(vp, false);
+    EXPECT_EQ(web2.pageTitle(), "YouTube - MacWeb");
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint33) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://smoke33.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        "[data-color-mode='dark'] { color-scheme: dark; }"
+        ".wrap { width:260px; height:40px; background:#fef3c7; border:1px solid #d97706; border-radius:4px; }"
+        ".inp { width:180px; height:32px; background:none; border:none; }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<div class='wrap'><input class='inp' type='text'/></div>"
+        "<table><tr><td><div style='width:120px;height:16px;background:#10b981;'>A</div></td></tr>"
+        "<tr class='spacer' style='height:12px'></tr>"
+        "<tr><td><div id='dest' style='width:120px;height:16px;background:#3b82f6;'>B</div></td></tr></table>"
+        "<script>"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 20, 14, 160, 34, 0xfe, 0xf3, 0xc7, 14));
+    EXPECT_FALSE(hasRGBNear(qd, 20, 14, 160, 34, 30, 34, 42, 12));
+    EXPECT_GE(web.findFragmentY("dest"), 60);
+}

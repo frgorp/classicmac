@@ -195,6 +195,7 @@ struct LaunchOptions {
     int displayHeight = 0;        // >0 from --res WxH
     bool autoFitResolution = true; // --auto-res (default unlocked desktop resize)
     bool immersiveMode = false;     // --immersive
+    bool singleAppMode = false;     // --single-app / --app
     std::string customShaderFile;
     std::string openFile;
     std::string sharedDir;
@@ -218,6 +219,27 @@ struct LaunchOptions {
     bool cliSetAutoFitRes = false;
     bool cliSetImmersive = false;
 };
+
+// Universal SDL_DROPFILE classification (pure C++ helper, testable without SDL2)
+enum class DropAction {
+    MountDirectory,
+    LoadShader,
+    SetWallpaper,
+    LaunchMacFile
+};
+
+inline DropAction classifyDropAction(const std::string& path, bool isDirectory) {
+    if (isDirectory) return DropAction::MountDirectory;
+    size_t dot = path.find_last_of('.');
+    if (dot == std::string::npos) return DropAction::LaunchMacFile;
+    std::string ext = path.substr(dot);
+    for (char& ch : ext) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (ext == ".frag" || ext == ".glsl" || ext == ".fs") return DropAction::LoadShader;
+    if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp") return DropAction::SetWallpaper;
+    return DropAction::LaunchMacFile;
+}
 
 // Debounces transient 1-2 frame HideCursor/ShowCursor blips (e.g. DinoPark Tycoon CopyBits blits)
 // while honoring immediate hides during boot and sustained hides (Shufflepuck Cafe, Wolfenstein 3D).
@@ -329,6 +351,8 @@ private:
     bool bezel_ = true;
     bool autoFitResolution_ = true;
     bool immersiveMode_ = false;
+    bool singleAppMode_ = false;
+    bool showHostChrome_ = true;
     bool hasPreImmState_ = false;
     int preImmWinX_ = 0;
     int preImmWinY_ = 0;

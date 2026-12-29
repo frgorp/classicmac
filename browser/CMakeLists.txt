@@ -174,7 +174,10 @@ endif()
 if(MACWEB_REAL_MACOS)
     # Retro68 PowerPC Classic Mac OS application (.bin / .dsk via add_application when available)
     if(COMMAND add_application)
-        add_application(macweb "${CMAKE_CURRENT_SOURCE_DIR}/src/ppc_macos_main.cpp")
+        add_application(macweb
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/ppc_macos_main.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/macweb.r"
+        )
     else()
         add_executable(macweb "${CMAKE_CURRENT_SOURCE_DIR}/src/ppc_macos_main.cpp")
     endif()

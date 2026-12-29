@@ -1501,15 +1501,70 @@ int main() {
         SetPort(win);
         Rect full = win->portRect;
         EraseRect(&full);
+
+        // Sculpted 1996 Navigator-style platinum bevel toolbar backdrop (16-bit Mac OS RGBColor 0..65535!)
+        auto macRgb = [](unsigned r, unsigned g, unsigned b) -> ::RGBColor {
+            ::RGBColor c{static_cast<unsigned short>(r * 257u),
+                         static_cast<unsigned short>(g * 257u),
+                         static_cast<unsigned short>(b * 257u)};
+            return c;
+        };
+        Rect tbRect = {0, 0, tabBarTop, winW};
+        ::RGBColor plat = macRgb(208, 208, 208);
+        ::RGBColor hi   = macRgb(248, 248, 250);
+        ::RGBColor lo   = macRgb(112, 112, 120);
+        ::RGBColor black = macRgb(0, 0, 0);
+        RGBForeColor(&plat);
+        PaintRect(&tbRect);
+        RGBForeColor(&hi);
+        MoveTo(0, 0); LineTo(winW, 0);
+        MoveTo(0, 29); LineTo(winW, 29);
+        RGBForeColor(&lo);
+        MoveTo(0, 28); LineTo(winW, 28);
+        MoveTo(0, static_cast<short>(tabBarTop - 1)); LineTo(winW, static_cast<short>(tabBarTop - 1));
+        RGBForeColor(&black);
+
         DrawControls(win);
 
-        // URL label + native TextEdit box
-        MoveTo(8, 45);
+        // Top-right 36x36 starry midnight-navy Throbber box
+        if (winW >= 440) {
+            Rect thR = {4, static_cast<short>(winW - 44), 40, static_cast<short>(winW - 8)};
+            ::RGBColor navy = macRgb(10, 20, 56);
+            RGBForeColor(&navy);
+            PaintRect(&thR);
+            RGBForeColor(&lo);
+            MoveTo(thR.left, thR.bottom); LineTo(thR.left, thR.top); LineTo(thR.right, thR.top);
+            RGBForeColor(&hi);
+            MoveTo(thR.right, thR.top); LineTo(thR.right, thR.bottom); LineTo(thR.left, thR.bottom);
+            ::RGBColor star = macRgb(255, 248, 196);
+            ::RGBColor cyan = macRgb(112, 210, 255);
+            RGBForeColor(&star);
+            MoveTo(static_cast<short>(thR.left + 7), static_cast<short>(thR.top + 8)); LineTo(static_cast<short>(thR.left + 7), static_cast<short>(thR.top + 8));
+            MoveTo(static_cast<short>(thR.left + 26), static_cast<short>(thR.top + 10)); LineTo(static_cast<short>(thR.left + 26), static_cast<short>(thR.top + 10));
+            MoveTo(static_cast<short>(thR.left + 12), static_cast<short>(thR.top + 27)); LineTo(static_cast<short>(thR.left + 12), static_cast<short>(thR.top + 27));
+            int cx = (thR.left + thR.right) / 2;
+            int cy = (thR.top + thR.bottom) / 2;
+            int sw = web.isLoading() ? ((loadAnimPhase % 5) - 2) : 0;
+            RGBForeColor(&cyan);
+            MoveTo(static_cast<short>(cx - 6 + sw), static_cast<short>(cy)); LineTo(static_cast<short>(cx + 6 + sw), static_cast<short>(cy));
+            MoveTo(static_cast<short>(cx), static_cast<short>(cy - 6)); LineTo(static_cast<short>(cx), static_cast<short>(cy + 6));
+            RGBForeColor(&black);
+        }
+
+        // Location: label + sunken 3D white TextEdit box
+        MoveTo(6, 45);
         Str255 lbl;
-        copyStrToPStr("URL:", lbl);
+        copyStrToPStr("Loc:", lbl);
         DrawString(lbl);
         Rect urlFrame = {31, 39, 51, static_cast<short>(winW - 61)};
-        FrameRect(&urlFrame);
+        ::RGBColor white = macRgb(255, 255, 255);
+        RGBForeColor(&white);
+        PaintRect(&urlFrame);
+        RGBForeColor(&lo);
+        MoveTo(urlFrame.left, urlFrame.bottom); LineTo(urlFrame.left, urlFrame.top); LineTo(urlFrame.right, urlFrame.top);
+        RGBForeColor(&hi);
+        MoveTo(urlFrame.right, urlFrame.top); LineTo(urlFrame.right, urlFrame.bottom); LineTo(urlFrame.left, urlFrame.bottom);
+        RGBForeColor(&black);
         TEUpdate(&rUrl, teUrl);
 
         // Authentic Classic Mac OS 7.5.5 folder-tab strip above the viewport!
@@ -1600,12 +1655,33 @@ int main() {
         web.render(vp, true);
         if (pageGw) blitBufferToWindow(win, pageGw, emuQd, pageDst, vp.width(), vp.height());
 
-        // Bottom status bar with hover preview / UA / zoom / loading progress bar + real GrowIcon!
+        // Bottom status bar with Security Key + hover preview / UA / zoom / loading progress bar + real GrowIcon!
         if (showStatusBar) {
             Rect stRect = {static_cast<short>(winH - statusH), 0, winH, static_cast<short>(winW - 16)};
+            ::RGBColor platS  = macRgb(208, 208, 208);
+            ::RGBColor blackS = macRgb(0, 0, 0);
+            RGBForeColor(&platS);
+            PaintRect(&stRect);
+            RGBForeColor(&blackS);
             MoveTo(0, stRect.top);
             LineTo(winW, stRect.top);
-            MoveTo(6, static_cast<short>(winH - 4));
+            // Security Key badge (intact gold key for https://, broken silver for http://)
+            bool isHttps = (web.currentUrl().rfind("https://", 0) == 0);
+            Rect keyBox = {static_cast<short>(winH - 14), 4, static_cast<short>(winH - 3), 20};
+            ::RGBColor badgeC = isHttps ? macRgb(24, 48, 108) : macRgb(116, 116, 124);
+            ::RGBColor keyC   = isHttps ? macRgb(255, 214, 68) : macRgb(216, 216, 224);
+            RGBForeColor(&badgeC);
+            PaintRect(&keyBox);
+            RGBForeColor(&keyC);
+            MoveTo(8, static_cast<short>(winH - 9)); LineTo(11, static_cast<short>(winH - 9));
+            if (isHttps) {
+                MoveTo(11, static_cast<short>(winH - 8)); LineTo(17, static_cast<short>(winH - 8));
+            } else {
+                MoveTo(11, static_cast<short>(winH - 8)); LineTo(13, static_cast<short>(winH - 8));
+                MoveTo(15, static_cast<short>(winH - 8)); LineTo(17, static_cast<short>(winH - 8));
+            }
+            RGBForeColor(&blackS);
+            MoveTo(24, static_cast<short>(winH - 4));
             bool loadingNow = web.isLoading();
             int zoomPct = static_cast<int>(std::lround(zoomLevel * 100.0f));
             std::string zoomTag = (zoomPct != 100) ? (" | " + std::to_string(zoomPct) + "%") : "";

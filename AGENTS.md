@@ -52,8 +52,8 @@ classicmac/
 │   ├── script_editor/          # Standalone AppleScript Editor (+ resources/script_editor.r)
 │   ├── disk_first_aid/         # Standalone HFS/MFS Disk First Aid (+ resources/disk_first_aid.r)
 │   └── system_profiler/        # Standalone Apple System Profiler (+ resources/system_profiler.r)
-├── baremetal/                  # Experimental bare-metal x86_64 QEMU OS target with preemptive app sandboxing
-└── tests/                      # GoogleTest suite (646+ tests across CPU, ColorQD, PPC, Toolbox, OS 7.5.5, Browser)
+├── baremetal/                  # Portable bare-metal OS (platform-agnostic kernel/ + include/bm/hal.h + platform/<board>/ BSPs)
+└── tests/                      # GoogleTest suite (659+ tests across CPU, ColorQD, PPC, Toolbox, OS 7.5.5, Browser, Baremetal Sandbox)
 ```
 
 ---
@@ -92,6 +92,8 @@ make macweb-win64       # Standalone MacWeb Win64 (with embedded macweb.ico)
 make macweb-m68k-linux  # Motorola 68020 big-endian MacWeb cross-build
 make macweb-ppc-linux   # PowerPC 32-bit big-endian MacWeb cross-build
 make apps               # All 7 standalone apps in apps/ (Linux x64 & Win64)
+make baremetal          # Portable bare-metal OS ELF (PLATFORM=pc_x86_64 default)
+make baremetal-qemu     # Boot pc_x86_64 bare-metal OS live in QEMU
 make check-all          # Full multi-platform verification matrix
 # Lean build (zero built-in PPC demos):
 cmake -S . -B build-lean -DCLASSICMAC_WITH_PPC_DEMOS=OFF && cmake --build build-lean --target classicmac
@@ -115,5 +117,10 @@ cmake -S . -B build-lean -DCLASSICMAC_WITH_PPC_DEMOS=OFF && cmake --build build-
 - **Milestone 36 (Deep Split, Real-Site Fidelity, `wallpapers/` Pack & Retro68 `.r` Packaging)**:
   - Split `src/mac_desktop.cpp` (26.3k → 13.8k lines) into 4 TUs (`mac_desktop.cpp`, `desktop_wallpapers.cpp`, `desktop_control_panels.cpp`, `desktop_accessories.cpp`) and `browser/src/web_engine.cpp` (41.6k → 30.8k lines) into 4 TUs (`web_engine.cpp`, `web_css_preprocess.cpp`, `web_svg_math.cpp`, `web_crypto.cpp`).
   - Added `-DCLASSICMAC_WITH_PPC_DEMOS=ON|OFF` lean build option, 6 high-res clean-room wallpapers in `wallpapers/` with CMake post-build copy & scrollable picker auto-discovery, 7th standalone app `apps/system_profiler/`, Retro68 `.r` Rez files across `browser/` and all 7 `apps/`, real `_GetMenuBar`/`_SetMenuBar`/`_GetNewMBar` snapshots from the 5-app MR trap audit, and live Chromium-fidelity fixes on GitHub (strict `color-scheme: dark` scoping), Hacker News (empty `<tr style="height:...">` spacers), and Macintosh Repository (percent-encoding URL spaces).
-- **Upcoming — Milestone 37 (Bare-Metal x86_64 QEMU OS + Preemptive App Isolation, `--single-app` & Drag-and-Drop Launch)**:
-  - Adding `baremetal/` Multiboot1 x86_64 kernel running ClassicMac directly in QEMU with Bochs VBE framebuffer, PS/2 input, PIT/IRQ0 preemptive watchdog & x86_64 IDT exception recovery (`AppSandbox` freeze/crash isolation without complex IPC), plus `--single-app` app-only mode and universal drag-and-drop app launching.
+- **Milestone 37 (Portable Bare-Metal OS + HAL/BSPs, `--single-app` & Drag-and-Drop Launch, Navigator 3.0 Pixel-Art Chrome & Native `youtube.ca`)**:
+  - **Portable Bare-Metal OS (`baremetal/`)**: Structured strictly as a platform-agnostic Kernel + HAL (`baremetal/include/bm/{hal,sandbox,kruntime}.h`, `baremetal/kernel/{kmain,sandbox,kruntime,klibcxx}.cpp`) + Board Support Packages (`baremetal/platform/<board>/`, live: `pc_x86_64`, compilable porting blueprints: `rpi_aarch64`, `uefi_mac_x86_64`, plus PowerPC Open Firmware guide). Links real `src/{memory,m68k,ppc,quickdraw,color_qd,fonts}.cpp` (`-DMACWEB_REAL_MACOS=1` on `fonts.cpp`). **Invariant**: Keep ZERO arch/board-specific headers, port I/O, or inline asm in `baremetal/kernel/` or `baremetal/include/`; use `PLATFORM=<board>` in `baremetal/Makefile` (with `.DEFAULT_GOAL := all` before `include $(PLAT_DIR)/platform.mk`). Note `M68kCPU::reset()` leaves `halted = true`, and `QuickDraw::colorFramebuffer()` is packed 3-byte RGB (`w * h * 3`).
+  - **`--single-app` Mode & Universal Drag-and-Drop**: Added `--single-app`/`--app` (hides ImGui menu/status bars & bezel, `Ctrl+Shift+M` toggles host chrome, sets title `<appName> - ClassicMac`, exits cleanly via `onSingleAppExit`) and pure-C++ `classifyDropAction()` in `src/sdl_app.h` routing dropped `.sit`/`.dsk`/`.img`/`.hfv`/`.bin`/PEF/ELF32 PPC to `MacDesktop::mountExternalFile()` auto-launch (with primary-`APPL` ranking and `switchingApp_` guard), images to live wallpaper, `.frag`/`.glsl` to shaders, and folders to host volume mounts. Note standalone builds of `src/mac_desktop.cpp` must pass `-DCLASSICMAC_WITH_PPC_DEMOS=1` for built-in PPC demos.
+  - **1996 Netscape Navigator 3.0 Chrome, Native `youtube.ca` & DuckDuckGo Fix**:
+    - Rethemed standalone `MacWeb` (`browser/src/macweb_main.cpp`, `TOOLBAR_H=90`), embedded `MacWeb 7.5` (`src/mac_desktop.cpp`, `Location:` `textStartX=70`), and Real-Mac (`browser/src/ppc_macos_main.cpp`, using 16-bit `macRgb()` = `r * 257u`) with sculpted 3D platinum bevel toolbars, 8 clean-room 16×16 colorful pixel-art icon+label buttons (`Back`, `Forward`, `Home`, `Reload`, `Images`, `Bookmarks`/`Print`, `Find`, `Stop`), 36×36 starry midnight-navy throbber badge, slim Directory bar, and recessed bottom status bar with golden HTTPS / broken HTTP Security Key. Wired `browser/resources/macweb.r` into `browser/CMakeLists.txt` for Retro68.
+    - Added native `youtube.ca`/`youtube.com` `ytInitialData` progressive rendering in Mode 3 (`browser/src/web_engine.cpp`, zero anti-bot bypass) and fixed DuckDuckGo HTML search input/button (`FormControlElement::draw()` must explicitly invoke `litehtml::html_tag::draw_background(...)` when `hasBgImage()` is true because `is_replaced()` skips `html_tag::draw()`; keep `placeholder` fallback to `title` restricted to `isTextEditable()`).
+    - Persistent offline cross-build caches live under `$HOME/.cache/classicmac_builds/` so server restarts never discard preconfigured toolchains.

@@ -25,7 +25,8 @@ static void printUsage(const char* prog) {
         "  --no-bezel                   Disable classic Platinum Mac bezel\n"
         "  --scanlines                  Enable subtle CRT scanlines\n"
         "  --mute                       Start with audio muted\n"
-        "  --open <file>                Mount/launch a .sit, .hqx, .bin, HFS/MFS .dsk/.img, or .rsrc\n"
+        "  --open <file>                Mount/launch a .sit, .hqx, .bin, HFS/MFS .dsk/.img, .rsrc, PEF, or ELF32\n"
+        "  --single-app, --app          Launch directly into app without Finder/bezel chrome; exit on quit\n"
         "  --arch <auto|ppc|68k>        Architecture preference for Fat/PowerPC apps (default: auto)\n"
         "  --shared-dir <folder>        Mount a host directory as a persistent Classic Mac volume\n"
         "  --config <classicmac.ini>    Load/save emulator settings from a custom INI file\n"
@@ -89,6 +90,10 @@ int main(int argc, char** argv) {
             opts.muteAudio = true; opts.cliSetMuteAudio = true;
         } else if (arg == "--scale" && i + 1 < argc) {
             opts.scale = std::atoi(argv[++i]); opts.cliSetScale = true;
+        } else if (arg == "--single-app" || arg == "--app") {
+            opts.singleAppMode = true;
+            opts.fastBoot = true; opts.cliSetFastBoot = true;
+            opts.bezel = false; opts.cliSetBezel = true;
         } else if (arg == "--open" && i + 1 < argc) {
             opts.openFile = argv[++i];
         } else if ((arg == "--arch" && i + 1 < argc) || arg.rfind("--arch=", 0) == 0) {
@@ -113,6 +118,7 @@ int main(int argc, char** argv) {
             opts.headlessFrames = std::atoi(argv[++i]);
         } else if (!arg.empty() && arg[0] != '-') {
             opts.openFile = arg;
+            opts.fastBoot = true; opts.cliSetFastBoot = true;
         }
     }
 

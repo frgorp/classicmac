@@ -187,7 +187,7 @@ TEST_F(DesktopOS755Fixture, WebBrowserGrowBoxLiveReflowMinSizeAndScrollClamp) {
     EXPECT_GT(wb->rect.height(), 500);
     int wideContentH = tb.webEngine().contentHeight();
     EXPECT_LT(wideContentH, narrowContentH);
-    int pageH = std::max(40, (wb->rect.height() - 16 - 16) - 63);
+    int pageH = std::max(40, (wb->rect.height() - 16 - 21) - 110);
     int expectedMaxScroll = std::max(0, wideContentH - pageH);
     EXPECT_LE(tb.webEngine().scrollY(), expectedMaxScroll);
     EXPECT_LT(tb.webEngine().scrollY(), scrolledNarrowY);
@@ -1395,8 +1395,8 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebReloadButtonAndKeyboardShortcuts) {
     tb.webEngine().scrollBy(40);
     desktop.render();
 
-    desktop.onMouseDown(wb->rect.left + 60, wb->rect.top + 11, false, false, false);
-    desktop.onMouseUp(wb->rect.left + 60, wb->rect.top + 11);
+    desktop.onMouseDown(wb->rect.left + 178, wb->rect.top + 20, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 178, wb->rect.top + 20);
     EXPECT_EQ(tb.webEngine().currentUrl(), "about:jstest");
     EXPECT_NE(desktop.statusText().find("Reloading"), std::string::npos);
 
@@ -1644,15 +1644,15 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebFindInPageCmdFCmdGAndFindBarButtons) {
     desktop.onKeyDown('g', 0, true, true);
     EXPECT_EQ(tb.webEngine().findCurrentIndex(), 1);
 
-    // Click '>' Next and '<' Prev buttons on the inline Find bar (y = 53)
+    // Click '>' Next and '<' Prev buttons on the inline Find bar (y = 99)
     wb = desktop.activeWindow();
     int vw = wb->rect.width() - 16;
-    desktop.onMouseDown(wb->rect.left + vw - 40, wb->rect.top + 53, false, false, false);
-    desktop.onMouseUp(wb->rect.left + vw - 40, wb->rect.top + 53);
+    desktop.onMouseDown(wb->rect.left + vw - 40, wb->rect.top + 99, false, false, false);
+    desktop.onMouseUp(wb->rect.left + vw - 40, wb->rect.top + 99);
     EXPECT_EQ(tb.webEngine().findCurrentIndex(), 2);
 
-    desktop.onMouseDown(wb->rect.left + vw - 62, wb->rect.top + 53, false, false, false);
-    desktop.onMouseUp(wb->rect.left + vw - 62, wb->rect.top + 53);
+    desktop.onMouseDown(wb->rect.left + vw - 62, wb->rect.top + 99, false, false, false);
+    desktop.onMouseUp(wb->rect.left + vw - 62, wb->rect.top + 99);
     EXPECT_EQ(tb.webEngine().findCurrentIndex(), 1);
 
     // Press Esc -> closes Find bar & clears matches!
@@ -1923,8 +1923,8 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebUrlAndFindBarRangeHighlightDragShiftCo
     const uint8_t* cfb = qd.colorFramebuffer();
     int sw = qd.screenWidth();
     int blueHighlightPixels = 0;
-    for (int y = wb->rect.top + 24; y < wb->rect.top + 36; ++y) {
-        for (int x = wb->rect.left + 6; x < wb->rect.right - 54; ++x) {
+    for (int y = wb->rect.top + 48; y < wb->rect.top + 63; ++y) {
+        for (int x = wb->rect.left + 68; x < wb->rect.right - 54; ++x) {
             size_t off = static_cast<size_t>((y * sw + x) * 3);
             if (cfb[off] == 176 && cfb[off + 1] == 210 && cfb[off + 2] == 255) {
                 blueHighlightPixels++;
@@ -1942,20 +1942,20 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebUrlAndFindBarRangeHighlightDragShiftCo
     for (char c : std::string("os755")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
     EXPECT_EQ(desktop.webUrlText(), "https://example.org/os755");
 
-    // 3. Click-drag inside URL bar highlights a partial substring!
-    int urlY = wb->rect.top + 30;
-    desktop.onMouseDown(wb->rect.left + 8, urlY, false, false, false);
-    desktop.onMouseMove(wb->rect.left + 38, urlY, true);
-    desktop.onMouseUp(wb->rect.left + 38, urlY);
+    // 3. Click-drag inside URL bar (text starts at x=70 after "Location:" label & page badge) highlights a partial substring!
+    int urlY = wb->rect.top + 56;
+    desktop.onMouseDown(wb->rect.left + 70, urlY, false, false, false);
+    desktop.onMouseMove(wb->rect.left + 100, urlY, true);
+    desktop.onMouseUp(wb->rect.left + 100, urlY);
     EXPECT_FALSE(desktop.selectedWebUrlText().empty());
     EXPECT_EQ(desktop.selectedWebUrlText().rfind("http", 0), 0u);
 
     // 4. Double-click selects word ("https"), triple-click selects entire URL!
-    desktop.onMouseDown(wb->rect.left + 16, urlY, false, false, true);
-    desktop.onMouseUp(wb->rect.left + 16, urlY);
+    desktop.onMouseDown(wb->rect.left + 78, urlY, false, false, true);
+    desktop.onMouseUp(wb->rect.left + 78, urlY);
     EXPECT_EQ(desktop.selectedWebUrlText(), "https");
-    desktop.onMouseDown(wb->rect.left + 16, urlY, false, false, false);
-    desktop.onMouseUp(wb->rect.left + 16, urlY);
+    desktop.onMouseDown(wb->rect.left + 78, urlY, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 78, urlY);
     EXPECT_TRUE(desktop.isWebUrlAllSelected());
 
     // 5. Inline Find bar Shift+Arrows, Cmd+C, Cmd+X, Cmd+V replacement!
@@ -2844,20 +2844,20 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebTabbedBrowsingCmdTCmdWClickAndPerTabSt
     ASSERT_EQ(tb.webEngine().scrollY(), 64);
     desktop.render();
 
-    // 2. Click [+] on Folder-Tab Strip (y = 52, right after 2 tabs) -> opens Tab 3!
+    // 2. Click [+] on Folder-Tab Strip (y = 99, right after 2 tabs) -> opens Tab 3!
     int vw = wb->rect.width() - 16;
     int tabW2 = std::clamp(std::max(60, vw - 30) / 2, 68, 152);
     int plusX = std::min(vw - 22, 4 + 2 * tabW2 + 2) + 8;
-    desktop.onMouseDown(wb->rect.left + plusX, wb->rect.top + 52, false, false, false);
-    desktop.onMouseUp(wb->rect.left + plusX, wb->rect.top + 52);
+    desktop.onMouseDown(wb->rect.left + plusX, wb->rect.top + 99, false, false, false);
+    desktop.onMouseUp(wb->rect.left + plusX, wb->rect.top + 99);
     EXPECT_EQ(desktop.webTabCount(), 3);
     EXPECT_EQ(desktop.activeWebTabIndex(), 2);
 
     // 3. Click Tab 2 on the tab strip -> restores about:jstest URL and saved scrollY!
     int tabW3 = std::clamp(std::max(60, vw - 30) / 3, 68, 152);
     int tab1ClickX = 4 + tabW3 + 20;
-    desktop.onMouseDown(wb->rect.left + tab1ClickX, wb->rect.top + 52, false, false, false);
-    desktop.onMouseUp(wb->rect.left + tab1ClickX, wb->rect.top + 52);
+    desktop.onMouseDown(wb->rect.left + tab1ClickX, wb->rect.top + 99, false, false, false);
+    desktop.onMouseUp(wb->rect.left + tab1ClickX, wb->rect.top + 99);
     EXPECT_EQ(desktop.activeWebTabIndex(), 1);
     EXPECT_EQ(tb.webEngine().currentUrl(), "about:jstest");
     EXPECT_EQ(tb.webEngine().scrollY(), 64);
@@ -3048,9 +3048,9 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebReaderModeBookmarksDropdownAndConfigPe
     tb.webEngine().loadHtml("https://classic.test/dispatch", articleHtml);
     desktop.render();
 
-    // 2. Click toolbar [Reader] button (lx=274, ly=11) -> enables Reader Mode!
-    desktop.onMouseDown(wb->rect.left + 274, wb->rect.top + 11, false, false, false);
-    desktop.onMouseUp(wb->rect.left + 274, wb->rect.top + 11);
+    // 2. Click toolbar [Reader] button (Row 3: lx=175, ly=78) -> enables Reader Mode!
+    desktop.onMouseDown(wb->rect.left + 175, wb->rect.top + 78, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 175, wb->rect.top + 78);
     EXPECT_TRUE(desktop.isWebReaderMode());
     EXPECT_TRUE(tb.webEngine().isReaderMode());
     EXPECT_NE(tb.webEngine().pageTitle().find("Reader:"), std::string::npos);
@@ -3067,13 +3067,13 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebReaderModeBookmarksDropdownAndConfigPe
     EXPECT_EQ(desktop.webBookmarks()[3].title, "Mac OS 7.5.5 Dispatch");
     EXPECT_EQ(desktop.webBookmarks()[3].url, "https://classic.test/dispatch");
 
-    // 4. Click [Bkmk] dropdown (lx=322, ly=11) -> opens popup, click "QuickJS Demo" -> navigates!
-    desktop.onMouseDown(wb->rect.left + 322, wb->rect.top + 11, false, false, false);
-    desktop.onMouseUp(wb->rect.left + 322, wb->rect.top + 11);
+    // 4. Click [Bookmarks] dropdown (Row 1: lx=283, ly=20) -> opens popup, click "QuickJS Demo" -> navigates!
+    desktop.onMouseDown(wb->rect.left + 283, wb->rect.top + 20, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 283, wb->rect.top + 20);
     EXPECT_TRUE(desktop.isWebBookmarksOpen());
 
-    int popX = wb->rect.left + 320;
-    int quickJsY = wb->rect.top + 20 + 2 + 16 + 9 + 1 * 16 + 8; // bookmark index 1 ("QuickJS Demo")
+    int popX = wb->rect.left + 280;
+    int quickJsY = wb->rect.top + 41 + 2 + 16 + 9 + 1 * 16 + 8; // bookmark index 1 ("QuickJS Demo")
     desktop.onMouseDown(popX, quickJsY, false, false, false);
     desktop.onMouseUp(popX, quickJsY);
     EXPECT_FALSE(desktop.isWebBookmarksOpen());
@@ -3310,13 +3310,13 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebViewSourcePageInfoTabsAndHistoryDropdo
     EXPECT_EQ(desktop.webHistory()[0].title, "History Article");
     EXPECT_EQ(desktop.webHistory()[1].url, "about:jstest");
 
-    // 2. Click [Hist] (lx=395, ly=11) -> dropdown opens; click row 1 -> revisits about:jstest
-    desktop.onMouseDown(wb->rect.left + 395, wb->rect.top + 11, false, false, false);
-    desktop.onMouseUp(wb->rect.left + 395, wb->rect.top + 11);
+    // 2. Click [History] (Row 3: lx=261, ly=78) -> dropdown opens; click row 1 -> revisits about:jstest
+    desktop.onMouseDown(wb->rect.left + 261, wb->rect.top + 78, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 261, wb->rect.top + 78);
     EXPECT_TRUE(desktop.isWebHistoryOpen());
     desktop.render();
-    int hx = wb->rect.left + 400;
-    int hy = wb->rect.top + 20 + 2 + 1 * 16 + 8;
+    int hx = wb->rect.left + 260;
+    int hy = wb->rect.top + 87 + 2 + 1 * 16 + 8;
     desktop.onMouseMove(hx, hy, false);
     desktop.onMouseDown(hx, hy, false, false, false);
     desktop.onMouseUp(hx, hy);
@@ -3364,10 +3364,10 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebViewSourcePageInfoTabsAndHistoryDropdo
     // 6. Hist dropdown -> "Clear History" (below the separator) empties History
     size_t n = std::min<size_t>(desktop.webHistory().size(), 12u);
     ASSERT_GT(n, 0u);
-    desktop.onMouseDown(wb->rect.left + 395, wb->rect.top + 11, false, false, false);
-    desktop.onMouseUp(wb->rect.left + 395, wb->rect.top + 11);
+    desktop.onMouseDown(wb->rect.left + 261, wb->rect.top + 78, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 261, wb->rect.top + 78);
     ASSERT_TRUE(desktop.isWebHistoryOpen());
-    int clearY = wb->rect.top + 20 + 2 + static_cast<int>(n) * 16 + 9 + 8;
+    int clearY = wb->rect.top + 87 + 2 + static_cast<int>(n) * 16 + 9 + 8;
     desktop.onMouseDown(hx, clearY, false, false, false);
     desktop.onMouseUp(hx, clearY);
     EXPECT_FALSE(desktop.isWebHistoryOpen());
@@ -3983,17 +3983,17 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebPrefersDarkModeToggleAndPersistence) {
     int px = wb->rect.left + 300, py = wb->rect.top + 300;
     EXPECT_GT(lum(px, py), 600); // Light page
 
-    // [Dark] toolbar button (lx=430, ly=11) -> prefers-color-scheme: dark
-    desktop.onMouseDown(wb->rect.left + 430, wb->rect.top + 11, false, false, false);
-    desktop.onMouseUp(wb->rect.left + 430, wb->rect.top + 11);
+    // [Dark] toolbar button (Row 3: lx=304, ly=78) -> prefers-color-scheme: dark
+    desktop.onMouseDown(wb->rect.left + 304, wb->rect.top + 78, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 304, wb->rect.top + 78);
     EXPECT_TRUE(desktop.isWebDarkMode());
     EXPECT_TRUE(tb.webEngine().prefersDarkMode());
     EXPECT_EQ(tb.webEngine().evalConsole("matchMedia('(prefers-color-scheme: dark)').matches"), "true");
     desktop.render();
     EXPECT_LT(lum(px, py), 150); // Dark page
 
-    desktop.onMouseDown(wb->rect.left + 430, wb->rect.top + 11, false, false, false);
-    desktop.onMouseUp(wb->rect.left + 430, wb->rect.top + 11);
+    desktop.onMouseDown(wb->rect.left + 304, wb->rect.top + 78, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 304, wb->rect.top + 78);
     EXPECT_FALSE(desktop.isWebDarkMode());
     EXPECT_EQ(tb.webEngine().evalConsole("matchMedia('(prefers-color-scheme: dark)').matches"), "false");
 
@@ -4795,9 +4795,9 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebToggleImagesCmdShiftI) {
     EXPECT_FALSE(tb.webEngine().loadImages());
     desktop.render();
 
-    // [Img] toolbar toggle (lx=463, ly=11) turns images back on
-    desktop.onMouseDown(wb->rect.left + 463, wb->rect.top + 11, false, false, false);
-    desktop.onMouseUp(wb->rect.left + 463, wb->rect.top + 11);
+    // [Images] toolbar toggle (Row 1: lx=228, ly=20) turns images back on
+    desktop.onMouseDown(wb->rect.left + 228, wb->rect.top + 20, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 228, wb->rect.top + 20);
     EXPECT_TRUE(desktop.isWebLoadImages());
     EXPECT_TRUE(tb.webEngine().loadImages());
 
@@ -4965,29 +4965,29 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebStorageInspectorAndExportBookmarksHtml
     int initTabs = desktop.webTabCount();
 
     int bmCount = static_cast<int>(desktop.webBookmarks().size());
-    int utilTop = wb->rect.top + 20 + 2 + 16 + 9 + bmCount * 16 + 9;
+    int utilTop = wb->rect.top + 41 + 2 + 16 + 9 + bmCount * 16 + 9;
 
-    // Open Bkmk dropdown (lx=322, ly=11)
-    desktop.onMouseDown(wb->rect.left + 322, wb->rect.top + 11, false, false, false);
-    desktop.onMouseUp(wb->rect.left + 322, wb->rect.top + 11);
+    // Open [Bookmarks] dropdown (Row 1: lx=283, ly=20)
+    desktop.onMouseDown(wb->rect.left + 283, wb->rect.top + 20, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 283, wb->rect.top + 20);
     EXPECT_TRUE(desktop.isWebBookmarksOpen());
 
     // Bottom utility row 0: Cookies & Storage
-    desktop.onMouseDown(wb->rect.left + 340, utilTop + 8, false, false, false);
-    desktop.onMouseUp(wb->rect.left + 340, utilTop + 8);
+    desktop.onMouseDown(wb->rect.left + 280, utilTop + 8, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 280, utilTop + 8);
     EXPECT_FALSE(desktop.isWebBookmarksOpen());
     EXPECT_EQ(desktop.webTabCount(), initTabs + 1);
     EXPECT_EQ(tb.webEngine().currentUrl(), "about:storage");
 
-    // Re-open Bkmk dropdown and click bottom utility row 1: Export Bookmarks HTML
+    // Re-open [Bookmarks] dropdown and click bottom utility row 1: Export Bookmarks HTML
     wb = findTopWin(desktop);
     ASSERT_NE(wb, nullptr);
-    desktop.onMouseDown(wb->rect.left + 322, wb->rect.top + 11, false, false, false);
-    desktop.onMouseUp(wb->rect.left + 322, wb->rect.top + 11);
+    desktop.onMouseDown(wb->rect.left + 283, wb->rect.top + 20, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 283, wb->rect.top + 20);
     EXPECT_TRUE(desktop.isWebBookmarksOpen());
 
-    desktop.onMouseDown(wb->rect.left + 340, utilTop + 24, false, false, false);
-    desktop.onMouseUp(wb->rect.left + 340, utilTop + 24);
+    desktop.onMouseDown(wb->rect.left + 280, utilTop + 24, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 280, utilTop + 24);
     EXPECT_FALSE(desktop.isWebBookmarksOpen());
 
     const std::string& exported = desktop.lastExportedBookmarksHtml();
@@ -5146,7 +5146,7 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebLiveCssCursorReflection) {
     desktop.render();
 
     int vpLeft = wb->rect.left;
-    int vpTop = wb->rect.top + 63; // toolbar (42) + tab bar (20) + border (1)
+    int vpTop = wb->rect.top + 110; // toolbar rows 1+2+3 (89) + tab bar (20) + border (1)
 
     auto hover = [&](int vy) {
         desktop.onMouseMove(vpLeft + 80, vpTop + vy, false);
@@ -7943,6 +7943,220 @@ TEST_F(DesktopOS755Fixture, WallpapersDirectoryAutoDiscoveryScrollAndLoad) {
     EXPECT_TRUE(desktop.isUsingWallpaper());
     EXPECT_EQ(desktop.wallpaper(), happyPath);
     desktop.render();
+}
+
+static std::vector<uint8_t> buildMinimal68kExitRF(size_t extraBytes = 0) {
+    ResourceFork rf;
+    std::vector<uint8_t> code0 = {
+        0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x3F, 0x3C, 0x00, 0x01, 0xA9, 0xF0
+    };
+    std::vector<uint8_t> code1 = {0x00, 0x00, 0x00, 0x01, 0xA9, 0xF4}; // _ExitToShell
+    code1.resize(code1.size() + extraBytes, 0x4E);
+    rf.addResource(fourCC("CODE"), 0, code0);
+    rf.addResource(fourCC("CODE"), 1, code1);
+    return rf.serialize();
+}
+
+static bool writeSyntheticMFS(const std::string& path, const std::string& volName,
+                              const std::vector<std::pair<std::string, std::vector<uint8_t>>>& apps) {
+    // Minimal MFS image: 2 boot blocks (0..1023), MDB (1024..1535), dir block 3 (1536..2047), alloc blocks starting at block 4 (2048..)
+    const uint32_t allocSize = 1024;
+    const uint16_t firstAllocBlk = 4;
+    uint16_t curBlk = 2;
+    struct Placed { std::string name; uint16_t startBlk; uint32_t len; };
+    std::vector<Placed> placed;
+    for (const auto& kv : apps) {
+        placed.push_back({kv.first, curBlk, static_cast<uint32_t>(kv.second.size())});
+        uint16_t nblks = static_cast<uint16_t>((kv.second.size() + allocSize - 1) / allocSize);
+        if (nblks == 0) nblks = 1;
+        curBlk = static_cast<uint16_t>(curBlk + nblks);
+    }
+    uint16_t totalAllocBlks = static_cast<uint16_t>(curBlk - 2 + 2);
+    size_t imgSize = static_cast<size_t>(firstAllocBlk) * 512u + static_cast<size_t>(totalAllocBlks) * allocSize;
+    std::vector<uint8_t> img(imgSize, 0);
+    auto w16 = [&](size_t off, uint16_t v) { img[off] = uint8_t(v >> 8); img[off + 1] = uint8_t(v & 0xFF); };
+    auto w32 = [&](size_t off, uint32_t v) {
+        img[off] = uint8_t(v >> 24); img[off + 1] = uint8_t(v >> 16);
+        img[off + 2] = uint8_t(v >> 8); img[off + 3] = uint8_t(v & 0xFF);
+    };
+    const size_t mdb = 1024;
+    w16(mdb + 0, 0xD2D7u);          // MFS signature
+    w16(mdb + 14, 3);               // dirStart block (512B)
+    w16(mdb + 16, 1);               // dirBlocks (1 * 512B)
+    w16(mdb + 18, totalAllocBlks);  // numAllocBlocks
+    w32(mdb + 20, allocSize);       // allocBlockSize
+    w16(mdb + 28, firstAllocBlk);   // firstAllocBlock (512B sector)
+    w16(mdb + 34, 2);               // freeBlocks
+    img[mdb + 36] = static_cast<uint8_t>(std::min<size_t>(27, volName.size()));
+    for (size_t i = 0; i < img[mdb + 36]; ++i) img[mdb + 37 + i] = static_cast<uint8_t>(volName[i]);
+
+    // Populate 12-bit allocation map + file resource forks
+    auto setNext = [&](uint16_t blk, uint16_t nxt) {
+        size_t idx = static_cast<size_t>(blk - 2);
+        size_t bo = mdb + 64 + (idx * 3) / 2;
+        if ((idx & 1u) == 0) {
+            img[bo] = static_cast<uint8_t>((nxt >> 4) & 0xFF);
+            img[bo + 1] = static_cast<uint8_t>(((nxt & 0x0F) << 4) | (img[bo + 1] & 0x0F));
+        } else {
+            img[bo] = static_cast<uint8_t>((img[bo] & 0xF0) | ((nxt >> 8) & 0x0F));
+            img[bo + 1] = static_cast<uint8_t>(nxt & 0xFF);
+        }
+    };
+    size_t dirPos = 3u * 512u;
+    for (size_t i = 0; i < apps.size(); ++i) {
+        const auto& raw = apps[i].second;
+        uint16_t start = placed[i].startBlk;
+        uint16_t nblks = static_cast<uint16_t>(std::max<size_t>(1, (raw.size() + allocSize - 1) / allocSize));
+        for (uint16_t b = 0; b < nblks; ++b) {
+            uint16_t blk = static_cast<uint16_t>(start + b);
+            setNext(blk, (b + 1 < nblks) ? static_cast<uint16_t>(blk + 1) : 0x001u);
+            size_t dstOff = static_cast<size_t>(firstAllocBlk) * 512u + static_cast<size_t>(blk - 2) * allocSize;
+            size_t srcOff = static_cast<size_t>(b) * allocSize;
+            if (srcOff < raw.size()) {
+                size_t take = std::min<size_t>(allocSize, raw.size() - srcOff);
+                std::memcpy(&img[dstOff], &raw[srcOff], take);
+            }
+        }
+        img[dirPos] = 0x80; // valid entry
+        w32(dirPos + 2, fourCC("APPL"));
+        w32(dirPos + 6, fourCC("TEST"));
+        w32(dirPos + 18, static_cast<uint32_t>(10 + i));
+        w16(dirPos + 32, start);
+        w32(dirPos + 34, static_cast<uint32_t>(raw.size()));
+        uint8_t nlen = static_cast<uint8_t>(apps[i].first.size());
+        img[dirPos + 50] = nlen;
+        std::memcpy(&img[dirPos + 51], apps[i].first.data(), nlen);
+        size_t esz = 51u + nlen;
+        if (esz & 1u) esz++;
+        dirPos += esz;
+    }
+
+    std::FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return false;
+    bool ok = (std::fwrite(img.data(), 1, img.size(), fp) == img.size());
+    std::fclose(fp);
+    return ok;
+}
+
+TEST_F(DesktopOS755Fixture, MountExternalFileDiskImageAutoLaunchAndOptOut) {
+    namespace fs = std::filesystem;
+    std::string dskPath = (fs::temp_directory_path() / "classicmac_s33_single.dsk").string();
+    auto rf = buildMinimal68kExitRF();
+    ASSERT_TRUE(writeSyntheticMFS(dskPath, "DropDisk", {{"DropApp", rf}}));
+
+    // 1. Default autoLaunchApp=true launches immediately from .dsk
+    std::string msg;
+    ASSERT_TRUE(desktop.mountExternalFile(dskPath, msg, true)) << msg;
+    EXPECT_NE(msg.find("DropApp"), std::string::npos);
+    EXPECT_TRUE(desktop.isRunning68kApp());
+    EXPECT_EQ(desktop.activeAppName(), "DropApp");
+
+    // Cleanly stop, then test autoLaunchApp=false only mounts without launching
+    tb.stopApplication();
+    std::string msgNoLaunch;
+    ASSERT_TRUE(desktop.mountExternalFile(dskPath, msgNoLaunch, false)) << msgNoLaunch;
+    EXPECT_FALSE(desktop.isRunning68kApp());
+    EXPECT_NE(msgNoLaunch.find("Mounted"), std::string::npos);
+    std::error_code ec;
+    fs::remove(dskPath, ec);
+}
+
+TEST_F(DesktopOS755Fixture, MountExternalFileMultiAppSmartPrimaryApplRanking) {
+    namespace fs = std::filesystem;
+    std::string dskPath = (fs::temp_directory_path() / "classicmac_s33_multi.dsk").string();
+    auto smallHelper = buildMinimal68kExitRF(0);
+    auto mainApp = buildMinimal68kExitRF(2048);
+    // Deliberately put the helper FIRST in directory order so naive first-match fails!
+    ASSERT_TRUE(writeSyntheticMFS(dskPath, "BundleDisk", {
+        {"Read Me Helper", smallHelper},
+        {"MainGame", mainApp}
+    }));
+
+    std::string msg;
+    ASSERT_TRUE(desktop.mountExternalFile(dskPath, msg, true)) << msg;
+    EXPECT_TRUE(desktop.isRunning68kApp());
+    EXPECT_EQ(desktop.activeAppName(), "MainGame");
+    EXPECT_NE(msg.find("MainGame"), std::string::npos);
+
+    tb.stopApplication();
+    std::error_code ec;
+    fs::remove(dskPath, ec);
+}
+
+TEST_F(DesktopOS755Fixture, MountExternalFileRawPEFAndAppSwapOnDrop) {
+    namespace fs = std::filesystem;
+    // 1. Write a minimal raw PowerPC PEF ('Joy!peff' / 'pwpc') header file
+    std::string pefPath = (fs::temp_directory_path() / "classicmac_s33_sample.pef").string();
+    std::vector<uint8_t> pef(80, 0);
+    std::memcpy(pef.data(), "Joy!peff", 8);
+    std::memcpy(pef.data() + 8, "pwpc", 4);
+    pef[15] = 1; // big-endian formatVersion = 1
+    {
+        std::FILE* fp = std::fopen(pefPath.c_str(), "wb");
+        ASSERT_NE(fp, nullptr);
+        ASSERT_EQ(std::fwrite(pef.data(), 1, pef.size(), fp), pef.size());
+        std::fclose(fp);
+    }
+
+    std::string msg;
+    ASSERT_TRUE(desktop.mountExternalFile(pefPath, msg, true)) << msg;
+    bool sawPefVol = false;
+    for (const auto& v : desktop.mountedVolumes()) {
+        if (v.format == "PowerPC PEF") sawPefVol = true;
+    }
+    EXPECT_TRUE(sawPefVol);
+
+    // 2. Dropping a new 68k app while another is running swaps cleanly without firing onSingleAppExit!
+    std::string dskA = (fs::temp_directory_path() / "classicmac_s33_swap_a.dsk").string();
+    std::string dskB = (fs::temp_directory_path() / "classicmac_s33_swap_b.dsk").string();
+    ASSERT_TRUE(writeSyntheticMFS(dskA, "DiskA", {{"AppA", buildMinimal68kExitRF()}}));
+    ASSERT_TRUE(writeSyntheticMFS(dskB, "DiskB", {{"AppB", buildMinimal68kExitRF()}}));
+
+    int singleExits = 0;
+    desktop.setSingleAppMode(true);
+    desktop.onSingleAppExit = [&]() { ++singleExits; };
+    ASSERT_TRUE(desktop.mountExternalFile(dskA, msg, true));
+    EXPECT_EQ(desktop.activeAppName(), "AppA");
+    ASSERT_TRUE(desktop.mountExternalFile(dskB, msg, true));
+    EXPECT_EQ(desktop.activeAppName(), "AppB");
+    EXPECT_EQ(singleExits, 0);
+
+    std::error_code ec;
+    fs::remove(pefPath, ec);
+    fs::remove(dskA, ec);
+    fs::remove(dskB, ec);
+}
+
+TEST_F(DesktopOS755Fixture, SingleAppModeCleanExitCallbackOn68kAndPPC) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 684);
+
+    int exitCalls = 0;
+    desktop.setSingleAppMode(true);
+    EXPECT_TRUE(desktop.singleAppMode());
+    desktop.onSingleAppExit = [&]() { ++exitCalls; };
+
+    // 1. 68k ExitToShell triggers clean restore + onSingleAppExit
+    qd.setDisplayMode(640, 480, 8);
+    qd.setOrigin(11, 22);
+    tb.onExitToShell();
+    EXPECT_EQ(exitCalls, 1);
+    EXPECT_FALSE(mem.indexedColorMode());
+    EXPECT_EQ(qd.state().origin.h, 0);
+    EXPECT_EQ(qd.state().origin.v, 0);
+
+    // 2. PPC ExitToShell triggers clean restore + onSingleAppExit
+    qd.setDisplayMode(640, 480, 8);
+    desktop.ppcToolbox().onExitToShell();
+    EXPECT_EQ(exitCalls, 2);
+    EXPECT_FALSE(mem.indexedColorMode());
+
+    // 3. Cmd+Q on desktop in single-app mode fires onSingleAppExit cleanly
+    desktop.onKeyDown('q', 0x0C, false, true);
+    EXPECT_EQ(exitCalls, 3);
 }
 
 } // namespace
