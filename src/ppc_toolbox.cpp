@@ -231,9 +231,16 @@ void PPCToolbox::reset() {
     idleInEventLoop_ = false;
     breakOnEventHit_ = false;
     threads_.clear();
-    threads_.push_back(PPCThread{1u, 0u, 0u, 2u, 65536u, 0u, true}); // kApplicationThreadID = 1
+    PPCThread mainTh;
+    mainTh.id = 1u;
+    mainTh.state = 2u;
+    mainTh.stackSize = 65536u;
+    mainTh.isMain = true;
+    mainTh.started = true;
+    threads_.push_back(mainTh); // kApplicationThreadID = 1
     nextThreadId_ = 2u;
     currentThreadId_ = 1u;
+    threadExitStubAddr_ = 0u;
     criticalDepth_ = 0;
     moviesEntered_ = false;
     moviesLastErr_ = 0;
@@ -2868,11 +2875,11 @@ void PPCToolbox::drawControl(const PPCControl& c) {
         }
     } else {
         int baseProc = c.procID & 0x0F;
-        if (baseProc == 0) {
+        if (baseProc == 0 || (baseProc == 4 && c.rect.height() <= 32 && c.rect.width() >= 24 && !c.title.empty())) {
             qd_.drawButton(c.rect, c.title, false, c.hilite != 0 && c.hilite != 255);
         } else if (baseProc == 1 || baseProc == 2) {
             qd_.drawCheckbox(c.rect.left, c.rect.top, c.title, c.value != 0);
-        } else {
+        } else if (c.procID < 1000 || isScrollbarControl(c)) {
             qd_.drawVScrollBar(c.rect, c.value, std::max<int>(1, c.maxVal - c.minVal), 10, c.active);
         }
     }
@@ -3440,6 +3447,7 @@ uint32_t PPCToolbox::createDialogInternal(uint32_t dStorage, const MacRect& boun
     uint32_t ptr = dStorage ? dStorage : mem_.newPtr(170u, true);
     if (!ptr) return 0u;
     createWindowInternal(ptr, bounds, title, visible, procID, goAway, refCon, true);
+    mem_.write16(ptr + 108u, 2u); // windowKind = dialogKind
     PPCDialog dlg;
     dlg.ptr = ptr;
     dlg.bounds = bounds;
@@ -11445,6 +11453,9 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint8_t kt = tb.mem_.read8(0x021Eu);
         tb.retU32(kt ? kt : 2u); // Apple Extended Keyboard II (ANSI)
     });
+    reg("LMSetLastSPExtra", [](PPCToolbox& tb) { tb.mem_.write32(0x0B4Cu, tb.argU32(0)); });
+    reg("LMSetSysFontFam",  [](PPCToolbox& tb) { tb.mem_.write16(0x0BA6u, tb.argU16(0)); });
+    reg("LMSetSysFontSize", [](PPCToolbox& tb) { tb.mem_.write16(0x0BA8u, tb.argU16(0)); });
     reg("StdFilterProc", [](PPCToolbox& tb) { tb.retBool(false); });
     reg("SetThreadSwitcher", [](PPCToolbox& tb) { tb.retI16(0); });
     reg("PBHGetVInfoSync", [](PPCToolbox& tb) {
@@ -11756,6 +11767,53 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             if (tb.audio_) tb.audio_->stopChannel(it->second);
             tb.sndChannels_.erase(it);
         }
+        tb.retI16(0);
+    });
+    reg("SetupSndHeader", [](PPCToolbox& tb) {
+        // OSErr SetupSndHeader(SndListHandle sndH, short numChannels, UnsignedFixed sampleRate,
+        //                      short sampleSize, OSType compressionType, short baseFrequency,
+        //                      long numBytes, short* headerLen)
+        uint32_t sndH = tb.argU32(0);
+        uint16_t numCh = static_cast<uint16_t>(std::max<int16_t>(1, tb.argI16(1)));
+        uint32_t rate  = tb.argU32(2);
+        uint16_t bits  = static_cast<uint16_t>(std::max<int16_t>(8, tb.argI16(3)));
+        uint8_t  baseF = static_cast<uint8_t>(tb.argI16(5) & 0xFF);
+        uint32_t nBytes = tb.argU32(6);
+        uint32_t outLen = tb.argU32(7);
+        bool ext = (numCh > 1u || bits > 8u);
+        uint16_t hdrBytes = static_cast<uint16_t>(ext ? 84u : 42u); // 20B Format-1 + ExtSoundHeader(64) or SoundHeader(22)
+        if (sndH) {
+            uint32_t curSz = tb.mem_.getHandleSize(sndH);
+            if (curSz < hdrBytes) tb.mem_.setHandleSize(sndH, hdrBytes);
+            uint32_t p = tb.mem_.derefHandle(sndH);
+            if (p && tb.mem_.rawWritableSlice(p, hdrBytes)) {
+                tb.mem_.zeroBytes(p, hdrBytes);
+                tb.mem_.write16(p + 0u,  1u);      // format 1
+                tb.mem_.write16(p + 2u,  1u);      // 1 data type
+                tb.mem_.write16(p + 4u,  5u);      // sampledSynth
+                tb.mem_.write32(p + 6u,  0u);      // initOption
+                tb.mem_.write16(p + 10u, 1u);      // 1 sound command
+                tb.mem_.write16(p + 12u, 0x8051u); // dataOffsetFlag | bufferCmd
+                tb.mem_.write16(p + 14u, 0u);      // param1
+                tb.mem_.write32(p + 16u, 20u);     // param2 = offset to SoundHeader
+                tb.mem_.write32(p + 20u, 0u);      // samplePtr = 0 (inline)
+                if (!ext) {
+                    tb.mem_.write32(p + 24u, nBytes);
+                    tb.mem_.write32(p + 28u, rate);
+                    tb.mem_.write8 (p + 40u, 0x00u); // stdSH
+                    tb.mem_.write8 (p + 41u, baseF ? baseF : 60u);
+                } else {
+                    tb.mem_.write32(p + 24u, numCh);
+                    tb.mem_.write32(p + 28u, rate);
+                    tb.mem_.write8 (p + 40u, 0xFFu); // extSH
+                    tb.mem_.write8 (p + 41u, baseF ? baseF : 60u);
+                    uint32_t frameBytes = static_cast<uint32_t>(numCh) * static_cast<uint32_t>((bits + 7u) / 8u);
+                    tb.mem_.write32(p + 42u, frameBytes ? (nBytes / frameBytes) : 0u);
+                    tb.mem_.write16(p + 68u, bits);
+                }
+            }
+        }
+        if (outLen && tb.mem_.rawWritableSlice(outLen, 2u)) tb.mem_.write16(outLen, hdrBytes);
         tb.retI16(0);
     });
     reg("GetSoundHeaderOffset", [](PPCToolbox& tb) {
@@ -12120,6 +12178,20 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         }
         tb.retI16(0);
     });
+    reg("IUMagPString", [](PPCToolbox& tb) {
+        uint32_t aPtr = tb.argU32(0), bPtr = tb.argU32(1);
+        int16_t aLen = tb.argI16(2), bLen = tb.argI16(3);
+        if (aLen < 0) aLen = 0;
+        if (bLen < 0) bLen = 0;
+        int16_t n = std::min(aLen, bLen);
+        for (int16_t i = 0; i < n; ++i) {
+            unsigned char c1 = static_cast<unsigned char>(std::tolower(tb.mem_.read8(aPtr + static_cast<uint32_t>(i))));
+            unsigned char c2 = static_cast<unsigned char>(std::tolower(tb.mem_.read8(bPtr + static_cast<uint32_t>(i))));
+            if (c1 != c2) { tb.retI16(c1 < c2 ? -1 : 1); return; }
+        }
+        if (aLen != bLen) { tb.retI16(aLen < bLen ? -1 : 1); return; }
+        tb.retI16(0);
+    });
     reg("InitDateCache", [](PPCToolbox& tb) {
         uint32_t cachePtr = tb.argU32(0);
         if (cachePtr && tb.mem_.rawWritableSlice(cachePtr, 512u)) {
@@ -12390,6 +12462,29 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.qd_.frameRect(r);
         tb.qd_.state() = saved;
         tb.retI32(0);
+    });
+    reg("DrawThemeEditTextFrame", [](PPCToolbox& tb) {
+        uint32_t rPtr = tb.argU32(0);
+        if (rPtr) tb.qd_.frameRect(tb.mem_.readRect(rPtr));
+        tb.retI16(0);
+    });
+    reg("SetControlFontStyle", [](PPCToolbox& tb) { tb.retI16(0); });
+    // ---- InputSprocketLib stubs (cooperative games gracefully fall back to keyboard/mouse) ----
+    reg("ISpInit", [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("ISpSuspend", [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("ISpDevices_ActivateClass", [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("ISpElementList_New", [](PPCToolbox& tb) {
+        uint32_t outList = tb.argU32(2);
+        if (outList && tb.mem_.rawWritableSlice(outList, 4u)) tb.mem_.write32(outList, tb.mem_.newPtr(16u, true));
+        tb.retI16(0);
+    });
+    reg("ISpElementList_AddElements", [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("ISpElement_NewVirtualFromNeeds", [](PPCToolbox& tb) {
+        uint32_t count = tb.argU32(0), outArr = tb.argU32(2);
+        if (outArr && count <= 64u && tb.mem_.rawWritableSlice(outArr, count * 4u)) {
+            for (uint32_t i = 0; i < count; ++i) tb.mem_.write32(outArr + i * 4u, tb.mem_.newPtr(8u, true));
+        }
+        tb.retI16(0);
     });
     reg("DrawThemeFocusRect", [](PPCToolbox& tb) {
         MacRect r = tb.mem_.readRect(tb.argU32(0));
@@ -14662,39 +14757,160 @@ void PPCToolbox::registerInterfaceLibHandlers() {
 
     // ---- Mac OS 7.5.5 Threads Manager (ThreadsLib / Threads.h) ----
     struct ThreadHelper {
-        static void yieldImpl(PPCToolbox& tb, uint32_t suggestedId) {
-            if (tb.criticalDepth_ > 0) { tb.retI16(0); return; }
-            size_t pickIdx = tb.threads_.size();
+        static void saveCpuContext(PPCToolbox& tb, PPCThread& th, uint32_t retR3) {
+            std::memcpy(th.gpr, tb.cpu_.gpr, sizeof(th.gpr));
+            std::memcpy(th.fpr, tb.cpu_.fpr, sizeof(th.fpr));
+            th.gpr[3] = retR3;
+            th.cr     = tb.cpu_.cr;
+            th.lr     = tb.cpu_.lr;
+            th.ctr    = tb.cpu_.ctr;
+            th.xer    = tb.cpu_.xer;
+            th.fpscr  = tb.cpu_.fpscr;
+            th.pc     = tb.cpu_.pc;
+            th.hasContext = true;
+        }
+        static bool loadCpuContext(PPCToolbox& tb, PPCThread& th) {
+            if (!th.hasContext) {
+                if (!th.entryTvec) return false;
+                if (!th.stackBase) {
+                    uint32_t sz = th.stackSize ? th.stackSize : 65536u;
+                    th.stackBase = tb.mem_.newPtr(sz, true);
+                    if (!th.stackBase) return false;
+                }
+                if (!tb.threadExitStubAddr_) {
+                    tb.registerImportStub("ThreadsLib", "__ThreadExit", &tb.threadExitStubAddr_, nullptr);
+                }
+                uint32_t code = tb.mem_.read32(th.entryTvec);
+                uint32_t toc  = tb.mem_.read32(th.entryTvec + 4u);
+                std::memset(tb.cpu_.gpr, 0, sizeof(tb.cpu_.gpr));
+                std::memset(tb.cpu_.fpr, 0, sizeof(tb.cpu_.fpr));
+                tb.cpu_.gpr[1] = (th.stackBase + th.stackSize - 64u) & ~15u;
+                tb.cpu_.gpr[2] = toc;
+                tb.cpu_.gpr[3] = th.param;
+                tb.cpu_.cr     = 0u;
+                tb.cpu_.lr     = tb.threadExitStubAddr_;
+                tb.cpu_.ctr    = 0u;
+                tb.cpu_.xer    = 0u;
+                tb.cpu_.fpscr  = 0u;
+                tb.cpu_.pc     = code;
+                th.started     = true;
+            } else {
+                std::memcpy(tb.cpu_.gpr, th.gpr, sizeof(th.gpr));
+                std::memcpy(tb.cpu_.fpr, th.fpr, sizeof(th.fpr));
+                tb.cpu_.cr     = th.cr;
+                tb.cpu_.lr     = th.lr;
+                tb.cpu_.ctr    = th.ctr;
+                tb.cpu_.xer    = th.xer;
+                tb.cpu_.fpscr  = th.fpscr;
+                tb.cpu_.pc     = th.pc;
+            }
+            th.state = 2u; // kRunningThreadState
+            tb.currentThreadId_ = th.id;
+            return true;
+        }
+        static size_t findThreadIndex(const PPCToolbox& tb, uint32_t id) {
             for (size_t i = 0; i < tb.threads_.size(); ++i) {
-                const auto& th = tb.threads_[i];
-                if (!th.isMain && th.state == 0u && th.entryTvec != 0u) {
-                    if (suggestedId == 0u || th.id == suggestedId) { pickIdx = i; break; }
-                    if (pickIdx == tb.threads_.size()) pickIdx = i;
+                if (tb.threads_[i].id == id) return i;
+            }
+            return tb.threads_.size();
+        }
+        static size_t pickNextReady(const PPCToolbox& tb, uint32_t curIdx, uint32_t suggestedId) {
+            if (suggestedId != 0u && suggestedId != tb.currentThreadId_) {
+                size_t si = findThreadIndex(tb, suggestedId);
+                if (si < tb.threads_.size() && tb.threads_[si].state == 0u &&
+                    (tb.threads_[si].hasContext || tb.threads_[si].entryTvec != 0u)) {
+                    return si;
                 }
             }
-            if (pickIdx < tb.threads_.size()) {
-                uint32_t prevId   = tb.currentThreadId_;
-                uint32_t thId     = tb.threads_[pickIdx].id;
-                uint32_t entryTv  = tb.threads_[pickIdx].entryTvec;
-                uint32_t thParam  = tb.threads_[pickIdx].param;
-                tb.threads_[pickIdx].state = 2u; // kRunningThreadState
-                tb.currentThreadId_ = thId;
-                uint32_t args[1] = {thParam};
-                uint32_t res = tb.cpu_.callTVector(entryTv, args, 1u, 1000000u);
-                tb.currentThreadId_ = prevId;
-                for (auto& th : tb.threads_) {
-                    if (th.id == thId) { th.result = res; th.state = 1u; break; }
-                }
+            const size_t n = tb.threads_.size();
+            for (size_t step = 1; step <= n; ++step) {
+                size_t idx = (curIdx + step) % n;
+                if (idx == curIdx) continue;
+                const auto& th = tb.threads_[idx];
+                if (th.state == 0u && (th.hasContext || th.entryTvec != 0u)) return idx;
             }
-            tb.retI16(0);
+            return n;
+        }
+        static void yieldImpl(PPCToolbox& tb, uint32_t suggestedId, bool markCurStopped = false) {
+            if (tb.criticalDepth_ > 0 || tb.callUniversalDepth_ > 0) { tb.retI16(0); return; }
+            if (!tb.appRunning_) {
+                // Headless unit test fallback: execute a ready child thread synchronously via callTVector.
+                size_t pickIdx = tb.threads_.size();
+                for (size_t i = 0; i < tb.threads_.size(); ++i) {
+                    const auto& th = tb.threads_[i];
+                    if (!th.isMain && th.state == 0u && th.entryTvec != 0u) {
+                        if (suggestedId == 0u || th.id == suggestedId) { pickIdx = i; break; }
+                        if (pickIdx == tb.threads_.size()) pickIdx = i;
+                    }
+                }
+                if (pickIdx < tb.threads_.size()) {
+                    uint32_t prevId  = tb.currentThreadId_;
+                    uint32_t thId    = tb.threads_[pickIdx].id;
+                    uint32_t entryTv = tb.threads_[pickIdx].entryTvec;
+                    uint32_t thParam = tb.threads_[pickIdx].param;
+                    tb.threads_[pickIdx].state = 2u;
+                    tb.currentThreadId_ = thId;
+                    uint32_t args[1] = {thParam};
+                    uint32_t res = tb.cpu_.callTVector(entryTv, args, 1u, 1000000u);
+                    tb.currentThreadId_ = prevId;
+                    for (auto& th : tb.threads_) {
+                        if (th.id == thId) {
+                            th.result = res;
+                            if (th.resultPtr) tb.mem_.write32(th.resultPtr, res);
+                            th.state = 1u;
+                            break;
+                        }
+                    }
+                }
+                tb.retI16(0);
+                return;
+            }
+            size_t curIdx = findThreadIndex(tb, tb.currentThreadId_);
+            if (curIdx >= tb.threads_.size()) { tb.retI16(0); return; }
+            size_t pickIdx = pickNextReady(tb, curIdx, suggestedId);
+            if (pickIdx >= tb.threads_.size()) { tb.retI16(0); return; }
+            if (!markCurStopped) {
+                saveCpuContext(tb, tb.threads_[curIdx], 0u);
+                tb.threads_[curIdx].state = 0u; // kReadyThreadState
+            } else {
+                tb.threads_[curIdx].state = 1u; // kStoppedThreadState
+                tb.threads_[curIdx].hasContext = false;
+            }
+            if (!loadCpuContext(tb, tb.threads_[pickIdx])) {
+                // Failed to start target thread: restore outgoing thread cleanly.
+                if (!markCurStopped) loadCpuContext(tb, tb.threads_[curIdx]);
+                tb.retI16(-618);
+            }
         }
     };
+    reg("__ThreadExit", [](PPCToolbox& tb) {
+        uint32_t res = tb.argU32(0);
+        size_t curIdx = ThreadHelper::findThreadIndex(tb, tb.currentThreadId_);
+        if (curIdx < tb.threads_.size()) {
+            tb.threads_[curIdx].result = res;
+            if (tb.threads_[curIdx].resultPtr) tb.mem_.write32(tb.threads_[curIdx].resultPtr, res);
+            tb.threads_[curIdx].state = 1u;
+            tb.threads_[curIdx].hasContext = false;
+        }
+        size_t mainIdx = ThreadHelper::findThreadIndex(tb, 1u);
+        if (mainIdx < tb.threads_.size() && tb.threads_[mainIdx].hasContext && mainIdx != curIdx) {
+            ThreadHelper::loadCpuContext(tb, tb.threads_[mainIdx]);
+            return;
+        }
+        size_t nxt = ThreadHelper::pickNextReady(tb, curIdx, 0u);
+        if (nxt < tb.threads_.size()) {
+            ThreadHelper::loadCpuContext(tb, tb.threads_[nxt]);
+            return;
+        }
+        tb.cpu_.pc = PPCCPU::CALLBACK_RETURN_ADDR;
+    });
     reg("NewThread", [](PPCToolbox& tb) {
         // NewThread(threadStyle, threadEntry, threadParam, stackSize, options, threadResult, threadMade)
         uint32_t entryUpp  = tb.argU32(1);
         uint32_t param     = tb.argU32(2);
         uint32_t stackSz   = tb.argU32(3);
         uint32_t options   = tb.argU32(4);
+        uint32_t resPtr    = tb.argU32(5);
         uint32_t outIdPtr  = tb.argU32(6);
         uint32_t id = tb.nextThreadId_++;
         PPCThread th;
@@ -14707,7 +14923,8 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         th.entryTvec = tvec;
         th.param     = param;
         th.state     = (options & 1u) ? 1u : 0u; // kNewSuspend -> kStoppedThreadState(1), else kReadyThreadState(0)
-        th.stackSize = stackSz ? stackSz : 32768u;
+        th.stackSize = stackSz ? std::max<uint32_t>(stackSz, 16384u) : 65536u;
+        th.resultPtr = resPtr;
         th.isMain    = false;
         tb.threads_.push_back(th);
         if (outIdPtr) tb.mem_.write32(outIdPtr, id);
@@ -14717,6 +14934,7 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint32_t id = tb.argU32(0);
         for (auto it = tb.threads_.begin(); it != tb.threads_.end(); ++it) {
             if (it->id == id && !it->isMain) {
+                if (it->stackBase) tb.mem_.disposePtr(it->stackBase);
                 tb.threads_.erase(it);
                 tb.retI16(0);
                 return;
@@ -14730,11 +14948,29 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), tb.currentThreadId_);
         tb.retI16(0);
     });
+    reg("ThreadCurrentStackSpace", [](PPCToolbox& tb) {
+        uint32_t id = tb.argU32(0);
+        uint32_t outFree = tb.argU32(1);
+        size_t idx = ThreadHelper::findThreadIndex(tb, id);
+        if (idx >= tb.threads_.size()) { tb.retI16(-618); return; }
+        uint32_t freeSp = tb.threads_[idx].stackSize ? tb.threads_[idx].stackSize : 65536u;
+        if (outFree) tb.mem_.write32(outFree, freeSp);
+        tb.retI16(0);
+    });
     reg("SetThreadState", [](PPCToolbox& tb) {
         uint32_t id = tb.argU32(0);
         uint16_t st = tb.argU16(1);
+        uint32_t suggested = tb.argU32(2);
         for (auto& th : tb.threads_) {
-            if (th.id == id) { th.state = st; tb.retI16(0); return; }
+            if (th.id == id) {
+                th.state = st;
+                if (id == tb.currentThreadId_ && st != 0u && st != 2u && tb.appRunning_) {
+                    ThreadHelper::yieldImpl(tb, suggested, true);
+                    return;
+                }
+                tb.retI16(0);
+                return;
+            }
         }
         tb.retI16(-618);
     });

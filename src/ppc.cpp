@@ -601,6 +601,53 @@ void PPCCPU::execOp31Cold(uint32_t insn, uint32_t& curPc, uint32_t& curCr,
             if (rc) updateCR0(curCr, res, curXer);
             break;
         }
+        case 107: // mul (POWER/MPC601: 32x32->64 signed, rD=hi, MQ=lo)
+        case 619: // mulo
+        {
+            int64_t p = int64_t(int32_t(g[rA])) * int64_t(int32_t(g[rB]));
+            uint32_t hi = static_cast<uint32_t>(static_cast<uint64_t>(p) >> 32);
+            uint32_t lo = static_cast<uint32_t>(p);
+            g[rD] = hi;
+            mq = lo;
+            if (xo & 512u) {
+                setXerOverflow(curXer, p < INT32_MIN || p > INT32_MAX);
+            }
+            if (rc) updateCR0(curCr, lo, curXer);
+            break;
+        }
+        case 331: // div (POWER/MPC601: 64(rA:MQ)/32(rB) signed, rD=quot, MQ=rem)
+        case 843: // divo
+        {
+            int64_t dividend = (static_cast<int64_t>(static_cast<int32_t>(g[rA])) << 32) |
+                               static_cast<uint64_t>(mq);
+            int32_t divisor = static_cast<int32_t>(g[rB]);
+            bool ov = (divisor == 0) || (dividend == INT64_MIN && divisor == -1);
+            int64_t q = 0, r = 0;
+            if (!ov) {
+                q = dividend / divisor;
+                r = dividend % divisor;
+                if (q < INT32_MIN || q > INT32_MAX) ov = true;
+            }
+            uint32_t res = ov ? 0u : static_cast<uint32_t>(static_cast<int32_t>(q));
+            g[rD] = res;
+            mq = ov ? 0u : static_cast<uint32_t>(static_cast<int32_t>(r));
+            if (xo & 512u) setXerOverflow(curXer, ov);
+            if (rc) updateCR0(curCr, res, curXer);
+            break;
+        }
+        case 363: // divs (POWER/MPC601: 32/32 signed, rD=quot, MQ=rem)
+        case 875: // divso
+        {
+            int32_t a = static_cast<int32_t>(g[rA]);
+            int32_t b = static_cast<int32_t>(g[rB]);
+            bool ov = (b == 0) || (a == INT32_MIN && b == -1);
+            uint32_t res = ov ? 0u : static_cast<uint32_t>(a / b);
+            g[rD] = res;
+            mq = ov ? 0u : static_cast<uint32_t>(a % b);
+            if (xo & 512u) setXerOverflow(curXer, ov);
+            if (rc) updateCR0(curCr, res, curXer);
+            break;
+        }
         case 459: // divwu
         case 971: // divwuo
         {
@@ -2684,6 +2731,9 @@ std::string PPCCPU::disassemble(uint32_t insn, uint32_t pc) {
                     else                 std::snprintf(buf, sizeof(buf), "mtspr %u, r%u", spr, rD);
                     return buf;
                 }
+                case 107: case 619: std::snprintf(buf, sizeof(buf), "mul%s r%u, r%u, r%u", dot, rD, rA, rB); return buf;
+                case 331: case 843: std::snprintf(buf, sizeof(buf), "div%s r%u, r%u, r%u", dot, rD, rA, rB); return buf;
+                case 363: case 875: std::snprintf(buf, sizeof(buf), "divs%s r%u, r%u, r%u", dot, rD, rA, rB); return buf;
                 case 491: std::snprintf(buf, sizeof(buf), "divw%s r%u, r%u, r%u", dot, rD, rA, rB); return buf;
                 case 533: std::snprintf(buf, sizeof(buf), "lswx r%u, r%u, r%u", rD, rA, rB); return buf;
                 case 534: std::snprintf(buf, sizeof(buf), "lwbrx r%u, r%u, r%u", rD, rA, rB); return buf;

@@ -1686,6 +1686,8 @@ void ColorQD::applyPaletteToMainDevice(uint32_t palH) {
     if (n <= 0) return;
 
     for (int i = 0; i < n; ++i) {
+        // Palette Manager reserves index 0 (white) and the last index (255, black) on indexed devices.
+        if (ctMax >= 4 && (i == 0 || i == ctMax - 1)) continue;
         uint32_t ci = pp + 16u + static_cast<uint32_t>(i) * 16u;
         uint16_t r = mem_.read16(ci + 0);
         uint16_t g = mem_.read16(ci + 2);
@@ -1792,7 +1794,7 @@ void ColorQD::pmBackColor(uint32_t portPtr, int16_t dstEntry) {
 void ColorQD::animateEntry(uint32_t winPtr, int16_t dstEntry, MacRGB16 srcRGB) {
     uint32_t palH = getPalette(winPtr);
     if (palH) setEntryColor(palH, dstEntry, srcRGB);
-    if (dstEntry >= 0 && dstEntry < 256 && mainClutHandle_) {
+    if (dstEntry > 0 && dstEntry < 255 && mainClutHandle_) {
         uint32_t cp = mem_.derefHandle(mainClutHandle_);
         int ctMax = cp ? (static_cast<int>(static_cast<int16_t>(mem_.read16(cp + 6))) + 1) : 0;
         if (cp && dstEntry < ctMax) {
@@ -1824,7 +1826,7 @@ void ColorQD::animatePalette(uint32_t winPtr, uint32_t srcCTabH, int16_t srcInde
     for (int i = 0; i < dstLength; ++i) {
         int si = srcIndex + i;
         int di = dstEntry + i;
-        if (si < 0 || si >= srcCount || di < 0 || di >= 256) continue;
+        if (si < 0 || si >= srcCount || di <= 0 || di >= 255) continue;
         uint32_t se = sp + 8u + static_cast<uint32_t>(si) * 8u;
         MacRGB16 rgb{mem_.read16(se + 2), mem_.read16(se + 4), mem_.read16(se + 6)};
         if (palH) setEntryColor(palH, static_cast<int16_t>(di), rgb);

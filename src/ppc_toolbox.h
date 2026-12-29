@@ -766,6 +766,18 @@ private:
         uint32_t stackSize = 0;
         uint32_t result = 0;
         bool     isMain = false;
+        uint32_t stackBase = 0;
+        uint32_t resultPtr = 0;
+        bool     started = false;
+        bool     hasContext = false;
+        uint32_t gpr[32]{};
+        double   fpr[32]{};
+        uint32_t cr = 0;
+        uint32_t lr = 0;
+        uint32_t ctr = 0;
+        uint32_t xer = 0;
+        uint32_t fpscr = 0;
+        uint32_t pc = 0;
     };
     struct PPCMovie {
         uint32_t ptr = 0;
@@ -779,6 +791,7 @@ private:
     std::vector<PPCThread> threads_;
     uint32_t nextThreadId_ = 2u; // 1 == kApplicationThreadID
     uint32_t currentThreadId_ = 1u;
+    uint32_t threadExitStubAddr_ = 0u;
     int32_t  criticalDepth_ = 0;
     bool     moviesEntered_ = false;
     int16_t  moviesLastErr_ = 0;

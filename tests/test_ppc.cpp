@@ -11539,5 +11539,347 @@ TEST(PPCToolboxTest, Sprint40FlagshipToolboxAnd32BitBoundsFixes) {
     EXPECT_EQ(static_cast<int16_t>(call("GetMemFragment", {0u, 16u, 0u, 1u, connOut, mainOut, errOut})), -2809);
 }
 
+TEST(PPCToolboxTest, Sprint41PowerMulDivAndPaletteManager) {
+    using namespace ppc_asm;
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(320, 240, 8);
+    PPCToolbox tb(mem, cpu, qd);
+
+    auto mul   = [](uint32_t d, uint32_t a, uint32_t b, bool oe = false, bool rc = false) { return op31(d, a, b, 107u | (oe ? 512u : 0u), rc); };
+    auto div64 = [](uint32_t d, uint32_t a, uint32_t b, bool oe = false, bool rc = false) { return op31(d, a, b, 331u | (oe ? 512u : 0u), rc); };
+    auto divs  = [](uint32_t d, uint32_t a, uint32_t b, bool oe = false, bool rc = false) { return op31(d, a, b, 363u | (oe ? 512u : 0u), rc); };
+
+    // 1. Disassembler coverage for POWER/MPC601 mul/div/divs
+    EXPECT_NE(PPCCPU::disassemble(mul(6, 3, 4), 0).find("mul "), std::string::npos);
+    EXPECT_NE(PPCCPU::disassemble(div64(7, 6, 5), 0).find("div "), std::string::npos);
+    EXPECT_NE(PPCCPU::disassemble(divs(8, 3, 4), 0).find("divs "), std::string::npos);
+
+    // 2. Real 64-bit mul/div sequence: 22050 * 1066624 / 100000 == 235190 rem 59200
+    auto runSnippet = [&](uint32_t entry) {
+        cpu.pc = entry;
+        cpu.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+        cpu.runUntil(PPCCPU::CALLBACK_RETURN_ADDR, 1000u);
+    };
+    uint32_t code = 0x060000u;
+    emitProgram(mem, code, {
+        mul(6, 3, 4, false, false),
+        div64(7, 6, 5, false, false),
+        mfspr(8, 0), // MQ remainder
+        blr()
+    });
+    cpu.reset();
+    cpu.gpr[3] = 22050u;
+    cpu.gpr[4] = 1066624u;
+    cpu.gpr[5] = 100000u;
+    runSnippet(code);
+    EXPECT_EQ(cpu.gpr[6], 5u);
+    EXPECT_EQ(cpu.gpr[7], 235190u);
+    EXPECT_EQ(cpu.gpr[8], 59200u);
+
+    // 3. mulo overflow flags and signed negative mul
+    emitProgram(mem, code, {
+        mul(6, 3, 4, true, true),
+        mfspr(9, 1), // XER
+        mfspr(10, 0), // MQ
+        blr()
+    });
+    cpu.reset();
+    cpu.gpr[3] = 22050u;
+    cpu.gpr[4] = 1066624u;
+    runSnippet(code);
+    EXPECT_NE(cpu.gpr[9] & 0x40000000u, 0u); // XER.OV set
+    EXPECT_NE(cpu.gpr[9] & 0x80000000u, 0u); // XER.SO set
+    EXPECT_EQ(cpu.gpr[10], 2044222720u); // (22050 * 1066624) & 0xFFFFFFFF
+
+    cpu.reset();
+    cpu.gpr[3] = 7u;
+    cpu.gpr[4] = static_cast<uint32_t>(-9);
+    runSnippet(code);
+    EXPECT_EQ(cpu.gpr[6], 0xFFFFFFFFu);
+    EXPECT_EQ(cpu.gpr[10], static_cast<uint32_t>(-63));
+    EXPECT_EQ(cpu.gpr[9] & 0x40000000u, 0u); // XER.OV cleared
+    EXPECT_NE(cpu.cr & 0x80000000u, 0u);     // CR0.LT set
+
+    // 4. divo negative 64/32 and divide-by-zero overflow handling
+    emitProgram(mem, code, {
+        mtspr(0, 4), // MQ = low 32
+        div64(7, 3, 5, true, true),
+        mfspr(8, 0), // MQ = rem
+        mfspr(9, 1), // XER
+        blr()
+    });
+    int64_t negDividend = -10000000000LL;
+    cpu.reset();
+    cpu.gpr[3] = static_cast<uint32_t>(static_cast<uint64_t>(negDividend) >> 32);
+    cpu.gpr[4] = static_cast<uint32_t>(negDividend);
+    cpu.gpr[5] = 1500000000u;
+    runSnippet(code);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[7]), -6);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[8]), -1000000000);
+    EXPECT_EQ(cpu.gpr[9] & 0x40000000u, 0u);
+
+    cpu.reset();
+    cpu.gpr[3] = 1u;
+    cpu.gpr[4] = 2u;
+    cpu.gpr[5] = 0u;
+    runSnippet(code);
+    EXPECT_EQ(cpu.gpr[7], 0u);
+    EXPECT_EQ(cpu.gpr[8], 0u);
+    EXPECT_NE(cpu.gpr[9] & 0x40000000u, 0u);
+
+    // 5. divs and divso (signed 32/32 + INT32_MIN / -1 overflow)
+    emitProgram(mem, code, {
+        divs(7, 3, 4, true, true),
+        mfspr(8, 0),
+        mfspr(9, 1),
+        blr()
+    });
+    cpu.reset();
+    cpu.gpr[3] = static_cast<uint32_t>(-29);
+    cpu.gpr[4] = 6u;
+    runSnippet(code);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[7]), -4);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[8]), -5);
+    EXPECT_EQ(cpu.gpr[9] & 0x40000000u, 0u);
+
+    cpu.reset();
+    cpu.gpr[3] = 0x80000000u;
+    cpu.gpr[4] = 0xFFFFFFFFu;
+    runSnippet(code);
+    EXPECT_EQ(cpu.gpr[7], 0u);
+    EXPECT_EQ(cpu.gpr[8], 0u);
+    EXPECT_NE(cpu.gpr[9] & 0x40000000u, 0u);
+
+    // 6. Palette Manager reserves slot 0 (white) and slot 255 (black) across Activate/Animate
+    tb.colorQD().initMainDevice(320, 240, 8);
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) -> uint32_t {
+        uint32_t stubAddr = 0u, tvAddr = 0u;
+        tb.registerImportStub("InterfaceLib", sym, &stubAddr, &tvAddr);
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(tvAddr, v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()), 10000u);
+    };
+    uint32_t ctH = mem.newHandle(8u + 256u * 8u, true);
+    uint32_t cp = mem.derefHandle(ctH);
+    mem.write32(cp + 0u, 777u);
+    mem.write16(cp + 4u, 0u);
+    mem.write16(cp + 6u, 255u);
+    for (int i = 0; i < 256; ++i) {
+        uint32_t e = cp + 8u + static_cast<uint32_t>(i) * 8u;
+        mem.write16(e + 0u, static_cast<uint16_t>(i));
+        uint16_t r = (i == 0) ? 0x0000u : (i == 255 ? 0xFCFCu : (i == 12 ? 0x1111u : 0x3333u));
+        uint16_t g = (i == 0) ? 0x0000u : (i == 255 ? 0xFCFCu : (i == 12 ? 0x8888u : 0x4444u));
+        uint16_t b = (i == 0) ? 0x0000u : (i == 255 ? 0xFCFCu : (i == 12 ? 0x9999u : 0x5555u));
+        mem.write16(e + 2u, r);
+        mem.write16(e + 4u, g);
+        mem.write16(e + 6u, b);
+    }
+    uint32_t win = mem.newPtr(170u, true);
+    uint32_t palH = tb.colorQD().newPalette(256, ctH, 0x0004 /*pmAnimated*/, 0);
+    ASSERT_NE(palH, 0u);
+    call("SetPalette", {win, palH, 1u});
+    call("ActivatePalette", {win});
+    MacRGB16 outClut[256];
+    int outCnt = 0;
+    ASSERT_TRUE(tb.colorQD().readColorTable(tb.colorQD().mainClut(), outClut, outCnt));
+    EXPECT_EQ(outClut[0].r, 0xFFFFu);
+    EXPECT_EQ(outClut[0].g, 0xFFFFu);
+    EXPECT_EQ(outClut[0].b, 0xFFFFu);
+    EXPECT_EQ(outClut[255].r, 0x0000u);
+    EXPECT_EQ(outClut[255].g, 0x0000u);
+    EXPECT_EQ(outClut[255].b, 0x0000u);
+    EXPECT_EQ(outClut[12].r, 0x1111u);
+
+    uint32_t badWhite = mem.newPtr(6u, true);
+    mem.write16(badWhite + 0u, 0xFFFFu); mem.write16(badWhite + 2u, 0xFFFFu); mem.write16(badWhite + 4u, 0xFFFFu);
+    uint32_t badBlack = mem.newPtr(6u, true);
+    mem.write16(badBlack + 0u, 0x0000u); mem.write16(badBlack + 2u, 0x0000u); mem.write16(badBlack + 4u, 0x0000u);
+    call("AnimateEntry", {win, 0u, badBlack});
+    call("AnimateEntry", {win, 255u, badWhite});
+    call("AnimatePalette", {win, ctH, 0u, 0u, 256u});
+    ASSERT_TRUE(tb.colorQD().readColorTable(tb.colorQD().mainClut(), outClut, outCnt));
+    EXPECT_EQ(outClut[0].r, 0xFFFFu);
+    EXPECT_EQ(outClut[255].r, 0x0000u);
+    EXPECT_EQ(outClut[12].g, 0x8888u);
+}
+
+TEST(PPCToolboxTest, Sprint41ThreadsSetupSndAndDialogControls) {
+    using namespace ppc_asm;
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+
+    auto call = [&](const char* lib, const char* sym, std::initializer_list<uint32_t> args) -> uint32_t {
+        uint32_t stubAddr = 0u, tvAddr = 0u;
+        tb.registerImportStub(lib, sym, &stubAddr, &tvAddr);
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(tvAddr, v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()), 20000u);
+    };
+
+    // 1. SetupSndHeader + GetSoundHeaderOffset round-trip (stdSH 42B and extSH 84B)
+    uint32_t sndMono = mem.newHandle(4u, true);
+    uint32_t hdrLenP = mem.newPtr(2u, true);
+    uint32_t offOutP = mem.newPtr(4u, true);
+    EXPECT_EQ(static_cast<int16_t>(call("InterfaceLib", "SetupSndHeader",
+        {sndMono, 1u, 22050u << 16, 8u, 0u, 60u, 1024u, hdrLenP})), 0);
+    EXPECT_EQ(mem.read16(hdrLenP), 42u);
+    uint32_t pm = mem.derefHandle(sndMono);
+    EXPECT_EQ(mem.read16(pm + 0u), 1u);
+    EXPECT_EQ(mem.read32(pm + 24u), 1024u);
+    EXPECT_EQ(mem.read32(pm + 28u), 22050u << 16);
+    EXPECT_EQ(mem.read8(pm + 40u), 0x00u); // stdSH
+    EXPECT_EQ(mem.read8(pm + 41u), 60u);
+    EXPECT_EQ(static_cast<int16_t>(call("InterfaceLib", "GetSoundHeaderOffset", {sndMono, offOutP})), 0);
+    EXPECT_EQ(mem.read32(offOutP), 20u);
+
+    uint32_t sndStereo = mem.newHandle(4u, true);
+    EXPECT_EQ(static_cast<int16_t>(call("InterfaceLib", "SetupSndHeader",
+        {sndStereo, 2u, 44100u << 16, 16u, 0u, 64u, 4096u, hdrLenP})), 0);
+    EXPECT_EQ(mem.read16(hdrLenP), 84u);
+    uint32_t ps = mem.derefHandle(sndStereo);
+    EXPECT_EQ(mem.read32(ps + 24u), 2u);
+    EXPECT_EQ(mem.read8(ps + 40u), 0xFFu); // extSH
+    EXPECT_EQ(mem.read32(ps + 42u), 1024u); // 4096 / (2ch * 2B)
+    EXPECT_EQ(mem.read16(ps + 68u), 16u);
+    EXPECT_EQ(static_cast<int16_t>(call("InterfaceLib", "GetSoundHeaderOffset", {sndStereo, offOutP})), 0);
+    EXPECT_EQ(mem.read32(offOutP), 20u);
+
+    // 2. Dialog windowKind == dialogKind(2) + custom 0x3E84 push button rendering
+    uint32_t boundsP = mem.newPtr(8u, true);
+    mem.writeRect(boundsP, {60, 80, 220, 320});
+    uint32_t titleP = mem.newPtr(32u, true);
+    mem.writePString(titleP, "TestDlg");
+    uint32_t itemsH = mem.newHandle(2u, true);
+    mem.write16(mem.derefHandle(itemsH), 0xFFFFu);
+    uint32_t dlg = call("InterfaceLib", "NewDialog", {0u, boundsP, titleP, 1u, 0u, 0xFFFFFFFFu, 0u, 0u, itemsH});
+    ASSERT_NE(dlg, 0u);
+    EXPECT_EQ(mem.read16(dlg + 108u), 2u); // dialogKind
+    uint32_t btnRectP = mem.newPtr(8u, true);
+    mem.writeRect(btnRectP, {100, 120, 122, 190});
+    uint32_t btnTitleP = mem.newPtr(16u, true);
+    mem.writePString(btnTitleP, "OK");
+    uint32_t ctrl = call("InterfaceLib", "NewControl", {dlg, btnRectP, btnTitleP, 1u, 0u, 0u, 1u, 0x3E84u, 0u});
+    ASSERT_NE(ctrl, 0u);
+
+    // 3. Virtual Wings Pro imports
+    call("InterfaceLib", "LMSetLastSPExtra", {0x12345678u});
+    EXPECT_EQ(mem.read32(0x0B4Cu), 0x12345678u);
+    call("InterfaceLib", "LMSetSysFontFam", {3u});
+    EXPECT_EQ(mem.read16(0x0BA6u), 3u);
+    call("InterfaceLib", "LMSetSysFontSize", {10u});
+    EXPECT_EQ(mem.read16(0x0BA8u), 10u);
+    uint32_t sA = mem.newPtr(16u, true), sB = mem.newPtr(16u, true);
+    mem.writeBytes(sA, "Alpha", 5u);
+    mem.writeBytes(sB, "ALPHA", 5u);
+    EXPECT_EQ(static_cast<int16_t>(call("InterfaceLib", "IUMagPString", {sA, sB, 5u, 5u})), 0);
+    mem.writeBytes(sB, "ALPHB", 5u);
+    EXPECT_LT(static_cast<int16_t>(call("InterfaceLib", "IUMagPString", {sA, sB, 5u, 5u})), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("AppearanceLib", "DrawThemeEditTextFrame", {btnRectP, 1u})), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("AppearanceLib", "SetControlFontStyle", {ctrl, 0u})), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("InputSprocketLib", "ISpInit", {})), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("InputSprocketLib", "ISpSuspend", {})), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("InputSprocketLib", "ISpDevices_ActivateClass", {0u})), 0);
+    uint32_t elListOut = mem.newPtr(4u, true);
+    EXPECT_EQ(static_cast<int16_t>(call("InputSprocketLib", "ISpElementList_New", {0u, 0u, elListOut, 0u})), 0);
+    EXPECT_NE(mem.read32(elListOut), 0u);
+    EXPECT_EQ(static_cast<int16_t>(call("InputSprocketLib", "ISpElementList_AddElements", {mem.read32(elListOut), 0u, 0u, 0u})), 0);
+    uint32_t elArr = mem.newPtr(8u, true);
+    EXPECT_EQ(static_cast<int16_t>(call("InputSprocketLib", "ISpElement_NewVirtualFromNeeds", {2u, 0u, elArr, 0u})), 0);
+    EXPECT_NE(mem.read32(elArr + 0u), 0u);
+    EXPECT_NE(mem.read32(elArr + 4u), 0u);
+
+    // 4. Genuine cooperative stack-switching ThreadsLib test via a live PEF app
+    SyntheticPEFSpec spec;
+    spec.imports = {
+        {"ThreadsLib", "NewThread",               kPEFTVectorSymbol}, // TOC +16
+        {"ThreadsLib", "YieldToAnyThread",        kPEFTVectorSymbol}, // TOC +20
+        {"ThreadsLib", "ThreadCurrentStackSpace", kPEFTVectorSymbol}, // TOC +24
+        {"ThreadsLib", "DisposeThread",           kPEFTVectorSymbol}, // TOC +28
+    };
+    spec.dataBytes.resize(128, 0);
+    // +0: main TVector, +8: worker TVector (filled after code layout)
+    spec.dataRelocs = {0x4601u, 0x4A03u}; // 2 TVectors, 4 imports
+
+    // main():
+    //   r31 = 0x55AA (callee-saved sentinel)
+    //   NewThread('coop', &data[8], 42, 32768, 0, &data[64], &data[68])
+    //   ThreadCurrentStackSpace(tid, &data[72])
+    //   data[80] = 1; YieldToAnyThread();
+    //   data[80] = 2; YieldToAnyThread();
+    //   data[92] = r31;
+    //   DisposeThread(tid, 0, 0);
+    //   return 0;
+    auto& c = spec.codeInsns;
+    c.push_back(mflr(0));
+    c.push_back(stw(0, 8, 1));
+    c.push_back(stwu(1, -64, 1));
+    c.push_back(li(31, 0x55AA));
+    c.push_back(lis(3, 0x636F)); c.push_back(ori(3, 3, 0x6F70)); // 'coop'
+    c.push_back(addi(4, 2, 8));   // worker TVector
+    c.push_back(li(5, 42));       // param
+    c.push_back(lis(6, 0)); c.push_back(ori(6, 6, 32768));
+    c.push_back(li(7, 0));        // options
+    c.push_back(addi(8, 2, 64));  // resultPtr
+    c.push_back(addi(9, 2, 68));  // outTidPtr
+    emitCallImport(c, 16);        // NewThread
+    c.push_back(lwz(3, 68, 2));   // tid
+    c.push_back(addi(4, 2, 72));  // outFreeStack
+    emitCallImport(c, 24);        // ThreadCurrentStackSpace
+    c.push_back(li(0, 1)); c.push_back(stw(0, 80, 2));
+    emitCallImport(c, 20);        // YieldToAnyThread #1 -> worker starts
+    c.push_back(lwz(0, 84, 2));   // record worker checkpoint seen by main after switch-back
+    c.push_back(stw(0, 96, 2));
+    c.push_back(li(0, 2)); c.push_back(stw(0, 80, 2));
+    emitCallImport(c, 20);        // YieldToAnyThread #2 -> worker resumes & exits via __ThreadExit
+    c.push_back(stw(31, 92, 2));  // verify r31 preserved across both switches
+    c.push_back(lwz(3, 68, 2));
+    c.push_back(li(4, 0)); c.push_back(li(5, 0));
+    emitCallImport(c, 28);        // DisposeThread
+    c.push_back(li(3, 0));
+    c.push_back(addi(1, 1, 64));
+    c.push_back(lwz(0, 8, 1));
+    c.push_back(mtlr(0));
+    c.push_back(blr());
+
+    // worker(r3=param):
+    uint32_t workerOff = static_cast<uint32_t>(c.size() * 4u);
+    spec.dataBytes[8]  = static_cast<uint8_t>((workerOff >> 24) & 0xFFu);
+    spec.dataBytes[9]  = static_cast<uint8_t>((workerOff >> 16) & 0xFFu);
+    spec.dataBytes[10] = static_cast<uint8_t>((workerOff >> 8)  & 0xFFu);
+    spec.dataBytes[11] = static_cast<uint8_t>(workerOff & 0xFFu);
+    c.push_back(mflr(0));
+    c.push_back(stw(0, 8, 1));
+    c.push_back(stwu(1, -64, 1));
+    c.push_back(addi(30, 3, 10)); // r30 = 42 + 10 = 52 (must survive yield!)
+    c.push_back(li(0, 1)); c.push_back(stw(0, 84, 2));
+    emitCallImport(c, 20);        // YieldToAnyThread -> back to main
+    c.push_back(stw(30, 88, 2));  // verify r30 survived
+    c.push_back(addi(3, 30, 100)); // return 152 -> __ThreadExit writes resultPtr
+    c.push_back(addi(1, 1, 64));
+    c.push_back(lwz(0, 8, 1));
+    c.push_back(mtlr(0));
+    c.push_back(blr());
+
+    std::vector<uint8_t> pef = buildSyntheticPEF(spec);
+    ResourceFork emptyRf;
+    std::string err;
+    ASSERT_TRUE(tb.launchPEF("ThreadSwitchApp", pef, emptyRf, err)) << err;
+    tb.tickFrame(200000u);
+    EXPECT_FALSE(tb.isAppCrashed()) << tb.formatDiagnostics();
+    uint32_t d = tb.loadedFragment().sections[1].loadedAddr;
+    EXPECT_EQ(mem.read32(d + 64u), 152u);       // __ThreadExit wrote resultPtr
+    EXPECT_GE(mem.read32(d + 72u), 32768u);     // ThreadCurrentStackSpace
+    EXPECT_EQ(mem.read32(d + 80u), 2u);         // main reached checkpoint 2
+    EXPECT_EQ(mem.read32(d + 84u), 1u);         // worker ran checkpoint 1
+    EXPECT_EQ(mem.read32(d + 88u), 52u);        // worker callee-saved r30 preserved
+    EXPECT_EQ(mem.read32(d + 92u), 0x55AAu);    // main callee-saved r31 preserved
+    EXPECT_EQ(mem.read32(d + 96u), 1u);         // main observed worker checkpoint before yield #2
+}
+
 } // namespace
 } // namespace mac
