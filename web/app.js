@@ -77,6 +77,7 @@
     persistState: document.getElementById('persist-state'),
     fileInput: document.getElementById('file-input'),
     btnOpen: document.getElementById('btn-open'),
+    btnOpenUrl: document.getElementById('btn-open-url'),
     selLaunch: document.getElementById('sel-launch'),
     selDisplay: document.getElementById('sel-display'),
     selArch: document.getElementById('sel-arch'),
@@ -91,6 +92,7 @@
     standaloneAppName: document.getElementById('standalone-app-name'),
     standaloneBadge: document.getElementById('standalone-badge'),
     saBtnOpen: document.getElementById('sa-btn-open'),
+    saBtnUrl: document.getElementById('sa-btn-url'),
     saBtnCrt: document.getElementById('sa-btn-crt'),
     saBtnAudio: document.getElementById('sa-btn-audio'),
     saBtnFullscreen: document.getElementById('sa-btn-fullscreen'),
@@ -99,8 +101,19 @@
     standaloneLauncher: document.getElementById('standalone-launcher'),
     launcherNotice: document.getElementById('launcher-notice'),
     launcherDropzone: document.getElementById('launcher-dropzone'),
+    launcherUrlForm: document.getElementById('launcher-url-form'),
+    launcherUrlInput: document.getElementById('launcher-url-input'),
+    launcherUrlSubmit: document.getElementById('launcher-url-submit'),
     launcherGrid: document.getElementById('launcher-grid'),
-    btnBootDesktop: document.getElementById('btn-boot-desktop')
+    btnBootDesktop: document.getElementById('btn-boot-desktop'),
+    urlModal: document.getElementById('url-modal'),
+    urlModalForm: document.getElementById('url-modal-form'),
+    urlModalInput: document.getElementById('url-modal-input'),
+    urlModalStatus: document.getElementById('url-modal-status'),
+    urlModalSubmit: document.getElementById('url-modal-submit'),
+    urlModalCancel: document.getElementById('url-modal-cancel'),
+    urlModalClose: document.getElementById('url-modal-close'),
+    urlModalCopy: document.getElementById('url-modal-copy')
   };
 
   // Presenter state: prefer WebGL1 sharp-bilinear shader (ported from src/shader_pipeline.cpp)
@@ -269,9 +282,12 @@
   let audioWasmCap = 0;
   let audioTempIn = null;
 
-  // Persistence state
+  // Persistence & remote download state
   let idbfsReady = false;
   let syncInFlight = false;
+  let activeUrlAbort = null;
+  let lastOpenedUrl = '';
+  const MAX_REMOTE_BYTES = 128 * 1024 * 1024;
 
   function setBootProgress(pct, msg) {
     if (dom.bootBar) dom.bootBar.style.width = `${Math.max(5, Math.min(100, pct))}%`;
@@ -359,8 +375,9 @@
     dom.saBtnCrt.setAttribute('aria-pressed', enabled ? 'true' : 'false');
   }
 
-  function showLauncherNotice(msg) {
+  function showLauncherNotice(msg, isError = false) {
     if (!dom.launcherNotice) return;
+    dom.launcherNotice.classList.toggle('is-error', Boolean(isError));
     if (msg) {
       dom.launcherNotice.textContent = msg;
       dom.launcherNotice.hidden = false;
@@ -368,6 +385,121 @@
       dom.launcherNotice.textContent = '';
       dom.launcherNotice.hidden = true;
     }
+  }
+
+  function setUrlModalStatus(msg, isError = false) {
+    if (!dom.urlModalStatus) return;
+    dom.urlModalStatus.classList.toggle('is-error', Boolean(isError));
+    if (msg) {
+      dom.urlModalStatus.textContent = msg;
+      dom.urlModalStatus.hidden = false;
+    } else {
+      dom.urlModalStatus.textContent = '';
+      dom.urlModalStatus.hidden = true;
+    }
+  }
+
+  function isUrlModalOpen() {
+    return Boolean(dom.urlModal && !dom.urlModal.hidden);
+  }
+
+  function openUrlModal(prefill) {
+    if (!dom.urlModal) return;
+    releaseAllHeldKeys();
+    setUrlModalStatus('');
+    dom.urlModal.hidden = false;
+    if (dom.urlModalInput) {
+      dom.urlModalInput.value = prefill !== undefined ? prefill : lastOpenedUrl;
+      dom.urlModalInput.focus();
+      dom.urlModalInput.select();
+    }
+  }
+
+  function closeUrlModal() {
+    if (activeUrlAbort) {
+      activeUrlAbort.abort();
+      activeUrlAbort = null;
+    }
+    if (dom.urlModal) dom.urlModal.hidden = true;
+    if (dom.urlModalSubmit) dom.urlModalSubmit.disabled = false;
+    if (dom.launcherUrlSubmit) dom.launcherUrlSubmit.disabled = false;
+    if (!launcherOpen && dom.canvas) dom.canvas.focus();
+  }
+
+  function formatBytes(n) {
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+    return `${n} B`;
+  }
+
+  function parseRemoteUrl(rawInput) {
+    const trimmed = String(rawInput || '').trim();
+    if (!trimmed) throw new Error('Please enter a URL to a Classic Mac binary or archive.');
+    let parsed;
+    try {
+      parsed = new URL(trimmed, window.location.href);
+    } catch (_) {
+      throw new Error('Invalid URL. Example: https://example.com/MyApp.sit.zip');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'blob:') {
+      throw new Error(`Unsupported URL scheme "${parsed.protocol}" (use http:// or https://).`);
+    }
+    return parsed;
+  }
+
+  function inferFilenameFromUrl(parsedUrl, contentDisposition, explicitName) {
+    const sanitize = (raw) => {
+      if (!raw) return '';
+      let s = String(raw).trim().replace(/^["']|["']$/g, '');
+      const slash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+      if (slash >= 0) s = s.slice(slash + 1);
+      s = s.replace(/[\x00-\x1F\x7F]/g, '').trim();
+      return s;
+    };
+    if (explicitName) {
+      const clean = sanitize(explicitName);
+      if (clean) return clean;
+    }
+    if (contentDisposition) {
+      const starMatch = /filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i.exec(contentDisposition);
+      if (starMatch) {
+        try {
+          const clean = sanitize(decodeURIComponent(starMatch[1].trim()));
+          if (clean) return clean;
+        } catch (_) {}
+      }
+      const plainMatch = /filename\s*=\s*("([^"]+)"|([^;\r\n]+))/i.exec(contentDisposition);
+      if (plainMatch) {
+        const clean = sanitize(plainMatch[2] || plainMatch[3]);
+        if (clean) return clean;
+      }
+    }
+    for (const key of ['file', 'filename', 'download', 'name']) {
+      const val = parsedUrl.searchParams.get(key);
+      if (val && val.includes('.')) {
+        const clean = sanitize(val);
+        if (clean) return clean;
+      }
+    }
+    const seg = parsedUrl.pathname.split('/').filter(Boolean).pop() || '';
+    if (seg) {
+      try {
+        const clean = sanitize(decodeURIComponent(seg));
+        if (clean) return clean;
+      } catch (_) {
+        const clean = sanitize(seg);
+        if (clean) return clean;
+      }
+    }
+    return 'remote_binary.bin';
+  }
+
+  function buildShareUrlForRemote(rawUrl) {
+    const base = `${window.location.origin}${window.location.pathname}`;
+    const q = new URLSearchParams();
+    if (!standaloneMode) q.set('mode', 'desktop');
+    q.set('url', rawUrl.trim());
+    return `${base}?${q.toString()}`;
   }
 
   function openStandaloneLauncher(noticeText, updateUrl = true) {
@@ -919,30 +1051,35 @@
     return false;
   }
 
-  async function mountDroppedFiles(fileList) {
-    if (!mod || !fileList || fileList.length === 0) return;
+  async function mountBuffersAndActivate(entries, opts = {}) {
+    if (!mod || !entries || entries.length === 0) return false;
     unlockAudioOnce();
     ensureDir('/drops');
 
-    if (standaloneMode) {
-      const lastLower = fileList[fileList.length - 1].name.toLowerCase();
-      const isImageOnly = /\.(png|jpg|jpeg|bmp)$/.test(lastLower);
-      if (!isImageOnly) {
-        const sz = explicitResParam || { w: 640, h: 500 };
-        mod._cm_init_standalone(sz.w, sz.h, 1);
-      }
+    const lastEntry = entries[entries.length - 1];
+    const lastLower = lastEntry.name.toLowerCase();
+    const isImageOnly = /\.(png|jpg|jpeg|bmp)$/.test(lastLower);
+    const unpackMsg = `Unpacking ${lastEntry.name}...`;
+    if (dom.statusText) dom.statusText.textContent = unpackMsg;
+    if (standaloneMode && launcherOpen) showLauncherNotice(unpackMsg, false);
+    if (isUrlModalOpen()) setUrlModalStatus(unpackMsg, false);
+    // Let the browser paint the unpacking notice before decompressing large .zip/.sit/.hqx archives
+    await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+
+    if (standaloneMode && !isImageOnly) {
+      const sz = explicitResParam || { w: 640, h: 500 };
+      mod._cm_init_standalone(sz.w, sz.h, 1);
     }
 
     let mountedCount = 0;
     let lastName = '';
-    for (let i = 0; i < fileList.length; ++i) {
-      const file = fileList[i];
-      lastName = file.name;
-      const safeName = file.name.replace(/[/\\]/g, '_');
+    for (let i = 0; i < entries.length; ++i) {
+      const entry = entries[i];
+      lastName = entry.name;
+      const safeName = entry.name.replace(/[/\\]/g, '_');
       const vfsPath = `/drops/${safeName}`;
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      mod.FS.writeFile(vfsPath, bytes);
-      const autoLaunch = (i === fileList.length - 1) ? 1 : 0;
+      mod.FS.writeFile(vfsPath, entry.bytes);
+      const autoLaunch = (i === entries.length - 1) ? 1 : 0;
       const ok = withCString(vfsPath, (p) => mod._cm_mount_file(p, autoLaunch));
       if (ok) mountedCount++;
     }
@@ -952,14 +1089,193 @@
     if (status) dom.statusText.textContent = status;
     else if (mountedCount > 0) dom.statusText.textContent = `Mounted ${mountedCount} file(s).`;
 
+    if (mountedCount > 0 && opts.remoteUrl && opts.updateUrl !== false) {
+      const q = new URLSearchParams();
+      if (!standaloneMode) q.set('mode', 'desktop');
+      q.set('url', opts.remoteUrl);
+      if (opts.explicitName) q.set('name', opts.explicitName);
+      replaceUrlQuery(q.toString());
+    }
+
     if (standaloneMode) {
       if (mountedCount > 0 && mod._cm_is_app_running() !== 0) {
+        if (isUrlModalOpen()) closeUrlModal();
         enterStandaloneRunning(mod.UTF8ToString(mod._cm_get_active_app()) || lastName);
-      } else {
-        openStandaloneLauncher(status || `Could not launch ${lastName}.`, false);
+        return true;
       }
-    } else {
+      if (mountedCount > 0 && !isImageOnly) {
+        // Archive/disk mounted cleanly but had no single auto-launched APPL (e.g. multi-app disc or docs):
+        // reveal the mounted Finder volume directly so the user can double-click any app inside!
+        if (isUrlModalOpen()) closeUrlModal();
+        standaloneMode = false;
+        launcherOpen = false;
+        showLauncherNotice('');
+        mod._cm_set_single_app_mode(0);
+        if (autoDesktopRes) maybeApplyAutoDesktopSize();
+        presentFramebuffer();
+        syncModeClasses();
+        replaceUrlQuery(opts.remoteUrl ? `mode=desktop&url=${encodeURIComponent(opts.remoteUrl)}` : 'mode=desktop');
+        dom.canvas.focus();
+        return true;
+      }
+      const errText = status || `Could not launch ${lastName}.`;
+      if (isUrlModalOpen()) setUrlModalStatus(errText, true);
+      else openStandaloneLauncher(errText, false);
+      return false;
+    }
+
+    if (mountedCount > 0) {
+      if (isUrlModalOpen()) closeUrlModal();
       dom.canvas.focus();
+      return true;
+    }
+    if (isUrlModalOpen()) {
+      setUrlModalStatus(status || `Could not open ${lastName}.`, true);
+    }
+    return false;
+  }
+
+  async function mountDroppedFiles(fileList) {
+    if (!mod || !fileList || fileList.length === 0) return;
+    const entries = [];
+    for (let i = 0; i < fileList.length; ++i) {
+      const f = fileList[i];
+      entries.push({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) });
+    }
+    await mountBuffersAndActivate(entries);
+  }
+
+  async function mountFromUrl(rawUrl, options = {}) {
+    if (!mod) return false;
+    const trimmed = String(rawUrl || '').trim();
+    let parsed;
+    try {
+      parsed = parseRemoteUrl(trimmed);
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      if (isUrlModalOpen()) setUrlModalStatus(msg, true);
+      else if (standaloneMode && launcherOpen) showLauncherNotice(msg, true);
+      else if (dom.statusText) dom.statusText.textContent = msg;
+      return false;
+    }
+
+    lastOpenedUrl = trimmed;
+    if (dom.launcherUrlInput && document.activeElement !== dom.launcherUrlInput) {
+      dom.launcherUrlInput.value = trimmed;
+    }
+    if (activeUrlAbort) {
+      activeUrlAbort.abort();
+      activeUrlAbort = null;
+    }
+    const ctrl = new AbortController();
+    activeUrlAbort = ctrl;
+    if (dom.urlModalSubmit) dom.urlModalSubmit.disabled = true;
+    if (dom.launcherUrlSubmit) dom.launcherUrlSubmit.disabled = true;
+
+    const reportStatus = (text, isErr = false) => {
+      if (dom.statusText) dom.statusText.textContent = text;
+      if (isUrlModalOpen()) setUrlModalStatus(text, isErr);
+      if (standaloneMode && launcherOpen) showLauncherNotice(text, isErr);
+    };
+
+    const initialName = inferFilenameFromUrl(parsed, '', options.filename);
+    reportStatus(`Downloading ${initialName}...`, false);
+
+    try {
+      const resp = await fetch(parsed.href, {
+        mode: 'cors',
+        credentials: 'omit',
+        redirect: 'follow',
+        signal: ctrl.signal
+      });
+      if (!resp.ok) {
+        throw new Error(`Download failed (HTTP ${resp.status} ${resp.statusText || ''}).`.trim());
+      }
+
+      const finalUrl = resp.url ? new URL(resp.url, window.location.href) : parsed;
+      const filename = inferFilenameFromUrl(
+        finalUrl,
+        resp.headers.get('content-disposition'),
+        options.filename
+      );
+
+      const contentLen = parseInt(resp.headers.get('content-length') || '0', 10) || 0;
+      if (contentLen > MAX_REMOTE_BYTES) {
+        throw new Error(`File exceeds the ${formatBytes(MAX_REMOTE_BYTES)} browser download limit.`);
+      }
+
+      let bytes;
+      if (resp.body && typeof resp.body.getReader === 'function') {
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let received = 0;
+        let lastUiAt = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          received += value.byteLength;
+          if (received > MAX_REMOTE_BYTES) {
+            ctrl.abort();
+            throw new Error(`File exceeds the ${formatBytes(MAX_REMOTE_BYTES)} browser download limit.`);
+          }
+          chunks.push(value);
+          const now = performance.now();
+          if (now - lastUiAt >= 80) {
+            lastUiAt = now;
+            if (contentLen > 0) {
+              const pct = Math.min(100, Math.round((received * 100) / contentLen));
+              reportStatus(`Downloading ${filename} (${pct}% \u00b7 ${formatBytes(received)} / ${formatBytes(contentLen)})...`, false);
+            } else {
+              reportStatus(`Downloading ${filename} (${formatBytes(received)})...`, false);
+            }
+          }
+        }
+        bytes = new Uint8Array(received);
+        let off = 0;
+        for (const c of chunks) {
+          bytes.set(c, off);
+          off += c.byteLength;
+        }
+      } else {
+        bytes = new Uint8Array(await resp.arrayBuffer());
+        if (bytes.byteLength > MAX_REMOTE_BYTES) {
+          throw new Error(`File exceeds the ${formatBytes(MAX_REMOTE_BYTES)} browser download limit.`);
+        }
+      }
+
+      if (bytes.byteLength === 0) {
+        throw new Error(`Downloaded ${filename}, but the response was empty (0 bytes).`);
+      }
+
+      if (options.standalone !== undefined) {
+        standaloneMode = Boolean(options.standalone);
+      }
+
+      return await mountBuffersAndActivate(
+        [{ name: filename, bytes }],
+        {
+          remoteUrl: trimmed,
+          explicitName: options.filename || '',
+          updateUrl: options.updateUrl !== false
+        }
+      );
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        reportStatus('Download cancelled.', false);
+        return false;
+      }
+      const crossOrigin = parsed.origin !== window.location.origin;
+      let msg = err && err.message ? err.message : String(err);
+      if (crossOrigin && err instanceof TypeError) {
+        msg = `Blocked by the remote server's CORS policy for ${parsed.hostname}. Use a CORS-enabled URL (e.g. GitHub raw/releases, archive.org, or same-origin host), or download the file and drop it here (.zip, .sit, and .hqx run directly).`;
+      }
+      reportStatus(msg, true);
+      return false;
+    } finally {
+      if (activeUrlAbort === ctrl) activeUrlAbort = null;
+      if (dom.urlModalSubmit) dom.urlModalSubmit.disabled = false;
+      if (dom.launcherUrlSubmit) dom.launcherUrlSubmit.disabled = false;
     }
   }
 
@@ -1062,6 +1378,13 @@
 
     // Keyboard routing (both real-time GetKeys KeyMap AND Event Queue keyDown/keyUp)
     window.addEventListener('keydown', (ev) => {
+      if (isUrlModalOpen()) {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          closeUrlModal();
+        }
+        return;
+      }
       if (!mod || launcherOpen) return;
       const activeTag = document.activeElement ? document.activeElement.tagName : '';
       if (activeTag === 'SELECT' || activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
@@ -1197,6 +1520,49 @@
     dom.btnOpen.addEventListener('click', triggerOpenDialog);
     dom.saBtnOpen.addEventListener('click', triggerOpenDialog);
     dom.launcherDropzone.addEventListener('click', triggerOpenDialog);
+
+    if (dom.btnOpenUrl) dom.btnOpenUrl.addEventListener('click', () => openUrlModal());
+    if (dom.saBtnUrl) dom.saBtnUrl.addEventListener('click', () => openUrlModal());
+    if (dom.urlModalCancel) dom.urlModalCancel.addEventListener('click', closeUrlModal);
+    if (dom.urlModalClose) dom.urlModalClose.addEventListener('click', closeUrlModal);
+    if (dom.urlModal) {
+      dom.urlModal.addEventListener('click', (ev) => {
+        if (ev.target === dom.urlModal) closeUrlModal();
+      });
+    }
+    if (dom.urlModalForm) {
+      dom.urlModalForm.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        if (!dom.urlModalInput) return;
+        mountFromUrl(dom.urlModalInput.value, { updateUrl: true });
+      });
+    }
+    if (dom.urlModalCopy) {
+      dom.urlModalCopy.addEventListener('click', () => {
+        const raw = dom.urlModalInput ? dom.urlModalInput.value.trim() : '';
+        try {
+          parseRemoteUrl(raw);
+          const shareLink = buildShareUrlForRemote(raw);
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(shareLink).then(
+              () => setUrlModalStatus('Copied shareable ?url= link to clipboard!', false),
+              () => setUrlModalStatus(`Share link: ${shareLink}`, false)
+            );
+          } else {
+            setUrlModalStatus(`Share link: ${shareLink}`, false);
+          }
+        } catch (err) {
+          setUrlModalStatus(err && err.message ? err.message : String(err), true);
+        }
+      });
+    }
+    if (dom.launcherUrlForm) {
+      dom.launcherUrlForm.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        if (!dom.launcherUrlInput) return;
+        mountFromUrl(dom.launcherUrlInput.value, { standalone: true, updateUrl: true });
+      });
+    }
 
     dom.fileInput.addEventListener('change', () => {
       if (dom.fileInput.files && dom.fileInput.files.length > 0) {
@@ -1340,19 +1706,22 @@
   async function boot() {
     const params = new URLSearchParams(window.location.search);
     const appParam = params.get('app');
+    const urlParam = params.get('url');
+    const nameParam = params.get('name');
     const modeParam = params.get('mode');
     const demoParam = params.get('demo');
-    const fastBoot = params.get('fast') === '1' || Boolean(demoParam);
+    const fastBoot = params.get('fast') === '1' || Boolean(demoParam) || Boolean(urlParam);
     const mono = params.get('mono') === '1';
     explicitResParam = parseResParam(params.get('res'));
     autoDesktopRes = !explicitResParam && !mono;
 
     initPresenter();
 
-    const startInStandalone = Boolean(appParam) || modeParam === 'app';
+    const startInStandalone = Boolean(appParam) || modeParam === 'app' || (Boolean(urlParam) && modeParam !== 'desktop');
     if (startInStandalone) {
       standaloneMode = true;
       launcherOpen = !appParam;
+      if (urlParam && dom.launcherUrlInput) dom.launcherUrlInput.value = urlParam;
       syncModeClasses();
       dom.bootOverlay.classList.add('is-hidden');
     }
@@ -1417,7 +1786,12 @@
     preloadStaticAssets(!startInStandalone);
 
     if (startInStandalone) {
-      if (appParam) {
+      if (urlParam) {
+        const sz = explicitResParam || { w: 640, h: 500 };
+        mod._cm_init_standalone(sz.w, sz.h, mono ? 0 : 1);
+        openStandaloneLauncher(`Downloading ${urlParam}...`, false);
+        await mountFromUrl(urlParam, { filename: nameParam || '', standalone: true, updateUrl: false });
+      } else if (appParam) {
         const sz = defaultStandaloneSize(appParam);
         mod._cm_init_standalone(sz.w, sz.h, mono ? 0 : 1);
         await launchBySpec(appParam, true, false);
@@ -1442,7 +1816,9 @@
       } else {
         dom.selDisplay.value = 'auto:color';
       }
-      if (demoParam) {
+      if (urlParam) {
+        await mountFromUrl(urlParam, { filename: nameParam || '', standalone: false, updateUrl: false });
+      } else if (demoParam) {
         await launchBySpec(demoParam, false, false);
       }
       prevAppRunning = mod._cm_is_app_running();
@@ -1467,6 +1843,8 @@
         presentFramebuffer();
         return ok === 1;
       },
+      mountUrl: (url, options = {}) => mountFromUrl(url, options),
+      openUrlDialog: (prefill) => openUrlModal(prefill),
       launchPPCDemo: (name) => withCString(name, (p) => mod._cm_launch_ppc_demo(p)) === 1,
       launch68kApp: (name) => withCString(name, (p) => mod._cm_launch_68k_app(p)) === 1,
       stopApp: () => mod._cm_stop_app(),

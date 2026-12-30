@@ -1324,6 +1324,212 @@ TEST(ArchiveExtractorTest, StuffItClassicStuffIt5AndRecursiveSitHqx) {
     EXPECT_EQ(vol5.files[0].resourceFork, s5Rsrc);
 }
 
+static void pushLE16(std::vector<uint8_t>& v, uint16_t x) {
+    v.push_back(static_cast<uint8_t>(x & 0xFFu));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+}
+
+static void pushLE32(std::vector<uint8_t>& v, uint32_t x) {
+    pushLE16(v, static_cast<uint16_t>(x & 0xFFFFu));
+    pushLE16(v, static_cast<uint16_t>((x >> 16) & 0xFFFFu));
+}
+
+struct TestZipSpec {
+    std::string name;
+    std::vector<uint8_t> compData;
+    uint32_t uncompSize = 0;
+    uint16_t method = 0; // 0=store, 8=deflate
+};
+
+static std::vector<uint8_t> buildTestZip(const std::vector<TestZipSpec>& entries) {
+    std::vector<uint8_t> out;
+    std::vector<uint32_t> offsets;
+    for (const auto& e : entries) {
+        offsets.push_back(static_cast<uint32_t>(out.size()));
+        pushLE32(out, 0x04034B50u); // Local file header
+        pushLE16(out, 20);          // version needed
+        pushLE16(out, 0);           // flags
+        pushLE16(out, e.method);
+        pushLE16(out, 0); pushLE16(out, 0); // mod time/date
+        pushLE32(out, 0);           // crc32 (unchecked)
+        pushLE32(out, static_cast<uint32_t>(e.compData.size()));
+        pushLE32(out, e.uncompSize);
+        pushLE16(out, static_cast<uint16_t>(e.name.size()));
+        pushLE16(out, 0);           // extra len
+        out.insert(out.end(), e.name.begin(), e.name.end());
+        out.insert(out.end(), e.compData.begin(), e.compData.end());
+    }
+    uint32_t cdOff = static_cast<uint32_t>(out.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        pushLE32(out, 0x02014B50u); // Central directory header
+        pushLE16(out, 20); pushLE16(out, 20);
+        pushLE16(out, 0);
+        pushLE16(out, e.method);
+        pushLE16(out, 0); pushLE16(out, 0);
+        pushLE32(out, 0);
+        pushLE32(out, static_cast<uint32_t>(e.compData.size()));
+        pushLE32(out, e.uncompSize);
+        pushLE16(out, static_cast<uint16_t>(e.name.size()));
+        pushLE16(out, 0); pushLE16(out, 0);
+        pushLE16(out, 0); pushLE16(out, 0);
+        pushLE32(out, 0);
+        pushLE32(out, offsets[i]);
+        out.insert(out.end(), e.name.begin(), e.name.end());
+    }
+    uint32_t cdSize = static_cast<uint32_t>(out.size()) - cdOff;
+    pushLE32(out, 0x06054B50u); // EOCD
+    pushLE16(out, 0); pushLE16(out, 0);
+    pushLE16(out, static_cast<uint16_t>(entries.size()));
+    pushLE16(out, static_cast<uint16_t>(entries.size()));
+    pushLE32(out, cdSize);
+    pushLE32(out, cdOff);
+    pushLE16(out, 0);
+    return out;
+}
+
+static std::vector<uint8_t> buildAppleDouble(uint32_t fileType, uint32_t creator,
+                                             const std::vector<uint8_t>& rsrcFork) {
+    std::vector<uint8_t> ad;
+    pushBE32(ad, 0x00051607u); // AppleDouble magic
+    pushBE32(ad, 0x00020000u); // version 2
+    ad.insert(ad.end(), 16, 0); // filler
+    pushBE16(ad, 2);            // 2 entries: FinderInfo (9) + ResourceFork (2)
+    uint32_t finderOff = 26u + 24u;
+    uint32_t rsrcOff = finderOff + 32u;
+    pushBE32(ad, 9u); pushBE32(ad, finderOff); pushBE32(ad, 32u);
+    pushBE32(ad, 2u); pushBE32(ad, rsrcOff); pushBE32(ad, static_cast<uint32_t>(rsrcFork.size()));
+    pushBE32(ad, fileType);
+    pushBE32(ad, creator);
+    ad.insert(ad.end(), 24, 0);
+    ad.insert(ad.end(), rsrcFork.begin(), rsrcFork.end());
+    return ad;
+}
+
+static std::vector<uint8_t> buildMinimal68kAppResourceFork() {
+    ResourceFork rf;
+    // CODE 0: 16B header + 8B jump table entry (MOVE.W #1,-(SP); _LoadSeg)
+    std::vector<uint8_t> code0 = {
+        0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x3F, 0x3C, 0x00, 0x01, 0xA9, 0xF0
+    };
+    // CODE 1: 4B header + _ExitToShell (0xA9F4)
+    std::vector<uint8_t> code1 = {0x00, 0x00, 0x00, 0x01, 0xA9, 0xF4};
+    rf.addResource(fourCC("CODE"), 0, code0);
+    rf.addResource(fourCC("CODE"), 1, code1);
+    return rf.serialize();
+}
+
+TEST(ArchiveExtractorTest, ZipDeflateAppleDoubleAndNestedMacRepositoryArchives) {
+    // 1. Clean-room RFC 1951 Deflate: Stored + Fixed Huffman ("HelloHelloHello!")
+    {
+        // Stored block: BFINAL=1, BTYPE=00 -> 0x01, LEN=5, NLEN=0xFFFA, "MacOS"
+        std::vector<uint8_t> stored = {0x01, 0x05, 0x00, 0xFA, 0xFF, 'M', 'a', 'c', 'O', 'S'};
+        std::vector<uint8_t> out;
+        ASSERT_TRUE(ArchiveExtractor::decompressDeflateRaw(stored.data(), stored.size(), 5, out));
+        EXPECT_EQ(std::string(out.begin(), out.end()), "MacOS");
+
+        // Fixed Huffman deflate of "HelloHelloHello!" (RFC 1951 BTYPE=1)
+        std::vector<uint8_t> fixedDeflate = {
+            0xF3, 0x48, 0xCD, 0xC9, 0xC9, 0xF7, 0x80, 0x13, 0x8A, 0x00
+        };
+        ASSERT_TRUE(ArchiveExtractor::decompressDeflateRaw(fixedDeflate.data(), fixedDeflate.size(), 16, out));
+        EXPECT_EQ(std::string(out.begin(), out.end()), "HelloHelloHello!");
+
+        // Dynamic Huffman deflate (RFC 1951 BTYPE=2, 968 bytes -> 208 bytes)
+        std::vector<uint8_t> dynDeflate = {
+            0xED, 0x8F, 0x41, 0x4E, 0xC3, 0x30, 0x14, 0x44, 0xF7, 0x9C, 0x62, 0xD8, 0x15, 0x08, 0xA6, 0x48,
+            0xF4, 0x00, 0x69, 0xBB, 0xA0, 0x8B, 0xA8, 0x88, 0x2C, 0x40, 0x6C, 0x22, 0xC7, 0xFD, 0xC1, 0x5F,
+            0x75, 0x6D, 0xE3, 0xEF, 0x34, 0x2D, 0xA7, 0xC7, 0x52, 0x6F, 0x81, 0xBA, 0x9B, 0x91, 0x66, 0x34,
+            0xF3, 0x1A, 0x6D, 0xD8, 0xE7, 0x20, 0x16, 0xEF, 0x14, 0x83, 0x70, 0x0E, 0xE9, 0x0C, 0xB1, 0x1C,
+            0x05, 0xC6, 0x69, 0x11, 0x36, 0x90, 0x30, 0xE4, 0x49, 0x27, 0x02, 0x7B, 0xA8, 0x5F, 0x8E, 0x15,
+            0x54, 0xC9, 0x55, 0xD0, 0x7E, 0x07, 0x65, 0x7F, 0x4E, 0xD0, 0xC9, 0x58, 0x3E, 0x92, 0x28, 0xAC,
+            0x2E, 0x95, 0x46, 0x1B, 0x8C, 0x3E, 0x6A, 0xB3, 0x17, 0x7C, 0x6D, 0xDE, 0x30, 0x5B, 0xD3, 0xE0,
+            0x74, 0x26, 0x3C, 0xE0, 0xA0, 0xCD, 0xB6, 0x45, 0x1D, 0xA3, 0xA3, 0x75, 0x18, 0x7B, 0x47, 0xE8,
+            0xBA, 0xA6, 0x5E, 0x6D, 0xDB, 0xCF, 0x27, 0xD5, 0xDD, 0xDF, 0x55, 0x68, 0xF3, 0x38, 0x0C, 0x9B,
+            0x8C, 0x67, 0xB5, 0x78, 0x5C, 0xA8, 0xF9, 0x65, 0x66, 0xC9, 0xFE, 0x95, 0x4E, 0x78, 0x51, 0x73,
+            0x24, 0x32, 0x63, 0x92, 0x32, 0xE7, 0xCE, 0xD8, 0x71, 0x71, 0xB9, 0x88, 0xF2, 0xEC, 0x83, 0xFA,
+            0x5A, 0x84, 0x0E, 0x7D, 0xB1, 0x13, 0x67, 0x1B, 0xC6, 0x0C, 0x47, 0xFA, 0xC8, 0xFE, 0x1B, 0xD9,
+            0x12, 0xFA, 0x14, 0x26, 0xA1, 0x74, 0x7B, 0xD3, 0x5C, 0x89, 0xAF, 0xC4, 0xFF, 0x8E, 0xF8, 0x0F
+        };
+        std::string expectedDyn;
+        for (int i = 0; i < 4; ++i) {
+            expectedDyn += "Macintosh Repository ships classic software in .zip, .sit, and .hqx archives. "
+                           "ClassicMac unpacks ZIP (Deflate + macOS AppleDouble __MACOSX/._*), StuffIt 1.5-5.0, "
+                           "and BinHex 4.0 recursively directly in WebAssembly without leaving the browser!\n";
+        }
+        ASSERT_TRUE(ArchiveExtractor::decompressDeflateRaw(dynDeflate.data(), dynDeflate.size(),
+                                                           expectedDyn.size(), out));
+        EXPECT_EQ(std::string(out.begin(), out.end()), expectedDyn);
+    }
+
+    // 2. macOS-zipped Classic Mac app with __MACOSX/._* AppleDouble resource fork & .DS_Store
+    auto appRsrc = buildMinimal68kAppResourceFork();
+    auto adSidecar = buildAppleDouble(fourCC("APPL"), fourCC("TEST"), appRsrc);
+    std::vector<uint8_t> fixedData = {
+        0xF3, 0x48, 0xCD, 0xC9, 0xC9, 0xF7, 0x80, 0x13, 0x8A, 0x00
+    };
+    auto macZip = buildTestZip({
+        {"MyGame/.DS_Store", {1, 2, 3, 4}, 4, 0},
+        {"MyGame/MyGameApp", {}, 0, 0},
+        {"__MACOSX/MyGame/._MyGameApp", adSidecar, static_cast<uint32_t>(adSidecar.size()), 0},
+        {"MyGame/Greeting.txt", fixedData, 16, 8},
+    });
+
+    EXPECT_TRUE(ArchiveExtractor::isArchiveFilename("MyGame.zip"));
+    EXPECT_TRUE(ArchiveExtractor::isArchiveBuffer(macZip, "MyGame.zip"));
+
+    MountedVolume vol;
+    std::string err;
+    ASSERT_TRUE(DiskLoader::loadBuffer(macZip, "MyGame.zip", vol, err)) << err;
+    EXPECT_EQ(vol.format, "ZIP");
+    ASSERT_EQ(vol.files.size(), 2u);
+    EXPECT_EQ(vol.files[0].name, "MyGame/MyGameApp");
+    EXPECT_EQ(vol.files[0].fileType, fourCC("APPL"));
+    EXPECT_EQ(vol.files[0].creator, fourCC("TEST"));
+    EXPECT_TRUE(vol.files[0].executable);
+    EXPECT_EQ(vol.files[0].resourceFork, appRsrc);
+    EXPECT_EQ(vol.files[1].name, "MyGame/Greeting.txt");
+    EXPECT_EQ(std::string(vol.files[1].dataFork.begin(), vol.files[1].dataFork.end()), "HelloHelloHello!");
+
+    // 3. Macintosh Repository style .sit.zip containing inner .sit + companion ReadMe.txt
+    auto innerSit = wrapSitClassicArchive({
+        buildSitClassicEntry(0, 0, "CoolGame", fourCC("APPL"), fourCC("COOL"),
+                             appRsrc, static_cast<uint32_t>(appRsrc.size()), {}, 0)
+    });
+    std::vector<uint8_t> mrNote = {'M', 'a', 'c', 'R', 'e', 'p', 'o'};
+    auto sitZip = buildTestZip({
+        {"MacintoshRepository.txt", mrNote, static_cast<uint32_t>(mrNote.size()), 0},
+        {"CoolGame.sit", innerSit, static_cast<uint32_t>(innerSit.size()), 0},
+    });
+
+    MountedVolume unwrappedSitZip;
+    ASSERT_TRUE(DiskLoader::loadBuffer(sitZip, "CoolGame.sit.zip", unwrappedSitZip, err)) << err;
+    EXPECT_EQ(unwrappedSitZip.format, "StuffIt");
+    ASSERT_GE(unwrappedSitZip.files.size(), 1u);
+    EXPECT_EQ(unwrappedSitZip.files[0].name, "CoolGame");
+    EXPECT_EQ(unwrappedSitZip.files[0].fileType, fourCC("APPL"));
+    EXPECT_TRUE(unwrappedSitZip.files[0].executable);
+    EXPECT_EQ(unwrappedSitZip.files[0].resourceFork, appRsrc);
+
+    // 4. Nested .hqx.zip (with UTF-8 BOM + mixed-case BinHex banner) -> unwraps straight to runnable APPL!
+    auto hqxPayload = buildBinHex4("BinHexGame", fourCC("APPL"), fourCC("BHXG"), {}, appRsrc);
+    std::vector<uint8_t> bomHqx = {0xEFu, 0xBBu, 0xBFu};
+    bomHqx.insert(bomHqx.end(), hqxPayload.begin(), hqxPayload.end());
+    auto hqxZip = buildTestZip({
+        {"BinHexGame.hqx", bomHqx, static_cast<uint32_t>(bomHqx.size()), 0},
+        {"ReadMe.txt", mrNote, static_cast<uint32_t>(mrNote.size()), 0},
+    });
+
+    MountedVolume unwrappedHqxZip;
+    ASSERT_TRUE(DiskLoader::loadBuffer(hqxZip, "BinHexGame.hqx.zip", unwrappedHqxZip, err)) << err;
+    ASSERT_GE(unwrappedHqxZip.files.size(), 1u);
+    EXPECT_EQ(unwrappedHqxZip.files[0].name, "BinHexGame");
+    EXPECT_EQ(unwrappedHqxZip.files[0].fileType, fourCC("APPL"));
+    EXPECT_EQ(unwrappedHqxZip.files[0].resourceFork, appRsrc);
+}
+
 TEST_F(EmulatorFixture, RightClickContextMenuExtractsDownloadedSitArchive) {
     MacDesktop desktop(mem, cpu, qd, tb);
     desktop.reset(true); // Fast boot straight to Desktop

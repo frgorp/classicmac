@@ -3,6 +3,7 @@
 // Usage: node web/verify_wasm.mjs [--dist-dir /path/to/dist] [--out-dir /tmp/dir] [--test-file /path/to/app.sit]
 
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
@@ -198,7 +199,284 @@ async function main() {
   assert(rt.uniqueSampledColors >= 12, `Raytracer looks flat (${rt.uniqueSampledColors} colors)`);
   console.log(`[PASS] Raytracer (PPC): ${rt.w}x${rt.h}, colors=${rt.uniqueSampledColors}, ram=${mod._cm_get_ram_mb()}MB`);
 
-  // 4. Optional real vintage file verification (--test-file)
+function crc16Xmodem(buf) {
+  let crc = 0;
+  for (let i = 0; i < buf.length; ++i) {
+    crc ^= (buf[i] << 8);
+    for (let b = 0; b < 8; ++b) {
+      crc = (crc & 0x8000) ? (((crc << 1) ^ 0x1021) & 0xFFFF) : ((crc << 1) & 0xFFFF);
+    }
+  }
+  return crc;
+}
+
+function crc16Arc(buf) {
+  let crc = 0;
+  for (let i = 0; i < buf.length; ++i) {
+    crc ^= buf[i];
+    for (let b = 0; b < 8; ++b) {
+      crc = (crc & 1) ? (((crc >>> 1) ^ 0xA001) & 0xFFFF) : (crc >>> 1);
+    }
+  }
+  return crc;
+}
+
+// Build a genuine minimal Macintosh Resource Fork containing a runnable 68k app
+// (CODE 0 jump table + CODE 1 calling _WaitNextEvent in a clean 60 Hz event loop).
+function buildRunnable68kResourceFork() {
+  const code0 = Buffer.from([
+    0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x40,
+    0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x20,
+    0x00, 0x00, 0x3F, 0x3C, 0x00, 0x01, 0xA9, 0xF0
+  ]);
+  // CODE 1: 4B header; SUBA.W #16,SP; loop: CLR.W -(SP); MOVE.W #$FFFF,-(SP);
+  // PEA 4(SP); MOVE.L #1,-(SP); CLR.L -(SP); _WaitNextEvent ($A860); ADDQ.L #2,SP; BRA.S loop
+  const code1 = Buffer.from([
+    0x00, 0x00, 0x00, 0x01,
+    0xDE, 0xFC, 0x00, 0x10,
+    0x42, 0x67,
+    0x3F, 0x3C, 0xFF, 0xFF,
+    0x48, 0x6F, 0x00, 0x04,
+    0x2F, 0x3C, 0x00, 0x00, 0x00, 0x01,
+    0x42, 0xA7,
+    0xA8, 0x60,
+    0x54, 0x8F,
+    0x60, 0xEA
+  ]);
+
+  const dataOff = 256;
+  const r0Len = Buffer.alloc(4); r0Len.writeUInt32BE(code0.length, 0);
+  const r1Len = Buffer.alloc(4); r1Len.writeUInt32BE(code1.length, 0);
+  const resData = Buffer.concat([r0Len, code0, r1Len, code1]);
+  const mapOff = dataOff + resData.length;
+
+  // Resource map: 28B map header + 2B typeCountMinus1 + 8B typeEntry('CODE') + 2*12B refEntries
+  const mapLen = 28 + 2 + 8 + 24;
+  const map = Buffer.alloc(mapLen);
+  map.writeUInt16BE(28, 24); // typeListOff
+  map.writeUInt16BE(mapLen, 26); // nameListOff
+  map.writeUInt16BE(0, 28); // 1 type - 1
+  map.write('CODE', 30, 'ascii');
+  map.writeUInt16BE(1, 34); // 2 resources - 1
+  map.writeUInt16BE(10, 36); // refListOff relative to typeListOff (2 + 8 = 10)
+  // Ref 0: id=0, nameOff=-1, attrs=0, dataOff=0
+  map.writeInt16BE(0, 38);
+  map.writeInt16BE(-1, 40);
+  map.writeUInt32BE(0, 42);
+  // Ref 1: id=1, nameOff=-1, attrs=0, dataOff=4+code0.length
+  map.writeInt16BE(1, 50);
+  map.writeInt16BE(-1, 52);
+  map.writeUInt32BE(4 + code0.length, 54);
+
+  const header = Buffer.alloc(256);
+  header.writeUInt32BE(dataOff, 0);
+  header.writeUInt32BE(mapOff, 4);
+  header.writeUInt32BE(resData.length, 8);
+  header.writeUInt32BE(mapLen, 12);
+  return Buffer.concat([header, resData, map]);
+}
+
+function buildAppleDouble(typeStr, creatorStr, rsrcFork) {
+  const finderOff = 26 + 24;
+  const rsrcOff = finderOff + 32;
+  const buf = Buffer.alloc(rsrcOff + rsrcFork.length);
+  buf.writeUInt32BE(0x00051607, 0);
+  buf.writeUInt32BE(0x00020000, 4);
+  buf.writeUInt16BE(2, 24);
+  buf.writeUInt32BE(9, 26); buf.writeUInt32BE(finderOff, 30); buf.writeUInt32BE(32, 34);
+  buf.writeUInt32BE(2, 38); buf.writeUInt32BE(rsrcOff, 42); buf.writeUInt32BE(rsrcFork.length, 46);
+  buf.write(typeStr, finderOff, 'ascii');
+  buf.write(creatorStr, finderOff + 4, 'ascii');
+  rsrcFork.copy(buf, rsrcOff);
+  return buf;
+}
+
+function buildDeflatedZip(entries) {
+  const parts = [];
+  const cdParts = [];
+  let offset = 0;
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    const comp = e.deflate ? zlib.deflateRawSync(e.data) : e.data;
+    const method = e.deflate ? 8 : 0;
+    const c32 = crc32(e.data);
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034B50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(method, 8);
+    lh.writeUInt32LE(c32, 14);
+    lh.writeUInt32LE(comp.length, 18);
+    lh.writeUInt32LE(e.data.length, 22);
+    lh.writeUInt16LE(nameBuf.length, 26);
+    parts.push(lh, nameBuf, comp);
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014B50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(method, 10);
+    cd.writeUInt32LE(c32, 16);
+    cd.writeUInt32LE(comp.length, 20);
+    cd.writeUInt32LE(e.data.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    cdParts.push(cd, nameBuf);
+    offset += lh.length + nameBuf.length + comp.length;
+  }
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054B50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...parts, cdBuf, eocd]);
+}
+
+function buildSitClassic(appName, typeStr, creatorStr, rsrcFork, dataFork = Buffer.alloc(0)) {
+  const entHdr = Buffer.alloc(112);
+  entHdr[0] = 0; entHdr[1] = 0; // stored
+  entHdr[2] = appName.length;
+  entHdr.write(appName, 3, 'ascii');
+  entHdr.write(typeStr, 66, 'ascii');
+  entHdr.write(creatorStr, 70, 'ascii');
+  entHdr.writeUInt32BE(rsrcFork.length, 84);
+  entHdr.writeUInt32BE(dataFork.length, 88);
+  entHdr.writeUInt32BE(rsrcFork.length, 92);
+  entHdr.writeUInt32BE(dataFork.length, 96);
+  entHdr.writeUInt16BE(crc16Arc(rsrcFork), 100);
+  entHdr.writeUInt16BE(crc16Arc(dataFork), 102);
+  entHdr.writeUInt16BE(crc16Arc(entHdr.subarray(0, 110)), 110);
+  const totalLen = 22 + 112 + rsrcFork.length + dataFork.length;
+  const sitHdr = Buffer.alloc(22);
+  sitHdr.write('SIT!', 0, 'ascii');
+  sitHdr.writeUInt16BE(1, 4);
+  sitHdr.writeUInt32BE(totalLen, 6);
+  sitHdr.write('rLau', 10, 'ascii');
+  sitHdr[14] = 1;
+  return Buffer.concat([sitHdr, entHdr, rsrcFork, dataFork]);
+}
+
+function buildBinHex4(appName, typeStr, creatorStr, dataFork, rsrcFork) {
+  const alpha = '!"#$%&\'()*+,-012345689@ABCDEFGHIJKLMNPQRSTUVXYZ[`abcdefhijklmpqr';
+  const hdr = Buffer.alloc(1 + appName.length + 1 + 20);
+  hdr[0] = appName.length;
+  hdr.write(appName, 1, 'ascii');
+  const o = 2 + appName.length;
+  hdr.write(typeStr, o, 'ascii');
+  hdr.write(creatorStr, o + 4, 'ascii');
+  hdr.writeUInt32BE(dataFork.length, o + 10);
+  hdr.writeUInt32BE(rsrcFork.length, o + 14);
+  hdr.writeUInt16BE(crc16Xmodem(hdr.subarray(0, o + 18)), o + 18);
+  const dCrc = Buffer.alloc(2); dCrc.writeUInt16BE(crc16Xmodem(dataFork), 0);
+  const rCrc = Buffer.alloc(2); rCrc.writeUInt16BE(crc16Xmodem(rsrcFork), 0);
+  const raw = Buffer.concat([hdr, dataFork, dCrc, rsrcFork, rCrc]);
+
+  // Escape literal 0x90 bytes for RLE90
+  const rle = [];
+  for (const b of raw) {
+    rle.push(b);
+    if (b === 0x90) rle.push(0x00);
+  }
+  let out = '(This file must be converted with BinHex 4.0)\r\n:';
+  let acc = 0, bits = 0, col = 1;
+  for (const b of rle) {
+    acc = (acc << 8) | b;
+    bits += 8;
+    while (bits >= 6) {
+      bits -= 6;
+      out += alpha[(acc >>> bits) & 0x3F];
+      if (++col >= 64) { out += '\r\n'; col = 0; }
+    }
+  }
+  if (bits > 0) out += alpha[(acc << (6 - bits)) & 0x3F];
+  out += ':\r\n';
+  return Buffer.from(out, 'ascii');
+}
+
+  // 4. Direct Macintosh Repository Archive Tests in WebAssembly (.zip, .sit, .sit.zip, .hqx)
+  {
+    const rsrc = buildRunnable68kResourceFork();
+    const cases = [
+      {
+        file: 'MacRepoApp.zip',
+        bytes: buildDeflatedZip([
+          { name: 'MacRepoApp/Demo68k', data: Buffer.alloc(0), deflate: false },
+          { name: '__MACOSX/MacRepoApp/._Demo68k', data: buildAppleDouble('APPL', 'MRZP', rsrc), deflate: true },
+          { name: 'MacRepoApp/.DS_Store', data: Buffer.from('junk'), deflate: false }
+        ])
+      },
+      {
+        file: 'MacRepoApp.sit',
+        bytes: buildSitClassic('SitDemo68k', 'APPL', 'MRST', rsrc)
+      },
+      {
+        file: 'MacRepoWrapped.sit.zip',
+        bytes: buildDeflatedZip([
+          { name: 'MacintoshRepository.txt', data: Buffer.from('Downloaded from Macintosh Repository'), deflate: true },
+          { name: 'NestedDemo.sit', data: buildSitClassic('NestedSit68k', 'APPL', 'MRNZ', rsrc), deflate: true }
+        ])
+      },
+      {
+        file: 'MacRepoApp.hqx',
+        bytes: buildBinHex4('HqxDemo68k', 'APPL', 'MRHQ', Buffer.alloc(0), rsrc)
+      }
+    ];
+
+    for (const tc of cases) {
+      assert(mod._cm_init_standalone(512, 342, 1) === 1, `init_standalone failed for ${tc.file}`);
+      const dropPath = `/drops/${tc.file}`;
+      mod.FS.writeFile(dropPath, tc.bytes);
+      const ok = withCStr(mod, dropPath, (p) => mod._cm_mount_file(p, 1));
+      assert(ok === 1, `Failed to mount & launch ${tc.file}: ${mod.UTF8ToString(mod._cm_get_status())}`);
+      for (let i = 0; i < 12; ++i) mod._cm_tick();
+      assert(mod._cm_is_app_running() === 1, `Expected 68k app running from ${tc.file}, status=${mod.UTF8ToString(mod._cm_get_status())}`);
+      const activeName = mod.UTF8ToString(mod._cm_get_active_app());
+      mod._cm_stop_app();
+      assert(mod._cm_is_app_running() === 0, `Failed to stop app from ${tc.file}`);
+      console.log(`[PASS] Direct archive launch (${tc.file}) -> ran ${activeName} in Standalone WASM`);
+    }
+
+    // 4b. Verify HTTP URL download -> magic-byte extensionless & Content-Disposition launch
+    const extensionlessZip = buildDeflatedZip([
+      { name: 'RemoteGame/UrlDemo68k', data: Buffer.alloc(0), deflate: false },
+      { name: '__MACOSX/RemoteGame/._UrlDemo68k', data: buildAppleDouble('APPL', 'MRUR', rsrc), deflate: true }
+    ]);
+    const srv = http.createServer((req, res) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      if (req.url === '/dl/98765') {
+        res.setHeader('Content-Disposition', 'attachment; filename="RemoteGame.zip"');
+        res.end(extensionlessZip);
+      } else {
+        res.statusCode = 404;
+        res.end('Not Found');
+      }
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = srv.address();
+      const resp = await fetch(`http://127.0.0.1:${port}/dl/98765`);
+      assert(resp.ok, `Expected HTTP 200 from local URL server, got ${resp.status}`);
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      assert(mod._cm_init_standalone(512, 342, 1) === 1, 'init_standalone failed for HTTP URL test');
+      // Intentionally mount with opaque extensionless name to verify magic-byte sniffing too!
+      mod.FS.writeFile('/drops/remote_binary.bin', bytes);
+      const ok = withCStr(mod, '/drops/remote_binary.bin', (p) => mod._cm_mount_file(p, 1));
+      assert(ok === 1, `Failed to mount fetched URL binary: ${mod.UTF8ToString(mod._cm_get_status())}`);
+      for (let i = 0; i < 12; ++i) mod._cm_tick();
+      assert(mod._cm_is_app_running() === 1, 'Expected 68k app running after HTTP URL fetch');
+      const activeName = mod.UTF8ToString(mod._cm_get_active_app());
+      mod._cm_stop_app();
+      console.log(`[PASS] HTTP URL fetch & launch (/dl/98765) -> ran ${activeName} in Standalone WASM`);
+    } finally {
+      srv.close();
+    }
+
+    // Restore desktop mode for subsequent checks
+    assert(mod._cm_init(1024, 684, 1, 1) === 1, 'Failed to restore desktop after archive tests');
+  }
+
+  // 5. Optional real vintage file verification (--test-file)
   if (opts.testFile && fs.existsSync(opts.testFile)) {
     const base = path.basename(opts.testFile);
     mod.FS.writeFile(`/drops/${base}`, fs.readFileSync(opts.testFile));

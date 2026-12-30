@@ -18,6 +18,14 @@ static uint32_t rd32BE(const uint8_t* p) {
     return (static_cast<uint32_t>(rd16BE(p)) << 16) | rd16BE(p + 2);
 }
 
+static uint16_t rd16LE(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+static uint32_t rd32LE(const uint8_t* p) {
+    return static_cast<uint32_t>(rd16LE(p)) | (static_cast<uint32_t>(rd16LE(p + 2)) << 16);
+}
+
 static std::string toLowerCopy(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
@@ -90,6 +98,26 @@ struct BitReaderLE {
             (void)readBits(step);
             n -= step;
         }
+    }
+
+    void alignToByte() {
+        int rem = bitCount & 7;
+        if (rem != 0) {
+            bitBuf >>= rem;
+            bitCount -= rem;
+        }
+    }
+
+    bool readAlignedByte(uint8_t& out) {
+        if (bitCount >= 8) {
+            out = static_cast<uint8_t>(bitBuf & 0xFFu);
+            bitBuf >>= 8;
+            bitCount -= 8;
+            return true;
+        }
+        if (bytePos >= size) return false;
+        out = data[bytePos++];
+        return true;
     }
 };
 
@@ -639,12 +667,49 @@ static bool isStuffIt5At(const std::vector<uint8_t>& raw, size_t off) {
     return p[82] == 5;
 }
 
+static bool findZipEOCD(const std::vector<uint8_t>& raw, size_t& outEocdOff) {
+    if (raw.size() < 22) return false;
+    size_t minOff = (raw.size() > 65557u) ? (raw.size() - 65557u) : 0u;
+    for (size_t pos = raw.size() - 22u;; --pos) {
+        if (raw[pos] == 0x50u && raw[pos + 1] == 0x4Bu &&
+            raw[pos + 2] == 0x05u && raw[pos + 3] == 0x06u) {
+            uint16_t commentLen = rd16LE(raw.data() + pos + 20);
+            if (pos + 22u + commentLen == raw.size()) {
+                uint32_t cdSize = rd32LE(raw.data() + pos + 12);
+                uint32_t cdOff  = rd32LE(raw.data() + pos + 16);
+                if (static_cast<uint64_t>(cdOff) + static_cast<uint64_t>(cdSize) <= pos) {
+                    outEocdOff = pos;
+                    return true;
+                }
+            }
+        }
+        if (pos == minOff) break;
+    }
+    return false;
+}
+
+static bool isZipBuffer(const std::vector<uint8_t>& raw) {
+    if (raw.size() < 22) return false;
+    size_t eocd = 0;
+    if (findZipEOCD(raw, eocd)) return true;
+    // Fallback for streamed/truncated ZIP starting directly with a Local File Header
+    if (raw.size() >= 30 &&
+        raw[0] == 0x50u && raw[1] == 0x4Bu && raw[2] == 0x03u && raw[3] == 0x04u) {
+        uint16_t nameLen = rd16LE(raw.data() + 26);
+        uint16_t method  = rd16LE(raw.data() + 8);
+        if (nameLen > 0 && nameLen <= 1024 && (method == 0u || method == 8u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool findStuffItHeader(const std::vector<uint8_t>& raw, size_t& outOff, bool& outIsSit5) {
     if (isStuffIt5At(raw, 0)) { outOff = 0; outIsSit5 = true; return true; }
     if (isStuffItClassicAt(raw, 0)) { outOff = 0; outIsSit5 = false; return true; }
 
-    // Scan first 64 KB for embedded StuffIt archive inside .sea / self-extracting stubs
-    size_t limit = std::min<size_t>(raw.size(), 65536u);
+    // Scan first 512 KB for embedded StuffIt archive inside 68k/PPC/Fat .sea self-extracting stubs
+    size_t limit = std::min<size_t>(raw.size(), 524288u);
     for (size_t i = 1; i + 22 <= limit; ++i) {
         if (raw[i] == 'S') {
             if (isStuffIt5At(raw, i)) { outOff = i; outIsSit5 = true; return true; }
@@ -656,15 +721,23 @@ static bool findStuffItHeader(const std::vector<uint8_t>& raw, size_t& outOff, b
 
 static bool looksLikeBinHex(const std::vector<uint8_t>& raw) {
     if (raw.size() < 32) return false;
-    size_t scanLen = std::min<size_t>(raw.size(), 4096u);
-    std::string head(reinterpret_cast<const char*>(raw.data()), scanLen);
-    if (head.find("(This file must be converted with BinHex") != std::string::npos) return true;
+    size_t start = 0;
+    if (raw.size() >= 3 && raw[0] == 0xEFu && raw[1] == 0xBBu && raw[2] == 0xBFu) {
+        start = 3;
+    }
+    size_t scanLen = std::min<size_t>(raw.size() - start, 8192u);
+    std::string head(reinterpret_cast<const char*>(raw.data() + start), scanLen);
+    std::string lowHead = toLowerCopy(head);
+    if (lowHead.find("must be converted with binhex") != std::string::npos) return true;
     // Also tolerate stripped BinHex starting directly with ':' and valid 64-char alphabet
-    size_t pos = 0;
-    while (pos < scanLen && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\r' || raw[pos] == '\n')) pos++;
-    if (pos < scanLen && raw[pos] == ':') {
-        size_t colon2 = head.find(':', pos + 1);
-        if (colon2 != std::string::npos && colon2 - pos >= 24) return true;
+    size_t pos = start;
+    while (pos < start + scanLen &&
+           (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\r' || raw[pos] == '\n')) {
+        pos++;
+    }
+    if (pos < start + scanLen && raw[pos] == ':') {
+        size_t colon2 = head.find(':', (pos - start) + 1);
+        if (colon2 != std::string::npos && colon2 - (pos - start) >= 24) return true;
     }
     return false;
 }
@@ -704,21 +777,24 @@ uint16_t ArchiveExtractor::crc16Arc(const uint8_t* data, size_t len, uint16_t in
 // =========================================================================
 
 bool ArchiveExtractor::isArchiveFilename(const std::string& filename) {
-    return hasEndingCI(filename, ".sit") ||
+    return hasEndingCI(filename, ".zip") ||
+           hasEndingCI(filename, ".sit") ||
            hasEndingCI(filename, ".hqx") ||
            hasEndingCI(filename, ".sea");
 }
 
 bool ArchiveExtractor::isArchiveBuffer(const std::vector<uint8_t>& raw, const std::string& filename) {
+    if (isZipBuffer(raw)) return true;
     size_t off = 0;
     bool isSit5 = false;
     if (findStuffItHeader(raw, off, isSit5)) return true;
     if (looksLikeBinHex(raw)) return true;
 
-    // Check if this is a MacBinary wrapper around a .sit / .sea / .hqx archive!
+    // Check if this is a MacBinary wrapper around a .zip / .sit / .sea / .hqx archive!
     MacFileRecord mb;
     if (DiskLoader::parseMacBinary(raw, mb)) {
         if (!mb.dataFork.empty()) {
+            if (isZipBuffer(mb.dataFork)) return true;
             if (findStuffItHeader(mb.dataFork, off, isSit5)) return true;
             if (looksLikeBinHex(mb.dataFork)) return true;
         }
@@ -727,6 +803,172 @@ bool ArchiveExtractor::isArchiveBuffer(const std::vector<uint8_t>& raw, const st
 
     (void)filename;
     return false;
+}
+
+// =========================================================================
+// Codec 0 (ZIP): Clean-Room RFC 1951 Raw DEFLATE Decompressor
+// =========================================================================
+
+bool ArchiveExtractor::decompressDeflateRaw(const uint8_t* src, size_t srcLen, size_t expectedLen,
+                                            std::vector<uint8_t>& out, size_t maxOut) {
+    out.clear();
+    size_t cap = std::min(maxOut, kMaxExtractBytes);
+    if (expectedLen > cap) return false;
+    if (expectedLen > 0) out.reserve(expectedLen);
+
+    static const int kLenBase[29] = {
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+    };
+    static const int kLenExtra[29] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+    };
+    static const int kDistBase[30] = {
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+    };
+    static const int kDistExtra[30] = {
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+    };
+    static const int kCodeLenOrder[19] = {
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+    };
+
+    BitReaderLE br(src, srcLen);
+    PrefixTree fixedLitTree, fixedDistTree;
+    bool fixedBuilt = false;
+
+    auto ensureFixedTrees = [&]() {
+        if (fixedBuilt) return;
+        int litLens[288];
+        for (int i = 0; i <= 143; ++i) litLens[i] = 8;
+        for (int i = 144; i <= 255; ++i) litLens[i] = 9;
+        for (int i = 256; i <= 279; ++i) litLens[i] = 7;
+        for (int i = 280; i <= 287; ++i) litLens[i] = 8;
+        fixedLitTree.buildFromLengths(litLens, 288, 15);
+
+        int distLens[32];
+        for (int i = 0; i < 32; ++i) distLens[i] = 5;
+        fixedDistTree.buildFromLengths(distLens, 32, 15);
+        fixedBuilt = true;
+    };
+
+    PrefixTree dynLitTree, dynDistTree, codeLenTree;
+
+    for (;;) {
+        int bfinal = br.readBit();
+        if (bfinal < 0) return false;
+        int btype = static_cast<int>(br.readBits(2));
+
+        if (btype == 0) {
+            // Stored (uncompressed) block
+            br.alignToByte();
+            uint8_t b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+            if (!br.readAlignedByte(b0) || !br.readAlignedByte(b1) ||
+                !br.readAlignedByte(b2) || !br.readAlignedByte(b3)) {
+                return false;
+            }
+            uint16_t len = static_cast<uint16_t>(b0 | (static_cast<uint16_t>(b1) << 8));
+            uint16_t nlen = static_cast<uint16_t>(b2 | (static_cast<uint16_t>(b3) << 8));
+            if (static_cast<uint16_t>(len ^ 0xFFFFu) != nlen) return false;
+            if (out.size() + len > cap) return false;
+            for (uint16_t i = 0; i < len; ++i) {
+                uint8_t v = 0;
+                if (!br.readAlignedByte(v)) return false;
+                out.push_back(v);
+            }
+        } else if (btype == 1 || btype == 2) {
+            const PrefixTree* litTree = nullptr;
+            const PrefixTree* distTree = nullptr;
+            bool hasDistTree = true;
+
+            if (btype == 1) {
+                ensureFixedTrees();
+                litTree = &fixedLitTree;
+                distTree = &fixedDistTree;
+            } else {
+                int hlit  = static_cast<int>(br.readBits(5)) + 257;
+                int hdist = static_cast<int>(br.readBits(5)) + 1;
+                int hclen = static_cast<int>(br.readBits(4)) + 4;
+                if (hlit > 286 || hdist > 30) return false;
+
+                int clLengths[19] = {};
+                for (int i = 0; i < hclen; ++i) {
+                    clLengths[kCodeLenOrder[i]] = static_cast<int>(br.readBits(3));
+                }
+                if (!codeLenTree.buildFromLengths(clLengths, 19, 7)) return false;
+
+                int totalCodes = hlit + hdist;
+                int allLens[320] = {};
+                int idx = 0;
+                while (idx < totalCodes) {
+                    int sym = codeLenTree.decodeLE(br);
+                    if (sym < 0) return false;
+                    if (sym < 16) {
+                        allLens[idx++] = sym;
+                    } else if (sym == 16) {
+                        if (idx == 0) return false;
+                        int rep = static_cast<int>(br.readBits(2)) + 3;
+                        int prev = allLens[idx - 1];
+                        if (idx + rep > totalCodes) return false;
+                        for (int r = 0; r < rep; ++r) allLens[idx++] = prev;
+                    } else if (sym == 17) {
+                        int rep = static_cast<int>(br.readBits(3)) + 3;
+                        if (idx + rep > totalCodes) return false;
+                        for (int r = 0; r < rep; ++r) allLens[idx++] = 0;
+                    } else if (sym == 18) {
+                        int rep = static_cast<int>(br.readBits(7)) + 11;
+                        if (idx + rep > totalCodes) return false;
+                        for (int r = 0; r < rep; ++r) allLens[idx++] = 0;
+                    } else {
+                        return false;
+                    }
+                }
+                if (allLens[256] == 0) return false;
+                if (!dynLitTree.buildFromLengths(allLens, hlit, 15)) return false;
+                hasDistTree = dynDistTree.buildFromLengths(allLens + hlit, hdist, 15);
+                litTree = &dynLitTree;
+                distTree = &dynDistTree;
+            }
+
+            for (;;) {
+                int sym = litTree->decodeLE(br);
+                if (sym < 0) return false;
+                if (sym < 256) {
+                    if (out.size() >= cap) return false;
+                    out.push_back(static_cast<uint8_t>(sym));
+                } else if (sym == 256) {
+                    break;
+                } else if (sym <= 285) {
+                    int li = sym - 257;
+                    int matchLen = kLenBase[li] + static_cast<int>(br.readBits(kLenExtra[li]));
+                    if (!hasDistTree) return false;
+                    int dsym = distTree->decodeLE(br);
+                    if (dsym < 0 || dsym >= 30) return false;
+                    size_t dist = static_cast<size_t>(kDistBase[dsym]) +
+                                  static_cast<size_t>(br.readBits(kDistExtra[dsym]));
+                    if (dist == 0 || dist > out.size()) return false;
+                    if (out.size() + static_cast<size_t>(matchLen) > cap) return false;
+                    for (int k = 0; k < matchLen; ++k) {
+                        out.push_back(out[out.size() - dist]);
+                    }
+                } else {
+                    return false;
+                }
+            }
+        } else {
+            return false; // Reserved BTYPE 3
+        }
+
+        if (bfinal != 0) break;
+    }
+
+    if (expectedLen > 0 && out.size() != expectedLen) {
+        return false;
+    }
+    return true;
 }
 
 // =========================================================================
@@ -1272,15 +1514,19 @@ bool ArchiveExtractor::extractBinHex(const std::vector<uint8_t>& raw, MacFileRec
         lut[static_cast<uint8_t>(kBinHexAlphabet[i])] = static_cast<int8_t>(i);
     }
 
-    // Locate starting ':' (prefer after standard BinHex 4.0 banner if present)
+    // Locate starting ':' (prefer after standard BinHex 4.0 banner if present; tolerate UTF-8 BOM & case variants)
     size_t searchFrom = 0;
-    const char* banner = "(This file must be converted with BinHex";
-    size_t bannerLen = std::strlen(banner);
-    if (raw.size() > bannerLen) {
-        auto it = std::search(raw.begin(), raw.end(), banner, banner + bannerLen);
-        if (it != raw.end()) {
-            searchFrom = static_cast<size_t>(it - raw.begin()) + bannerLen;
-            // Skip to end of banner line
+    if (raw.size() >= 3 && raw[0] == 0xEFu && raw[1] == 0xBBu && raw[2] == 0xBFu) {
+        searchFrom = 3;
+    }
+    const std::string needle = "must be converted with binhex";
+    if (raw.size() - searchFrom > needle.size()) {
+        size_t headLimit = std::min<size_t>(raw.size() - searchFrom, 8192u);
+        std::string headLow = toLowerCopy(
+            std::string(reinterpret_cast<const char*>(raw.data() + searchFrom), headLimit));
+        size_t bpos = headLow.find(needle);
+        if (bpos != std::string::npos) {
+            searchFrom += bpos + needle.size();
             while (searchFrom < raw.size() && raw[searchFrom] != '\r' && raw[searchFrom] != '\n') {
                 searchFrom++;
             }
@@ -1384,6 +1630,7 @@ bool ArchiveExtractor::extractBinHex(const std::vector<uint8_t>& raw, MacFileRec
     outFile.name.assign(reinterpret_cast<const char*>(&decoded[1]), nameLen);
     outFile.fileType = fileType;
     outFile.creator  = creator;
+    outFile.executable = (fileType == fourCC("APPL"));
     if (dataLen > 0) {
         outFile.dataFork.assign(decoded.begin() + static_cast<ptrdiff_t>(dataStart),
                                 decoded.begin() + static_cast<ptrdiff_t>(dataStart + dataLen));
@@ -1471,6 +1718,7 @@ bool ArchiveExtractor::extractStuffItClassic(const std::vector<uint8_t>& raw, si
         }
         f.fileType = fileType;
         f.creator  = creator;
+        f.executable = (fileType == fourCC("APPL"));
 
         std::string forkErr;
         bool ok = true;
@@ -1655,6 +1903,7 @@ bool ArchiveExtractor::extractStuffIt5(const std::vector<uint8_t>& raw, size_t b
         f.name     = fullName;
         f.fileType = fileType;
         f.creator  = creator;
+        f.executable = (fileType == fourCC("APPL"));
 
         std::string forkErr;
         bool ok = true;
@@ -1750,14 +1999,512 @@ static bool tryStitchAladdinSegments(const MountedVolume& vol,
 }
 
 // =========================================================================
-// Unified Recursive Extractor (.sit, .hqx, .sea, .sit.hqx, .sit.bin, etc.)
+// AppleDouble (0x00051607) & AppleSingle (0x00051600) Parser
+// (Preserves Finder Type/Creator + Resource Fork from macOS __MACOSX/._* ZIPs!)
+// =========================================================================
+
+bool ArchiveExtractor::parseAppleDouble(const std::vector<uint8_t>& raw, uint32_t& outFileType,
+                                        uint32_t& outCreator, std::vector<uint8_t>& outRsrcFork,
+                                        std::vector<uint8_t>* outDataFork) {
+    if (raw.size() < 26) return false;
+    uint32_t magic = rd32BE(raw.data());
+    if (magic != 0x00051607u && magic != 0x00051600u) return false;
+    uint32_t version = rd32BE(raw.data() + 4);
+    if (version != 0x00010000u && version != 0x00020000u) return false;
+    uint16_t numEntries = rd16BE(raw.data() + 24);
+    if (numEntries == 0 || numEntries > 64) return false;
+    if (26u + static_cast<size_t>(numEntries) * 12u > raw.size()) return false;
+
+    bool foundAny = false;
+    for (uint16_t i = 0; i < numEntries; ++i) {
+        size_t eoff = 26u + static_cast<size_t>(i) * 12u;
+        uint32_t entryId = rd32BE(raw.data() + eoff + 0);
+        uint32_t offset  = rd32BE(raw.data() + eoff + 4);
+        uint32_t length  = rd32BE(raw.data() + eoff + 8);
+        if (static_cast<uint64_t>(offset) + static_cast<uint64_t>(length) > raw.size()) continue;
+        if (entryId == 9u && length >= 8u) {
+            // Finder Info: 4-byte Type + 4-byte Creator
+            outFileType = rd32BE(raw.data() + offset + 0);
+            outCreator  = rd32BE(raw.data() + offset + 4);
+            foundAny = true;
+        } else if (entryId == 2u && length > 0u && length <= kMaxExtractBytes) {
+            // Resource Fork
+            outRsrcFork.assign(raw.begin() + static_cast<ptrdiff_t>(offset),
+                               raw.begin() + static_cast<ptrdiff_t>(offset + length));
+            foundAny = true;
+        } else if (entryId == 1u && magic == 0x00051600u && outDataFork && length <= kMaxExtractBytes) {
+            // Data Fork (AppleSingle)
+            outDataFork->assign(raw.begin() + static_cast<ptrdiff_t>(offset),
+                                raw.begin() + static_cast<ptrdiff_t>(offset + length));
+            foundAny = true;
+        }
+    }
+    return foundAny;
+}
+
+// =========================================================================
+// ZIP Archive Parser (Stored + RFC 1951 Deflate + macOS AppleDouble Merge)
+// =========================================================================
+
+static std::string normalizeZipEntryPath(const std::string& rawPath) {
+    std::string s;
+    s.reserve(rawPath.size());
+    for (char c : rawPath) {
+        s.push_back(c == '\\' ? '/' : c);
+    }
+    while (s.size() >= 2 && s[0] == '.' && s[1] == '/') s.erase(0, 2);
+    while (!s.empty() && s.front() == '/') s.erase(0, 1);
+
+    // Split and drop unsafe ".." or "." path components
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t sl = s.find('/', pos);
+        std::string seg = (sl == std::string::npos) ? s.substr(pos) : s.substr(pos, sl - pos);
+        if (seg == "..") {
+            if (!parts.empty()) parts.pop_back();
+        } else if (!seg.empty() && seg != ".") {
+            parts.push_back(std::move(seg));
+        }
+        if (sl == std::string::npos) break;
+        pos = sl + 1;
+    }
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out.push_back('/');
+        out += parts[i];
+    }
+    return out;
+}
+
+bool ArchiveExtractor::extractZip(const std::vector<uint8_t>& raw, const std::string& archiveName,
+                                  MountedVolume& outVol, std::string& errorMsg) {
+    struct ZipItem {
+        std::string name;
+        uint16_t method = 0;
+        uint16_t flags = 0;
+        uint32_t compSize = 0;
+        uint32_t uncompSize = 0;
+        size_t dataOffset = 0;
+    };
+
+    std::vector<ZipItem> items;
+    size_t eocdOff = 0;
+    if (findZipEOCD(raw, eocdOff)) {
+        uint16_t totalEntries = rd16LE(raw.data() + eocdOff + 10);
+        uint32_t cdSize       = rd32LE(raw.data() + eocdOff + 12);
+        uint32_t cdOff        = rd32LE(raw.data() + eocdOff + 16);
+        size_t cdEnd          = static_cast<size_t>(cdOff) + static_cast<size_t>(cdSize);
+        size_t pos            = cdOff;
+        int guard = 0;
+        while (pos + 46u <= cdEnd && pos + 46u <= raw.size() && guard++ < 4096) {
+            if (rd32LE(raw.data() + pos) != 0x02014B50u) break;
+            uint16_t flags      = rd16LE(raw.data() + pos + 8);
+            uint16_t method     = rd16LE(raw.data() + pos + 10);
+            uint32_t compSize   = rd32LE(raw.data() + pos + 20);
+            uint32_t uncompSize = rd32LE(raw.data() + pos + 24);
+            uint16_t nameLen    = rd16LE(raw.data() + pos + 28);
+            uint16_t extraLen   = rd16LE(raw.data() + pos + 30);
+            uint16_t commentLen = rd16LE(raw.data() + pos + 32);
+            uint32_t lhOff      = rd32LE(raw.data() + pos + 42);
+            size_t nextPos = pos + 46u + nameLen + extraLen + commentLen;
+            if (nextPos > raw.size()) break;
+
+            std::string entryName(reinterpret_cast<const char*>(raw.data() + pos + 46u), nameLen);
+            pos = nextPos;
+            if (entryName.empty() || entryName.back() == '/') continue;
+            if (static_cast<size_t>(lhOff) + 30u > raw.size()) continue;
+            if (rd32LE(raw.data() + lhOff) != 0x04034B50u) continue;
+            uint16_t lfNameLen  = rd16LE(raw.data() + lhOff + 26);
+            uint16_t lfExtraLen = rd16LE(raw.data() + lhOff + 28);
+            size_t dataStart    = static_cast<size_t>(lhOff) + 30u + lfNameLen + lfExtraLen;
+            if (dataStart + static_cast<size_t>(compSize) > raw.size()) continue;
+
+            items.push_back({std::move(entryName), method, flags, compSize, uncompSize, dataStart});
+            if (totalEntries > 0 && items.size() >= 4096u) break;
+        }
+    } else {
+        // Local File Header sequential fallback
+        size_t pos = 0;
+        int guard = 0;
+        while (pos + 30u <= raw.size() && guard++ < 4096) {
+            if (rd32LE(raw.data() + pos) != 0x04034B50u) break;
+            uint16_t flags      = rd16LE(raw.data() + pos + 6);
+            uint16_t method     = rd16LE(raw.data() + pos + 8);
+            uint32_t compSize   = rd32LE(raw.data() + pos + 18);
+            uint32_t uncompSize = rd32LE(raw.data() + pos + 22);
+            uint16_t nameLen    = rd16LE(raw.data() + pos + 26);
+            uint16_t extraLen   = rd16LE(raw.data() + pos + 28);
+            size_t dataStart    = pos + 30u + nameLen + extraLen;
+            if (dataStart + static_cast<size_t>(compSize) > raw.size()) break;
+
+            std::string entryName(reinterpret_cast<const char*>(raw.data() + pos + 30u), nameLen);
+            pos = dataStart + compSize;
+            if (!entryName.empty() && entryName.back() != '/') {
+                items.push_back({std::move(entryName), method, flags, compSize, uncompSize, dataStart});
+            }
+        }
+    }
+
+    if (items.empty()) {
+        errorMsg = "ZIP archive contains no extractable entries.";
+        return false;
+    }
+
+    outVol = MountedVolume{};
+    outVol.name = archiveName.empty() ? "ZIP Archive" : stripExtension(archiveName);
+    outVol.format = "ZIP";
+    outVol.totalBytes = 0;
+
+    struct SidecarInfo {
+        uint32_t fileType = 0;
+        uint32_t creator = 0;
+        std::vector<uint8_t> rsrcFork;
+    };
+    std::vector<std::pair<std::string, SidecarInfo>> sidecars;
+    int skippedEncrypted = 0;
+    int skippedUnsupported = 0;
+    static constexpr size_t kMaxZipVolumeBytes = 128u * 1024u * 1024u;
+    size_t totalExtracted = 0;
+
+    auto leafNameOf = [](const std::string& p) -> std::string {
+        size_t sl = p.find_last_of('/');
+        return (sl == std::string::npos) ? p : p.substr(sl + 1);
+    };
+
+    for (const auto& it : items) {
+        if (it.flags & 0x0001u) {
+            skippedEncrypted++;
+            continue;
+        }
+        std::string norm = normalizeZipEntryPath(it.name);
+        if (norm.empty()) continue;
+
+        std::string leaf = leafNameOf(norm);
+        std::string leafLow = toLowerCopy(leaf);
+        if (leafLow == ".ds_store" || leafLow == "thumbs.db" || leafLow == "desktop.ini") {
+            continue;
+        }
+
+        bool inMacOsxDir = (norm.size() >= 9 && norm.compare(0, 9, "__MACOSX/") == 0);
+        bool isDotUnderscore = (leaf.size() >= 3 && leaf[0] == '.' && leaf[1] == '_');
+        if (inMacOsxDir && !isDotUnderscore) {
+            continue; // Skip non-AppleDouble junk inside __MACOSX/
+        }
+
+        if (it.uncompSize > kMaxExtractBytes || totalExtracted + it.uncompSize > kMaxZipVolumeBytes) {
+            skippedUnsupported++;
+            continue;
+        }
+
+        std::vector<uint8_t> payload;
+        bool ok = false;
+        if (it.method == 0u) {
+            size_t len = (it.uncompSize > 0) ? std::min<size_t>(it.compSize, it.uncompSize) : it.compSize;
+            payload.assign(raw.begin() + static_cast<ptrdiff_t>(it.dataOffset),
+                           raw.begin() + static_cast<ptrdiff_t>(it.dataOffset + len));
+            ok = true;
+        } else if (it.method == 8u) {
+            ok = decompressDeflateRaw(raw.data() + it.dataOffset, it.compSize, it.uncompSize, payload);
+        } else {
+            skippedUnsupported++;
+            if (errorMsg.empty()) {
+                errorMsg = "ZIP entry uses unsupported compression method " + std::to_string(it.method) + ".";
+            }
+            continue;
+        }
+
+        if (!ok) {
+            skippedUnsupported++;
+            if (errorMsg.empty()) errorMsg = "ZIP DEFLATE decompression failed for " + leaf + ".";
+            continue;
+        }
+        totalExtracted += payload.size();
+
+        // Merge macOS AppleDouble (__MACOSX/dir/._file or dir/._file) sidecars
+        if (isDotUnderscore) {
+            uint32_t ft = 0, cr = 0;
+            std::vector<uint8_t> rf;
+            if (parseAppleDouble(payload, ft, cr, rf)) {
+                std::string targetPath = inMacOsxDir ? norm.substr(9) : norm;
+                size_t sl = targetPath.find_last_of('/');
+                if (sl == std::string::npos) {
+                    targetPath = targetPath.substr(2);
+                } else {
+                    targetPath = targetPath.substr(0, sl + 1) + targetPath.substr(sl + 3);
+                }
+                if (!targetPath.empty()) {
+                    sidecars.push_back({std::move(targetPath), {ft, cr, std::move(rf)}});
+                }
+            }
+            continue;
+        }
+
+        // Check AppleSingle container (0x00051600)
+        MacFileRecord f;
+        f.name = norm;
+        uint32_t asType = 0, asCreator = 0;
+        std::vector<uint8_t> asRsrc, asData;
+        if (payload.size() >= 26 && rd32BE(payload.data()) == 0x00051600u &&
+            parseAppleDouble(payload, asType, asCreator, asRsrc, &asData)) {
+            f.fileType = asType;
+            f.creator = asCreator;
+            f.executable = (asType == fourCC("APPL"));
+            f.dataFork = std::move(asData);
+            f.resourceFork = std::move(asRsrc);
+        } else {
+            f.dataFork = std::move(payload);
+        }
+        outVol.files.push_back(std::move(f));
+    }
+
+    // Apply collected AppleDouble sidecars onto matching files (or synthesize resource-only 68k apps!)
+    for (auto& sc : sidecars) {
+        std::string targetLow = toLowerCopy(sc.first);
+        bool matched = false;
+        for (auto& f : outVol.files) {
+            if (f.name == sc.first || toLowerCopy(f.name) == targetLow) {
+                if (sc.second.fileType != 0) f.fileType = sc.second.fileType;
+                if (sc.second.creator != 0) f.creator = sc.second.creator;
+                if (!sc.second.rsrcFork.empty()) f.resourceFork = std::move(sc.second.rsrcFork);
+                if (f.fileType == fourCC("APPL")) f.executable = true;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched && (!sc.second.rsrcFork.empty() || sc.second.fileType != 0)) {
+            MacFileRecord f;
+            f.name = sc.first;
+            f.fileType = sc.second.fileType;
+            f.creator = sc.second.creator;
+            f.executable = (f.fileType == fourCC("APPL"));
+            f.resourceFork = std::move(sc.second.rsrcFork);
+            outVol.files.push_back(std::move(f));
+        }
+    }
+
+    outVol.totalBytes = 0;
+    for (const auto& f : outVol.files) {
+        outVol.totalBytes += static_cast<uint32_t>(f.dataFork.size() + f.resourceFork.size());
+    }
+
+    if (outVol.files.empty()) {
+        if (skippedEncrypted > 0) errorMsg = "ZIP archive entries are password-encrypted.";
+        else if (errorMsg.empty() && skippedUnsupported > 0) errorMsg = "ZIP archive uses an unsupported compression method or exceeds size limits.";
+        else if (errorMsg.empty()) errorMsg = "No extractable Classic Mac files found in ZIP archive.";
+        return false;
+    }
+    return true;
+}
+
+// =========================================================================
+// Smart Container Unwrapping (handles .zip/.sit/.hqx wrapping inner archives,
+// disk images, NDIF .img/.smi, MOOF, or MacBinary -- even alongside ReadMe.txt!)
+// =========================================================================
+
+static bool looksLikeRawPPCExecutable(const std::vector<uint8_t>& data) {
+    if (data.size() >= 12 &&
+        std::memcmp(data.data(), "Joy!peff", 8) == 0 &&
+        std::memcmp(data.data() + 8, "pwpc", 4) == 0) {
+        return true;
+    }
+    // Big-endian 32-bit PowerPC ELF (e_machine == 20)
+    if (data.size() >= 52 &&
+        data[0] == 0x7Fu && data[1] == 'E' && data[2] == 'L' && data[3] == 'F' &&
+        data[4] == 1u && data[5] == 2u && rd16BE(data.data() + 18) == 20u) {
+        return true;
+    }
+    return false;
+}
+
+static bool hasNdifBcemResource(const std::vector<uint8_t>& rsrcFork) {
+    if (rsrcFork.empty()) return false;
+    ResourceFork rf;
+    if (!rf.parse(rsrcFork)) return false;
+    return !rf.listType(fourCC("bcem")).empty();
+}
+
+static bool fileIsRunnableMacApp(const MacFileRecord& f) {
+    if (f.isFolder) return false;
+    if (looksLikeRawPPCExecutable(f.dataFork)) return true;
+    if (!f.resourceFork.empty()) {
+        ResourceFork rf;
+        if (rf.parse(f.resourceFork)) {
+            // Skip NDIF Self-Mounting Images (.smi) -- unwrap their inner HFS disk instead!
+            if (!rf.listType(fourCC("bcem")).empty()) return false;
+            if (rf.find(fourCC("CODE"), 0) != nullptr) return true;
+            if (rf.find(fourCC("cfrg"), 0) != nullptr) return true;
+        }
+    }
+    return false;
+}
+
+static bool volumeHasRunnableApp(const MountedVolume& vol) {
+    for (const auto& f : vol.files) {
+        if (fileIsRunnableMacApp(f)) return true;
+    }
+    return false;
+}
+
+static bool isTrivialNoteOrMetadata(const std::string& name) {
+    std::string low = toLowerCopy(name);
+    static const char* const kNoteExts[] = {
+        ".txt", ".url", ".webloc", ".nfo", ".md", ".htm", ".html", ".pdf",
+        ".rtf", ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".ico", ".diz"
+    };
+    for (const char* ext : kNoteExts) {
+        if (hasEndingCI(low, ext)) return true;
+    }
+    size_t sl = low.find_last_of('/');
+    std::string leaf = (sl == std::string::npos) ? low : low.substr(sl + 1);
+    return leaf.find("readme") != std::string::npos || leaf.find("read me") != std::string::npos ||
+           leaf.find("serial") != std::string::npos || leaf.find("macintoshrepository") != std::string::npos;
+}
+
+static bool tryUnwrapSingleRecord(const MacFileRecord& rec, MountedVolume& outInner, int depth) {
+    // 1. NDIF Disk Copy 6 (.img / .smi) using both dataFork + bcem resourceFork
+    if (!rec.dataFork.empty() && !rec.resourceFork.empty() && hasNdifBcemResource(rec.resourceFork)) {
+        std::vector<uint8_t> ndifDisk;
+        if (DiskLoader::unwrapNDIF(rec.dataFork, rec.resourceFork, ndifDisk)) {
+            if (DiskLoader::parseHFS(ndifDisk, outInner) || DiskLoader::parseMFS(ndifDisk, outInner)) {
+                return true;
+            }
+        }
+    }
+
+    if (rec.dataFork.empty()) return false;
+
+    // 2. Nested archive (.zip, .sit, .sea, .hqx, .sit.bin, .sit.hqx)
+    if (ArchiveExtractor::isArchiveBuffer(rec.dataFork, rec.name)) {
+        std::string innerErr;
+        if (ArchiveExtractor::extract(rec.dataFork, rec.name, outInner, innerErr, depth + 1)) {
+            return true;
+        }
+    }
+
+    // 3. Applesauce .moof floppy image
+    {
+        std::vector<uint8_t> moofDisk;
+        if (DiskLoader::unwrapMoof(rec.dataFork, moofDisk)) {
+            if (DiskLoader::parseHFS(moofDisk, outInner) || DiskLoader::parseMFS(moofDisk, outInner)) {
+                return true;
+            }
+        }
+    }
+
+    // 4. HFS or MFS disk image (.dsk, .img, .toast, .iso, .dc42, .hfv, .image)
+    if (DiskLoader::parseHFS(rec.dataFork, outInner) ||
+        DiskLoader::parseMFS(rec.dataFork, outInner)) {
+        return true;
+    }
+
+    // 5. MacBinary (.bin, .img.bin, .sit.bin, .dsk.bin)
+    MacFileRecord mb;
+    if (rec.resourceFork.empty() && DiskLoader::parseMacBinary(rec.dataFork, mb)) {
+        // Recursively unwrap if the MacBinary wraps an NDIF image, HFS/MFS disk, or archive!
+        MountedVolume nested;
+        if (tryUnwrapSingleRecord(mb, nested, depth + 1)) {
+            outInner = std::move(nested);
+            return true;
+        }
+        outInner = MountedVolume{};
+        outInner.name = mb.name.empty() ? stripExtension(rec.name) : mb.name;
+        outInner.format = "MacBinary";
+        outInner.totalBytes = static_cast<uint32_t>(mb.dataFork.size() + mb.resourceFork.size());
+        outInner.files.push_back(std::move(mb));
+        return true;
+    }
+
+    return false;
+}
+
+static bool tryUnwrapContainerVolume(MountedVolume& vol, int depth) {
+    if (depth > 4 || vol.files.empty()) return false;
+    if (volumeHasRunnableApp(vol)) return false;
+
+    int bestIdx = -1;
+    MountedVolume bestInner;
+    int64_t bestScore = -1;
+
+    for (size_t i = 0; i < vol.files.size(); ++i) {
+        const auto& f = vol.files[i];
+        if (f.isFolder) continue;
+        if (isTrivialNoteOrMetadata(f.name) && !looksLikeBinHex(f.dataFork)) continue;
+
+        MountedVolume candidate;
+        if (!tryUnwrapSingleRecord(f, candidate, depth)) continue;
+
+        int64_t score = static_cast<int64_t>(candidate.totalBytes);
+        if (volumeHasRunnableApp(candidate)) score += 1000000000LL;
+        if (bestIdx < 0 || score > bestScore) {
+            bestIdx = static_cast<int>(i);
+            bestScore = score;
+            bestInner = std::move(candidate);
+        }
+    }
+
+    if (bestIdx < 0) return false;
+
+    // Unwrap if single file, if the unwrapped inner volume contains a runnable app,
+    // or if all remaining outer files are just companion notes/metadata.
+    bool othersAreTrivial = true;
+    for (size_t i = 0; i < vol.files.size(); ++i) {
+        if (static_cast<int>(i) == bestIdx) continue;
+        if (!isTrivialNoteOrMetadata(vol.files[i].name)) {
+            othersAreTrivial = false;
+            break;
+        }
+    }
+    if (vol.files.size() != 1 && !volumeHasRunnableApp(bestInner) && !othersAreTrivial) {
+        return false;
+    }
+
+    // Preserve small sibling docs/readmes alongside the unwrapped volume
+    auto leafOf = [](const std::string& s) -> std::string {
+        size_t p = s.find_last_of('/');
+        return (p == std::string::npos) ? s : s.substr(p + 1);
+    };
+    for (size_t i = 0; i < vol.files.size(); ++i) {
+        if (static_cast<int>(i) == bestIdx) continue;
+        if (!isTrivialNoteOrMetadata(vol.files[i].name)) continue;
+        std::string leaf = leafOf(vol.files[i].name);
+        bool dup = false;
+        for (const auto& inf : bestInner.files) {
+            if (toLowerCopy(leafOf(inf.name)) == toLowerCopy(leaf)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            bestInner.totalBytes += static_cast<uint32_t>(
+                vol.files[i].dataFork.size() + vol.files[i].resourceFork.size());
+            bestInner.files.push_back(std::move(vol.files[i]));
+        }
+    }
+
+    vol = std::move(bestInner);
+    return true;
+}
+
+// =========================================================================
+// Unified Recursive Extractor (.zip, .sit, .hqx, .sea, .sit.zip, .hqx.zip, .sit.hqx, .sit.bin, etc.)
 // =========================================================================
 
 bool ArchiveExtractor::extract(const std::vector<uint8_t>& raw, const std::string& filename,
                                MountedVolume& outVol, std::string& errorMsg, int depth) {
-    if (depth > 4) {
+    if (depth > 5) {
         errorMsg = "Archive nesting depth exceeded.";
         return false;
+    }
+
+    // 0. ZIP archive (.zip: Stored + RFC 1951 Deflate + macOS __MACOSX/._* AppleDouble)
+    if (isZipBuffer(raw)) {
+        MountedVolume vol;
+        if (!extractZip(raw, filename, vol, errorMsg)) return false;
+        // Recursively unwrap inner .sit/.hqx/.dsk/.img/.img.bin/.moof if present (even with sibling ReadMe.txt!)
+        tryUnwrapContainerVolume(vol, depth);
+        outVol = std::move(vol);
+        return true;
     }
 
     // 1. Direct StuffIt Classic or StuffIt 5 (also handles .sea stubs)
@@ -1808,54 +2555,21 @@ bool ArchiveExtractor::extract(const std::vector<uint8_t>& raw, const std::strin
             }
         }
 
-        // If the archive contained a single inner disk image (.dsk/.img) or nested archive,
-        // keep all files if >1, or unwrap if single nested archive/disk image!
-        if (vol.files.size() == 1 && vol.files[0].resourceFork.empty() && !vol.files[0].dataFork.empty()) {
-            MountedVolume inner;
-            std::string innerErr;
-            if (isArchiveBuffer(vol.files[0].dataFork, vol.files[0].name) &&
-                extract(vol.files[0].dataFork, vol.files[0].name, inner, innerErr, depth + 1)) {
-                outVol = std::move(inner);
-                return true;
-            }
-            if (DiskLoader::parseHFS(vol.files[0].dataFork, inner) ||
-                DiskLoader::parseMFS(vol.files[0].dataFork, inner)) {
-                outVol = std::move(inner);
-                return true;
-            }
-        }
+        // Unwrap inner disk images (HFS/MFS/NDIF/MOOF) or nested archives (.sit/.hqx/.zip/.bin)
+        tryUnwrapContainerVolume(vol, depth);
         outVol = std::move(vol);
         return true;
     }
 
-    // 2. BinHex 4.0 (.hqx) -> decode and recursively unwrap if inner payload is .sit/.bin/HFS/MFS
+    // 2. BinHex 4.0 (.hqx) -> decode and recursively unwrap inner .sit/.zip/.bin/NDIF/MOOF/HFS/MFS
     if (looksLikeBinHex(raw)) {
         MacFileRecord hqxFile;
         if (!extractBinHex(raw, hqxFile, errorMsg)) return false;
 
-        // Check if the decoded Data Fork is itself a StuffIt archive (e.g. .sit.hqx), MacBinary, or disk image!
-        if (!hqxFile.dataFork.empty()) {
-            MountedVolume inner;
-            std::string innerErr;
-            if (isArchiveBuffer(hqxFile.dataFork, hqxFile.name) &&
-                extract(hqxFile.dataFork, hqxFile.name, inner, innerErr, depth + 1)) {
-                outVol = std::move(inner);
-                return true;
-            }
-            if (DiskLoader::parseHFS(hqxFile.dataFork, inner) ||
-                DiskLoader::parseMFS(hqxFile.dataFork, inner)) {
-                outVol = std::move(inner);
-                return true;
-            }
-            MacFileRecord innerBin;
-            if (hqxFile.resourceFork.empty() && DiskLoader::parseMacBinary(hqxFile.dataFork, innerBin)) {
-                outVol = MountedVolume{};
-                outVol.name = innerBin.name;
-                outVol.format = "BinHex/MacBinary";
-                outVol.totalBytes = static_cast<uint32_t>(innerBin.dataFork.size() + innerBin.resourceFork.size());
-                outVol.files.push_back(std::move(innerBin));
-                return true;
-            }
+        MountedVolume inner;
+        if (tryUnwrapSingleRecord(hqxFile, inner, depth)) {
+            outVol = std::move(inner);
+            return true;
         }
 
         outVol = MountedVolume{};
@@ -1866,7 +2580,7 @@ bool ArchiveExtractor::extract(const std::vector<uint8_t>& raw, const std::strin
         return true;
     }
 
-    // 3. MacBinary wrapper around StuffIt / BinHex (e.g. .sit.bin, .sea.bin)
+    // 3. MacBinary wrapper around ZIP / StuffIt / BinHex (e.g. .sit.bin, .sea.bin, .zip.bin)
     MacFileRecord mb;
     if (DiskLoader::parseMacBinary(raw, mb) && !mb.dataFork.empty()) {
         if (isArchiveBuffer(mb.dataFork, mb.name)) {
@@ -1874,7 +2588,7 @@ bool ArchiveExtractor::extract(const std::vector<uint8_t>& raw, const std::strin
         }
     }
 
-    errorMsg = "Not a recognized StuffIt (.sit/.sea) or BinHex (.hqx) archive.";
+    errorMsg = "Not a recognized ZIP (.zip), StuffIt (.sit/.sea), or BinHex (.hqx) archive.";
     return false;
 }
 

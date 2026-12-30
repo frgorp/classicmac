@@ -894,7 +894,7 @@ bool DiskLoader::loadBuffer(const std::vector<uint8_t>& raw, const std::string& 
         return true;
     }
 
-    errorMsg = "Unrecognized Classic Mac format (supported: StuffIt .sit/.sea, BinHex .hqx, MacBinary .bin, HFS/MFS/APM .dsk/.img, Disk Copy .image/NDIF .img.bin, Applesauce .moof, Resource Fork .rsrc).";
+    errorMsg = "Unrecognized Classic Mac format (supported: ZIP .zip, StuffIt .sit/.sea, BinHex .hqx, MacBinary .bin, HFS/MFS/APM .dsk/.img/.toast, Disk Copy .image/NDIF .img.bin/.smi, Applesauce .moof, Resource Fork .rsrc).";
     return false;
 }
 

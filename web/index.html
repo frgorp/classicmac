@@ -29,9 +29,12 @@
 
       <div class="controls-group" role="toolbar" aria-label="Emulator controls">
         <input id="file-input" type="file" multiple hidden
-               accept=".sit,.hqx,.sea,.bin,.dsk,.img,.hfv,.image,.moof,.pef,.rsrc,.png,.jpg,.jpeg,.bmp">
-        <button id="btn-open" class="plat-btn plat-btn-primary" type="button" title="Open a Classic Mac archive, disk image, or PowerPC app">
+               accept=".zip,.sit,.hqx,.sea,.bin,.dsk,.img,.toast,.smi,.hfv,.image,.dc42,.iso,.moof,.pef,.rsrc,.png,.jpg,.jpeg,.bmp">
+        <button id="btn-open" class="plat-btn plat-btn-primary" type="button" title="Open a Classic Mac .zip, .sit, .hqx archive, disk image, or PowerPC app">
           Open File&hellip;
+        </button>
+        <button id="btn-open-url" class="plat-btn" type="button" title="Download and run a Classic Mac binary or archive (.zip, .sit, .hqx, .dsk, .pef) from a URL">
+          Open URL&hellip;
         </button>
 
         <label class="select-wrap" for="sel-launch">
@@ -129,6 +132,7 @@
       </div>
       <div class="standalone-actions" role="toolbar" aria-label="Standalone app controls">
         <button id="sa-btn-open" class="sa-btn" type="button">Open App&hellip;</button>
+        <button id="sa-btn-url" class="sa-btn" type="button">Open URL&hellip;</button>
         <button id="sa-btn-crt" class="sa-btn" type="button" aria-pressed="false">CRT</button>
         <button id="sa-btn-audio" class="sa-btn" type="button" aria-pressed="false">Sound</button>
         <button id="sa-btn-fullscreen" class="sa-btn" type="button">Fullscreen</button>
@@ -159,7 +163,7 @@
           <div class="chin-left">
             <span class="power-led" id="power-led" aria-hidden="true"></span>
             <span class="model-badge">Power Macintosh &middot; WebAssembly</span>
-            <span id="status-text" class="status-text">Drop any .sit, .dsk, .img, .img.bin, .moof, .hqx, .bin, or .pef file onto the screen to launch.</span>
+            <span id="status-text" class="status-text">Drop any .zip, .sit, .hqx, .sea, .dsk, .img, .toast, .moof, .bin, or .pef file onto the screen to launch.</span>
           </div>
           <div class="chin-right">
             <button id="btn-save-disk" class="chin-link" type="button" title="Flush Mac OS virtual disk changes to browser IndexedDB">
@@ -194,8 +198,17 @@
               </svg>
             </span>
             <span class="dropzone-primary">Open Classic Mac App&hellip;</span>
-            <span class="dropzone-sub">Drop any .sit, .dsk, .img, .moof, .hqx, .bin, or .pef to run it directly &mdash; no VM boot needed</span>
+            <span class="dropzone-sub">Drop any .zip, .sit, .hqx, .sea, .dsk, .img, .toast, .moof, .bin, or .pef to run it directly &mdash; no VM boot needed</span>
           </button>
+
+          <form id="launcher-url-form" class="launcher-url-form" novalidate>
+            <label class="sr-only" for="launcher-url-input">Classic Mac binary or archive URL</label>
+            <input id="launcher-url-input" class="plat-input" type="url" inputmode="url" spellcheck="false" autocomplete="url"
+                   placeholder="Or paste a direct URL (.pef, .zip, .sit, .hqx, .dsk, .img, .bin)&hellip;">
+            <button id="launcher-url-submit" class="plat-btn plat-btn-primary launcher-url-btn" type="submit">
+              Run URL
+            </button>
+          </form>
 
           <div class="launcher-section-label">Instant Launch</div>
           <div id="launcher-grid" class="launcher-grid" role="list">
@@ -291,9 +304,37 @@
     <div id="drop-overlay" class="drop-overlay" hidden aria-hidden="true">
       <div class="drop-card">
         <p id="drop-title" class="drop-title">Drop Classic Mac Software to Mount &amp; Launch</p>
-        <p id="drop-sub" class="drop-sub">Supports .sit (StuffIt 1.5&ndash;5.0), .hqx (BinHex), .bin (MacBinary), .dsk / .img (HFS, MFS, NDIF), .moof, .pef, and wallpapers</p>
+        <p id="drop-sub" class="drop-sub">Supports .zip (incl. macOS __MACOSX &amp; nested archives), .sit (StuffIt 1.5&ndash;5.0), .hqx (BinHex 4.0), .sea, .bin, .dsk / .img / .toast (HFS, MFS, NDIF), .moof, .pef, and wallpapers</p>
         <span id="drop-mode-pill" class="drop-mode-pill">Mode: Mac OS 7.5.5 Desktop</span>
       </div>
+    </div>
+
+    <!-- Platinum Modal: Open Classic Mac Binary / Archive from URL -->
+    <div id="url-modal" class="url-modal" hidden role="dialog" aria-modal="true" aria-labelledby="url-modal-title">
+      <form id="url-modal-form" class="url-modal-card" novalidate>
+        <div class="url-modal-titlebar">
+          <span id="url-modal-title" class="url-modal-title">Run Binary or Archive from URL</span>
+          <button id="url-modal-close" class="url-modal-x" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="url-modal-body">
+          <p class="url-modal-desc">
+            Enter a direct link to a Classic Mac binary or archive (<code>.pef</code>, <code>.zip</code>, <code>.sit</code>, <code>.hqx</code>, <code>.dsk</code>, <code>.img</code>, <code>.bin</code>, <code>.moof</code>). You can also bookmark <code>?url=&lt;link&gt;</code> for one-click launching.
+          </p>
+          <label class="url-field-label" for="url-modal-input">Remote or same-origin URL</label>
+          <input id="url-modal-input" class="plat-input" type="url" inputmode="url" spellcheck="false" autocomplete="url"
+                 placeholder="https://example.com/MyApp.sit.zip">
+          <p id="url-modal-status" class="url-modal-status" hidden role="status" aria-live="polite"></p>
+          <div class="url-modal-actions">
+            <button id="url-modal-copy" class="plat-btn" type="button" title="Copy shareable ?url= link to clipboard">
+              Copy Share Link
+            </button>
+            <div class="url-modal-actions-right">
+              <button id="url-modal-cancel" class="plat-btn" type="button">Cancel</button>
+              <button id="url-modal-submit" class="plat-btn plat-btn-primary" type="submit">Download &amp; Run</button>
+            </div>
+          </div>
+        </div>
+      </form>
     </div>
   </div>
 

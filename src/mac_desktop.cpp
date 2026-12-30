@@ -1965,9 +1965,10 @@ bool MacDesktop::mountExternalFile(const std::string& path, std::string& statusM
             };
             auto stripKnownExt = [](const std::string& s) -> std::string {
                 static const char* const kExts[] = {
-                    ".sit.bin", ".img.bin", ".dsk.img", ".sit.hqx",
-                    ".sit", ".hqx", ".sea", ".bin", ".img", ".dsk",
-                    ".hfv", ".dc42", ".moof", ".image", ".pef", ".elf", ".rsrc"
+                    ".sit.zip", ".hqx.zip", ".img.zip", ".dsk.zip", ".bin.zip", ".toast.zip",
+                    ".sit.bin", ".img.bin", ".dsk.img", ".sit.hqx", ".smi.bin", ".smi.hqx",
+                    ".zip", ".sit", ".hqx", ".sea", ".bin", ".img", ".dsk",
+                    ".toast", ".iso", ".smi", ".hfv", ".dc42", ".moof", ".image", ".pef", ".elf", ".rsrc"
                 };
                 std::string ls = toLowerCopy(s);
                 for (const char* ext : kExts) {
@@ -6887,7 +6888,8 @@ void MacDesktop::discoverExternalApps() {
     };
     auto isExternalAppExt = [](const std::string& extLower) -> bool {
         return extLower == ".pef" || extLower == ".dsk" || extLower == ".img" ||
-               extLower == ".bin" || extLower == ".sit";
+               extLower == ".bin" || extLower == ".sit" || extLower == ".zip" ||
+               extLower == ".hqx";
     };
     auto formatDisplayName = [](const std::string& stem, const std::string& extLower) -> std::string {
         std::string out;
@@ -7245,12 +7247,12 @@ void MacDesktop::onRightClick(int x, int y) {
                 if (mv.isHostBacked) {
                     contextMenu_.items.push_back({"Refresh Host Folder", "refresh_vol", true, true});
                 }
-                contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, false});
+                contextMenu_.items.push_back({"Extract Archive (.zip/.sit/.hqx)...", "extract_host", true, false});
                 contextMenu_.items.push_back({"Mount Host Folder...", "mount_host_dir", true, true});
                 contextMenu_.items.push_back({"Open Mac App or Disk...", "open_host", true, false});
             }
         } else {
-            contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, false});
+            contextMenu_.items.push_back({"Extract Archive (.zip/.sit/.hqx)...", "extract_host", true, false});
             contextMenu_.items.push_back({"Mount Host Folder...", "mount_host_dir", true, true});
             contextMenu_.items.push_back({"Open Mac App or Disk...", "open_host", true, false});
         }
@@ -7316,12 +7318,12 @@ void MacDesktop::onRightClick(int x, int y) {
                 contextMenu_.items.push_back({"Clean Up Desktop", "cleanup", true, true});
                 contextMenu_.items.push_back({"Get Info", "get_info_desktop", true, false});
                 contextMenu_.items.push_back({"Desktop Preferences...", "desktop_prefs", true, true});
-                contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, false});
+                contextMenu_.items.push_back({"Extract Archive (.zip/.sit/.hqx)...", "extract_host", true, false});
                 contextMenu_.items.push_back({"Mount Host Folder...", "mount_host_dir", true, false});
                 contextMenu_.items.push_back({"Open Mac App or Disk...", "open_host", true, false});
             } else {
                 // Classic 512x342 keeps Extract Archive at slot 0 for legacy workflow compatibility
-                contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, false});
+                contextMenu_.items.push_back({"Extract Archive (.zip/.sit/.hqx)...", "extract_host", true, false});
                 contextMenu_.items.push_back({"Mount Host Folder...", "mount_host_dir", true, false});
                 contextMenu_.items.push_back({"Open Mac App or Disk...", "open_host", true, true});
                 contextMenu_.items.push_back({"Change Desktop Background...", "change_wallpaper", true, false});

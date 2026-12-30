@@ -1345,8 +1345,8 @@ void ClassicMacApp::setImmersiveMode(bool active) {
 }
 
 void ClassicMacApp::triggerOpenMacFile() {
-    auto res = nativeOpenFileDialog("Open Classic Mac App, Archive (.sit, .hqx, .bin) or Disk Image (.dsk, .img)",
-                                    "Classic Mac Files", "*.sit *.hqx *.sea *.bin *.dsk *.img *.hfv *.image *.rsrc");
+    auto res = nativeOpenFileDialog("Open Classic Mac App, Archive (.zip, .sit, .hqx, .bin) or Disk Image (.dsk, .img)",
+                                    "Classic Mac Files", "*.zip *.sit *.hqx *.sea *.bin *.dsk *.img *.toast *.smi *.hfv *.image *.moof *.pef *.rsrc");
     if (res.nativeAvailable) {
         if (res.accepted) executeFileAction(0, res.path);
         return;
@@ -1358,8 +1358,8 @@ void ClassicMacApp::triggerOpenMacFile() {
 }
 
 void ClassicMacApp::triggerExtractArchive() {
-    auto res = nativeOpenFileDialog("Extract Classic Mac Archive (.sit, .hqx, .sea, .bin)",
-                                    "Classic Mac Archives", "*.sit *.hqx *.sea *.bin");
+    auto res = nativeOpenFileDialog("Extract Classic Mac Archive (.zip, .sit, .hqx, .sea, .bin)",
+                                    "Classic Mac Archives", "*.zip *.sit *.hqx *.sea *.bin");
     if (res.nativeAvailable) {
         if (res.accepted) executeFileAction(0, res.path);
         return;

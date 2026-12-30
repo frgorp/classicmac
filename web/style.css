@@ -112,7 +112,7 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 210px;
+  max-width: 175px;
 }
 
 .controls-group {
@@ -560,8 +560,8 @@ html, body {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  padding: 16px 18px;
-  margin-bottom: 14px;
+  padding: 15px 18px;
+  margin-bottom: 10px;
   font-family: var(--font-ui);
   color: var(--ink-primary);
   background: linear-gradient(180deg, #f9f8f4 0%, #eae7de 100%);
@@ -570,6 +570,45 @@ html, body {
   box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.06);
   cursor: pointer;
   transition: background 120ms ease, border-color 120ms ease;
+}
+
+.launcher-url-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.plat-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-primary);
+  background: #ffffff;
+  border: 1px solid #7d796f;
+  border-radius: 3px;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.14);
+  min-width: 0;
+}
+
+.plat-input:focus {
+  outline: 2px solid var(--accent-mac);
+  outline-offset: 1px;
+  border-color: var(--accent-mac);
+}
+
+.launcher-url-btn {
+  height: 30px;
+  padding: 0 12px;
+  font-size: 11.5px;
+}
+
+.launcher-notice.is-error {
+  color: #7c241b;
+  background: #f9e4e1;
+  border-color: #cf8a82;
 }
 
 .launcher-dropzone:hover {
@@ -919,6 +958,133 @@ html, body {
   color: #ffffff;
   background: var(--accent-mac);
   border-radius: 3px;
+}
+
+/* =========================================================================
+   Open Binary from URL Modal (Classic Platinum Dialog)
+   ========================================================================= */
+.url-modal {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(18, 21, 28, 0.62);
+  backdrop-filter: blur(3px);
+  z-index: 50;
+}
+
+.url-modal[hidden] {
+  display: none;
+}
+
+.url-modal-card {
+  width: min(500px, 100%);
+  background: linear-gradient(180deg, var(--platinum-hi) 0%, var(--platinum-mid) 100%);
+  border: 1px solid #5c5951;
+  border-radius: 5px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 22px 54px rgba(0, 0, 0, 0.5);
+  overflow: hidden;
+}
+
+.url-modal-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px 7px 12px;
+  background: linear-gradient(180deg, #eae7df 0%, #d2cec3 100%);
+  border-bottom: 1px solid #8a867b;
+}
+
+.url-modal-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.url-modal-x {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: var(--ink-primary);
+  background: linear-gradient(180deg, #f9f8f4 0%, #dfdcd2 100%);
+  border: 1px solid #7d796f;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.url-modal-x:hover {
+  background: #ffffff;
+}
+
+.url-modal-body {
+  padding: 14px 16px 16px;
+}
+
+.url-modal-desc {
+  margin: 0 0 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.url-modal-desc code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  background: rgba(255, 255, 255, 0.6);
+  padding: 1px 4px;
+  border-radius: 2px;
+  color: var(--ink-primary);
+}
+
+.url-field-label {
+  display: block;
+  margin-bottom: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.url-modal-status {
+  margin: 10px 0 0;
+  padding: 7px 9px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #1f442a;
+  background: #e1f0e5;
+  border: 1px solid #8eb699;
+  border-radius: 3px;
+}
+
+.url-modal-status.is-error {
+  color: #7c241b;
+  background: #f9e4e1;
+  border-color: #cf8a82;
+}
+
+.url-modal-status[hidden] {
+  display: none;
+}
+
+.url-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.url-modal-actions-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 /* Fullscreen adjustments (Desktop Mode) */

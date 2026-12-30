@@ -1,6 +1,6 @@
 # ClassicMac WebAssembly (Browser Edition)
 
-Run **ClassicMac** (ROM-free Mac OS 7.5.5, Motorola 68020, PowerPC G3, 64 MB 32-bit `MemoryProfile`, Color QuickDraw, Web Audio, and HFS/MFS/StuffIt/NDIF/MOOF support) directly in any modern browser with **zero backend server** and **zero COOP/COEP header requirements**.
+Run **ClassicMac** (ROM-free Mac OS 7.5.5, Motorola 68020, PowerPC G3, 64 MB 32-bit `MemoryProfile`, Color QuickDraw, Web Audio, and ZIP/AppleDouble/StuffIt/BinHex/HFS/MFS/NDIF/MOOF support) directly in any modern browser with **zero backend server** and **zero COOP/COEP header requirements**.
 
 ## Local Build & Preview
 
@@ -25,7 +25,8 @@ python3 -m http.server 8088 --directory web/dist
 Because ClassicMac implements the Classic Mac Toolbox in clean-room HLE, you can run Classic Mac apps **directly without booting a full VM or Finder desktop**:
 
 - **Direct Standalone App Mode**:
-  - `?mode=app` — Opens the tactile Platinum **Direct App Launcher** (drag-and-drop any `.sit`, `.dsk`, `.img`, `.moof`, `.hqx`, `.bin`, or `.pef` to run immediately — no VM boot screen).
+  - `?mode=app` — Opens the tactile Platinum **Direct App Launcher** (drag-and-drop or paste a URL to any `.zip`, `.sit`, `.hqx`, `.sea`, `.dsk`, `.img`, `.toast`, `.moof`, `.bin`, or `.pef` to run immediately — no VM boot screen, including macOS `__MACOSX/._*` AppleDouble ZIPs and nested `.sit.zip` / `.hqx.zip` / `.img.zip` Macintosh Repository downloads).
+  - `?url=<http(s)-or-relative-url>` (optional `&name=<filename>`) — Downloads and launches any CORS-enabled Classic Mac binary, archive, or disk image straight from a shareable URL (defaults to Zero-VM Standalone Mode; pass `&mode=desktop` to open inside Full Desktop Mode). Also available interactively via **Open URL…** or the launcher's URL bar.
   - `?app=iron-crusade` — Boots straight into **Iron Crusade 40K (PPC)** in a bezel-free edge-to-edge app frame with a slim `34px` bar.
   - `?app=raytrace-ppc` / `?app=mandelbrot-ppc` / `?app=maze3d-ppc` / `?app=asteroids-ppc` / `?app=breakout-ppc` / `?app=blocks-ppc` / `?app=snake-ppc` / `?app=reversi-ppc` / `?app=synth-ppc` / `?app=68k:qd` — Direct shareable links to built-in PowerPC & 68k apps.
   - Exiting an app (`Cmd+Q` or **Close App**) returns cleanly to the Direct App Launcher with an exit notice. Click **Full Desktop** anytime to switch to Finder.
