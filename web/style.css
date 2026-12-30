@@ -745,6 +745,13 @@ html, body {
   border-top: 1px solid #b5b0a4;
 }
 
+.launcher-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .launcher-desktop-btn {
   height: 28px;
   padding: 0 12px;
@@ -1085,6 +1092,170 @@ html, body {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* =========================================================================
+   Saved Files (Browser Application Storage) Manager Modal
+   ========================================================================= */
+.saves-modal-card {
+  width: min(620px, 100%);
+}
+
+.saves-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  background: rgba(255, 255, 255, 0.58);
+  border: 1px solid #aba69a;
+  border-radius: 4px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.saves-summary-left,
+.saves-summary-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.saves-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: #ffffff;
+  background: var(--accent-mac);
+  border-radius: 3px;
+  white-space: nowrap;
+}
+
+.saves-pill.is-durable {
+  background: #2f7d47;
+}
+
+.saves-quota-text {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.saves-list {
+  max-height: 280px;
+  overflow-y: auto;
+  background: #ffffff;
+  border: 1px solid #8a867b;
+  border-radius: 4px;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.1);
+}
+
+.saves-empty {
+  padding: 26px 18px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.saves-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-bottom: 1px solid #ece9e1;
+}
+
+.saves-row:last-child {
+  border-bottom: none;
+}
+
+.saves-row:hover {
+  background: #f6f4ee;
+}
+
+.saves-row-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.saves-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.saves-row-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.saves-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  color: #2b5486;
+  background: #e3ecf6;
+  border: 1px solid #b0c4dc;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.saves-tag.is-doc {
+  color: #256138;
+  background: #e2f2e7;
+  border-color: #9ec8ac;
+}
+
+.saves-row-sub {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.saves-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.saves-mini-btn {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 10.5px;
+}
+
+.saves-mini-btn.is-danger {
+  color: #8c271d;
+  border-color: #c28e88;
+}
+
+.saves-mini-btn.is-danger:hover {
+  background: #fae8e6;
+  border-color: #9c382c;
 }
 
 /* Fullscreen adjustments (Desktop Mode) */

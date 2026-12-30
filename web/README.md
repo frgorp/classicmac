@@ -39,6 +39,12 @@ Because ClassicMac implements the Classic Mac Toolbox in clean-room HLE, you can
   - `?mono=1` — Start in classic 1-bit monochrome mode
   - Click **Standalone** in the toolbar to strip the bezel at any time.
 
+### Saved Files (Browser Application Storage)
+
+- Game saves, preferences, high scores (`MacVFS`), and SimpleText / Finder documents saved to the mounted **Saved Files** volume are stored automatically in **Browser Application Storage** (`IndexedDB` via Emscripten `IDBFS`, requesting durable storage with `navigator.storage.persist()`).
+- Writes trigger an automatic debounced sync (~250 ms) plus immediate flushes on app exit, tab switch (`visibilitychange`), and `pagehide`.
+- Click **App Storage / Saved Files** in the monitor chin (or **Saves** in the Standalone bar / Direct App Launcher) to inspect saved files, download individual saves (automatically wrapped as **MacBinary II `.bin`** when a Resource Fork is present), import files, export a `.zip` backup of all saves, or clear storage.
+
 ### Headless Verification
 
 ```bash

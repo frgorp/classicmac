@@ -864,6 +864,56 @@ TEST(MacVFSTest, FullTreeHostPersistenceWithMetadataRenameAndDelete) {
     fs::remove_all(tmpDir, ec);
 }
 
+TEST(MacVFSTest, FlushDirtyOpenWritesAndRootDirRoundTrip) {
+    namespace fs = std::filesystem;
+    fs::path tmpDir = fs::temp_directory_path() / "classicmac_test_flush_dirty_root";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    ResourceFork appRf;
+    appRf.addResource(fourCC("CODE"), 0, {0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0});
+
+    // Session 1: Write to an open file in ROOT_DIR_ID WITHOUT calling closeFork(), then flushDirtyNodes()
+    {
+        Memory mem;
+        MacVFS vfs;
+        vfs.initApplication("RootSaver", appRf, {}, fourCC("RSAV"));
+        vfs.setHostPersistDir(tmpDir.string());
+        uint32_t seq0 = vfs.persistSeq();
+
+        ASSERT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, "RootSave.dat",
+                                 fourCC("SAVE"), fourCC("RSAV")), MacVFS::noErr);
+        int16_t ref = 0;
+        ASSERT_EQ(vfs.openFork(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, "RootSave.dat", false, 3, ref),
+                  MacVFS::noErr);
+        const std::string payload = "SCORE=99999";
+        uint32_t act = 0, newPos = 0;
+        ASSERT_EQ(vfs.writeFork(ref, reinterpret_cast<const uint8_t*>(payload.data()),
+                                static_cast<uint32_t>(payload.size()), 0, 0, act, newPos), MacVFS::noErr);
+        // Deliberately do NOT call closeFork() — simulate tab close or Stop App!
+        vfs.flushDirtyNodes(&mem);
+        EXPECT_GT(vfs.persistSeq(), seq0);
+    }
+
+    // Session 2: Fresh MacVFS reloads RootSave.dat into ROOT_DIR_ID (not PREFS_DIR_ID!)
+    {
+        MacVFS vfs;
+        vfs.initApplication("RootSaver", appRf, {}, fourCC("RSAV"));
+        vfs.setHostPersistDir(tmpDir.string());
+
+        const auto* rootNode = vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, "RootSave.dat");
+        ASSERT_NE(rootNode, nullptr);
+        EXPECT_EQ(rootNode->parentId, MacVFS::ROOT_DIR_ID);
+        EXPECT_EQ(rootNode->fileType, fourCC("SAVE"));
+        EXPECT_EQ(rootNode->creator, fourCC("RSAV"));
+        EXPECT_EQ(std::string(rootNode->dataFork.begin(), rootNode->dataFork.end()), "SCORE=99999");
+        EXPECT_EQ(vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::PREFS_DIR_ID, "RootSave.dat"), nullptr);
+    }
+
+    fs::remove_all(tmpDir, ec);
+}
+
 TEST(MacVFSTest, SystemResourceFileRefNum1FallbackAndReadOnly) {
     // Verifies the built-in Mac OS 7.5.5 System Resource File (refNum = 1):
     // CURS 1..4, PAT# 0 (38 patterns), ICON 0/1/2 (Stop/Note/Caution), STR# -16395, clut 8/4/1,

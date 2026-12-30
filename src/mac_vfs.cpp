@@ -1164,7 +1164,10 @@ int16_t MacVFS::setEOF(int16_t refNum, uint32_t newEOF) {
     if (f->isResFork) node->resForkSizeHint = newEOF;
     if (f->pos > newEOF) f->pos = newEOF;
     node->modDate = nowMacSeconds();
-    if (node->id != appNodeID_) node->userOwned = true;
+    if (node->id != appNodeID_) {
+        node->userOwned = true;
+        node->persistDirty = true;
+    }
     return noErr;
 }
 
@@ -1231,7 +1234,10 @@ int16_t MacVFS::writeFork(int16_t refNum, const uint8_t* src, uint32_t reqCount,
     outNewPos = f->pos;
     if (f->isResFork) node->resForkSizeHint = static_cast<uint32_t>(buf.size());
     node->modDate = nowMacSeconds();
-    if (node->id != appNodeID_) node->userOwned = true;
+    if (node->id != appNodeID_) {
+        node->userOwned = true;
+        node->persistDirty = true;
+    }
     return noErr;
 }
 
@@ -1939,6 +1945,7 @@ void MacVFS::setResFileAttrs(int16_t refNum, uint16_t attrs, Memory* mem) {
 // =========================================================================
 
 std::string MacVFS::buildNodeRelDir(int32_t parentId) const {
+    if (parentId == ROOT_DIR_ID) return "_root";
     std::vector<std::string> parts;
     int32_t cur = parentId;
     int guard = 0;
@@ -1954,6 +1961,34 @@ std::string MacVFS::buildNodeRelDir(int32_t parentId) const {
         rel += *it;
     }
     return rel;
+}
+
+void MacVFS::flushDirtyNodes(Memory* mem) {
+    if (hostPersistDir_.empty()) return;
+    // 1. Flush any open non-system, non-app resource files with pending changes
+    for (auto& rf : openResFiles_) {
+        if (rf.refNum == SYS_RES_REFNUM || rf.nodeId == appNodeID_) continue;
+        if ((rf.attrs & 0x0080u) != 0) continue;
+        bool hasChangedHandle = false;
+        if (mem) {
+            for (const auto& e : rf.fork.entries()) {
+                if (e.handle != 0 && (e.attrs & 0x02u)) {
+                    hasChangedHandle = true;
+                    break;
+                }
+            }
+        }
+        if (rf.dirty || hasChangedHandle) {
+            updateResFile(rf.refNum, mem);
+        }
+    }
+    // 2. Flush any user-owned files written via writeFork/setEOF that are still open
+    for (auto& [id, node] : nodes_) {
+        if (!node.isDir && node.userOwned && node.persistDirty && node.id != appNodeID_) {
+            persistNodeIfEnabled(node);
+            node.persistDirty = false;
+        }
+    }
 }
 
 void MacVFS::persistNodeIfEnabled(const VfsNode& node) {
@@ -2005,6 +2040,10 @@ void MacVFS::persistNodeIfEnabled(const VfsNode& node) {
     std::ofstream mout(metaPath, std::ios::binary | std::ios::trunc);
     if (mout) mout.write(reinterpret_cast<const char*>(meta.data()),
                          static_cast<std::streamsize>(meta.size()));
+    if (VfsNode* mut = findNodeById(node.id)) {
+        mut->persistDirty = false;
+    }
+    ++persistSeq_;
 }
 
 void MacVFS::removePersistedNodeIfEnabled(const VfsNode& node) {
@@ -2018,6 +2057,7 @@ void MacVFS::removePersistedNodeIfEnabled(const VfsNode& node) {
     fs::remove(dirPath / (safe + ".rsrc"), ec);
     fs::remove(dirPath / (safe + ".data"), ec);
     fs::remove(dirPath / (safe + ".meta"), ec);
+    ++persistSeq_;
 }
 
 void MacVFS::loadPersistedPrefsIfEnabled() {
@@ -2055,7 +2095,9 @@ void MacVFS::loadPersistedPrefsIfEnabled() {
         if (relStr == ".") relStr.clear();
 
         int32_t parentId = PREFS_DIR_ID;
-        if (!relStr.empty()) {
+        if (relStr == "_root") {
+            parentId = ROOT_DIR_ID;
+        } else if (!relStr.empty()) {
             std::string dummyLeaf;
             parentId = ensureSubdirChain(ROOT_DIR_ID, relStr + "/", dummyLeaf);
         }

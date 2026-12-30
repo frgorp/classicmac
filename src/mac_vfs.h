@@ -75,6 +75,7 @@ public:
         uint32_t modDate = 0xA8B00000u;
         bool locked = false;
         bool userOwned = false; // Created or modified by guest app (eligible for host persistence)
+        bool persistDirty = false; // Modified via writeFork/setEOF and awaiting host flush
         std::vector<uint8_t> dataFork;
         std::vector<uint8_t> resFork;
         uint32_t resForkSizeHint = 0; // Fast size hint when resFork bytes aren't materialized yet
@@ -115,6 +116,8 @@ public:
     // Optional host persistence directory for Preferences/saved files (empty = purely in-memory/hermetic)
     void setHostPersistDir(const std::string& dirPath);
     const std::string& hostPersistDir() const { return hostPersistDir_; }
+    void flushDirtyNodes(Memory* mem = nullptr);
+    uint32_t persistSeq() const { return persistSeq_; }
 
     // Register the launched 68k application & open its resource fork as APP_RES_REFNUM (2)
     void initApplication(const std::string& appName, const ResourceFork& appRsrc,
@@ -254,6 +257,7 @@ private:
     std::vector<OpenResFile> openResFiles_;
     int16_t curResFile_ = APP_RES_REFNUM;
     int16_t resErr_ = noErr;
+    uint32_t persistSeq_ = 0;
 
     void setResErr(int16_t err, Memory* mem);
     int32_t addDirNode(int32_t parentId, const std::string& name, int32_t forcedId = 0);

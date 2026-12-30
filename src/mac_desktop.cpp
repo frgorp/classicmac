@@ -2150,6 +2150,7 @@ bool MacDesktop::saveCurrentTextDocument(std::string& statusMsg) {
             mountedVolumes_[textDocVolumeIdx_].isHostBacked) {
             HostVolume::refresh(mountedVolumes_[textDocVolumeIdx_], err);
         }
+        ++hostPersistSeq_;
         statusMsg = "Saved to host storage: " + textDocTitle_;
         showToast(statusMsg);
         return true;
@@ -2164,6 +2165,7 @@ bool MacDesktop::saveCurrentTextDocument(std::string& statusMsg) {
         f.dataFork.assign(textDoc_.begin(), textDoc_.end());
         std::string err;
         if (HostVolume::saveFile(mountedVolumes_[hIdx], f, err)) {
+            ++hostPersistSeq_;
             textDocVolumeIdx_ = hIdx;
             for (const auto& mf : mountedVolumes_[hIdx].files) {
                 if (mf.name == f.name) { textDocHostPath_ = mf.hostPath; break; }
@@ -2597,7 +2599,13 @@ std::string MacDesktop::activeAppName() const {
     return "";
 }
 
+void MacDesktop::flushAllSaves() {
+    tb_.vfs().flushDirtyNodes(&mem_);
+    ppcTb_.vfs().flushDirtyNodes(&mem_);
+}
+
 void MacDesktop::forceQuitApp() {
+    flushAllSaves();
     if (ppcTb_.isAppRunning()) {
         ppcTb_.stopApplication();
         showToast("Force quit PowerPC application.");
@@ -7419,6 +7427,7 @@ void MacDesktop::executeContextMenuAction(const ContextMenuItem& item) {
             MacFileRecord copy = mountedVolumes_[vIdx].files[fIdx];
             std::string err;
             if (HostVolume::saveFile(mountedVolumes_[hIdx], copy, err)) {
+                ++hostPersistSeq_;
                 showToast("Saved '" + copy.name + "' to " + mountedVolumes_[hIdx].name);
             } else {
                 showToast(err);
@@ -7430,7 +7439,10 @@ void MacDesktop::executeContextMenuAction(const ContextMenuItem& item) {
             int saved = 0;
             std::string err;
             for (const auto& f : mountedVolumes_[vIdx].files) {
-                if (HostVolume::saveFile(mountedVolumes_[hIdx], f, err)) saved++;
+                if (HostVolume::saveFile(mountedVolumes_[hIdx], f, err)) {
+                    ++hostPersistSeq_;
+                    saved++;
+                }
             }
             showToast("Saved " + std::to_string(saved) + " files to " + mountedVolumes_[hIdx].name);
         }

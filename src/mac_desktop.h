@@ -314,6 +314,10 @@ public:
     // (empty by default so headless runs & unit tests stay 100% hermetic!)
     void setVfsPersistDir(const std::string& dir);
     const std::string& vfsPersistDir() const { return vfsPersistDir_; }
+    void flushAllSaves();
+    uint32_t totalPersistSeq() const {
+        return hostPersistSeq_ + tb_.vfs().persistSeq() + ppcTb_.vfs().persistSeq();
+    }
 
     // Step the active guest CPU (PowerPC if a PPC app is running, else 68000) for debugger F10/F11
     void stepDebugCPU(int n);
@@ -1193,6 +1197,7 @@ private:
     PPCToolbox ppcTb_;
     ArchPref archPref_ = ArchPref::Auto;
     std::string vfsPersistDir_;
+    uint32_t hostPersistSeq_ = 0;
 
     int bootPhase_ = 0; // 0=HappyMac, 1=WelcomeToMac, 2=Desktop
     int bootTimer_ = 0;

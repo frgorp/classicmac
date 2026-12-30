@@ -476,6 +476,22 @@ function buildBinHex4(appName, typeStr, creatorStr, dataFork, rsrcFork) {
     assert(mod._cm_init(1024, 684, 1, 1) === 1, 'Failed to restore desktop after archive tests');
   }
 
+  // 4c. Verify Browser Application Storage persistence hooks (cm_set_vfs_persist_dir, cm_mount_persist_volume, cm_flush_saves, cm_persist_seq)
+  {
+    mod.FS.mkdirTree('/persist/vfs');
+    mod.FS.mkdirTree('/persist/Documents');
+    mod.FS.writeFile('/persist/Documents/BrowserNote.txt', Buffer.from('Hello from App Storage!'));
+    withCStr(mod, '/persist/vfs', (p) => mod._cm_set_vfs_persist_dir(p));
+    const mountedDocs = withCStr(mod, '/persist/Documents', (dp) =>
+      withCStr(mod, 'Saved Files', (np) => mod._cm_mount_persist_volume(dp, np, 0))
+    );
+    assert(mountedDocs === 1, 'cm_mount_persist_volume failed for /persist/Documents');
+    const seqBefore = mod._cm_persist_seq();
+    const seqAfterFlush = mod._cm_flush_saves();
+    assert(seqAfterFlush >= seqBefore, 'cm_flush_saves returned invalid persistSeq');
+    console.log(`[PASS] Application Storage hooks: Saved Files volume mounted, persistSeq=${seqAfterFlush}`);
+  }
+
   // 5. Optional real vintage file verification (--test-file)
   if (opts.testFile && fs.existsSync(opts.testFile)) {
     const base = path.basename(opts.testFile);

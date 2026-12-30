@@ -93,6 +93,7 @@
     standaloneBadge: document.getElementById('standalone-badge'),
     saBtnOpen: document.getElementById('sa-btn-open'),
     saBtnUrl: document.getElementById('sa-btn-url'),
+    saBtnSaves: document.getElementById('sa-btn-saves'),
     saBtnCrt: document.getElementById('sa-btn-crt'),
     saBtnAudio: document.getElementById('sa-btn-audio'),
     saBtnFullscreen: document.getElementById('sa-btn-fullscreen'),
@@ -106,6 +107,7 @@
     launcherUrlSubmit: document.getElementById('launcher-url-submit'),
     launcherGrid: document.getElementById('launcher-grid'),
     btnBootDesktop: document.getElementById('btn-boot-desktop'),
+    btnLauncherSaves: document.getElementById('btn-launcher-saves'),
     urlModal: document.getElementById('url-modal'),
     urlModalForm: document.getElementById('url-modal-form'),
     urlModalInput: document.getElementById('url-modal-input'),
@@ -113,7 +115,20 @@
     urlModalSubmit: document.getElementById('url-modal-submit'),
     urlModalCancel: document.getElementById('url-modal-cancel'),
     urlModalClose: document.getElementById('url-modal-close'),
-    urlModalCopy: document.getElementById('url-modal-copy')
+    urlModalCopy: document.getElementById('url-modal-copy'),
+    savesModal: document.getElementById('saves-modal'),
+    savesModalClose: document.getElementById('saves-modal-close'),
+    savesDurabilityPill: document.getElementById('saves-durability-pill'),
+    savesQuotaText: document.getElementById('saves-quota-text'),
+    savesBtnPersist: document.getElementById('saves-btn-persist'),
+    savesBtnSync: document.getElementById('saves-btn-sync'),
+    savesModalStatus: document.getElementById('saves-modal-status'),
+    savesList: document.getElementById('saves-list'),
+    savesImportInput: document.getElementById('saves-import-input'),
+    savesBtnImport: document.getElementById('saves-btn-import'),
+    savesBtnExport: document.getElementById('saves-btn-export'),
+    savesBtnClear: document.getElementById('saves-btn-clear'),
+    savesBtnDone: document.getElementById('saves-btn-done')
   };
 
   // Presenter state: prefer WebGL1 sharp-bilinear shader (ported from src/shader_pipeline.cpp)
@@ -284,7 +299,13 @@
 
   // Persistence & remote download state
   let idbfsReady = false;
+  let storagePersisted = false;
   let syncInFlight = false;
+  let syncQueued = false;
+  let syncDebounceTimer = 0;
+  let lastObservedPersistSeq = 0;
+  let lastFlushPollMs = 0;
+  let clearConfirmArmed = false;
   let activeUrlAbort = null;
   let lastOpenedUrl = '';
   const MAX_REMOTE_BYTES = 128 * 1024 * 1024;
@@ -401,6 +422,22 @@
 
   function isUrlModalOpen() {
     return Boolean(dom.urlModal && !dom.urlModal.hidden);
+  }
+
+  function isSavesModalOpen() {
+    return Boolean(dom.savesModal && !dom.savesModal.hidden);
+  }
+
+  function setSavesModalStatus(msg, isError = false) {
+    if (!dom.savesModalStatus) return;
+    dom.savesModalStatus.classList.toggle('is-error', Boolean(isError));
+    if (msg) {
+      dom.savesModalStatus.textContent = msg;
+      dom.savesModalStatus.hidden = false;
+    } else {
+      dom.savesModalStatus.textContent = '';
+      dom.savesModalStatus.hidden = true;
+    }
   }
 
   function openUrlModal(prefill) {
@@ -547,6 +584,7 @@
           const sz = explicitResParam || { w: 1024, h: 684 };
           mod._cm_init(sz.w, sz.h, 1, 1);
         }
+        mountPersistDocsVolume();
       }
       presentFramebuffer();
     }
@@ -619,20 +657,94 @@
     if (!audioMuted) setupWebAudio();
   }
 
+  function updatePersistBadge(transientLabel) {
+    if (!dom.persistState) return;
+    if (transientLabel) {
+      dom.persistState.textContent = transientLabel;
+      return;
+    }
+    if (!idbfsReady) {
+      dom.persistState.textContent = 'Session RAM';
+      return;
+    }
+    const count = listSavedFiles().length;
+    dom.persistState.textContent = count > 0 ? `Saved Files (${count})` : 'App Storage';
+  }
+
   function syncIdbfs(populate) {
-    if (!mod || !idbfsReady || syncInFlight) return Promise.resolve();
+    if (!mod || !idbfsReady) return Promise.resolve();
+    if (syncInFlight) {
+      if (!populate) syncQueued = true;
+      return Promise.resolve();
+    }
     syncInFlight = true;
+    if (!populate) updatePersistBadge('Saving...');
     return new Promise((resolve) => {
       mod.FS.syncfs(populate, (err) => {
         syncInFlight = false;
         if (err) {
-          dom.persistState.textContent = 'Save Err';
+          updatePersistBadge('Save Err');
         } else {
-          dom.persistState.textContent = populate ? 'IndexedDB Ready' : 'Saved to DB';
+          updatePersistBadge('');
         }
-        resolve();
+        if (syncQueued) {
+          syncQueued = false;
+          syncIdbfs(false).then(resolve);
+        } else {
+          resolve();
+        }
       });
     });
+  }
+
+  function schedulePersistSync(immediate = false) {
+    if (!mod || !idbfsReady) return;
+    if (mod._cm_flush_saves) {
+      lastObservedPersistSeq = mod._cm_flush_saves();
+    }
+    window.clearTimeout(syncDebounceTimer);
+    if (immediate) {
+      syncIdbfs(false);
+    } else {
+      updatePersistBadge('Saving...');
+      syncDebounceTimer = window.setTimeout(() => {
+        syncIdbfs(false);
+      }, 250);
+    }
+  }
+
+  function mountPersistDocsVolume(openWindow = false) {
+    if (!mod || !mod._cm_mount_persist_volume) return;
+    ensureDir('/persist/Documents');
+    withCString('/persist/Documents', (dp) => {
+      withCString('Saved Files', (np) => {
+        mod._cm_mount_persist_volume(dp, np, openWindow ? 1 : 0);
+      });
+    });
+  }
+
+  async function requestDurableStorage(interactive = false) {
+    if (!navigator.storage) return false;
+    try {
+      if (typeof navigator.storage.persisted === 'function') {
+        storagePersisted = await navigator.storage.persisted();
+      }
+      if (!storagePersisted && typeof navigator.storage.persist === 'function') {
+        storagePersisted = await navigator.storage.persist();
+      }
+      if (interactive && isSavesModalOpen()) {
+        await refreshSavesModal();
+        setSavesModalStatus(
+          storagePersisted
+            ? 'Browser granted durable Application Storage — saves will not be auto-evicted.'
+            : 'Browser kept best-effort storage (still persisted in IndexedDB; bookmarking or installing helps grant durable storage).',
+          false
+        );
+      }
+    } catch (_) {
+      // Ignore StorageManager permission errors
+    }
+    return storagePersisted;
   }
 
   async function initPersistence() {
@@ -642,11 +754,474 @@
       idbfsReady = true;
       await syncIdbfs(true);
       ensureDir('/persist/vfs');
+      ensureDir('/persist/Documents');
       withCString('/persist/vfs', (p) => mod._cm_set_vfs_persist_dir(p));
+      if (mod._cm_persist_seq) lastObservedPersistSeq = mod._cm_persist_seq();
+      requestDurableStorage(false);
+      updatePersistBadge('');
     } catch (_) {
       idbfsReady = false;
-      dom.persistState.textContent = 'Session RAM';
+      updatePersistBadge('Session RAM');
     }
+  }
+
+  // ---- Saved Files Inspection, MacBinary II Packaging, ZIP Export & Import ----
+  function decodeFourCC(bytes, off) {
+    let s = '';
+    for (let i = 0; i < 4; ++i) {
+      const c = bytes[off + i] || 0;
+      s += (c >= 0x20 && c <= 0x7E) ? String.fromCharCode(c) : '?';
+    }
+    return s;
+  }
+
+  function crc16Ccitt(bytes, len) {
+    let crc = 0;
+    for (let i = 0; i < len; ++i) {
+      crc ^= (bytes[i] << 8);
+      for (let b = 0; b < 8; ++b) {
+        crc = (crc & 0x8000) ? (((crc << 1) ^ 0x1021) & 0xFFFF) : ((crc << 1) & 0xFFFF);
+      }
+    }
+    return crc;
+  }
+
+  function crc32Bytes(bytes) {
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < bytes.length; ++i) {
+      c ^= bytes[i];
+      for (let k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  function encodeMacBinaryII(macName, fileTypeBytes, creatorBytes, finderFlags, dataFork, rsrcFork) {
+    const nameBytes = new TextEncoder().encode(macName || 'SavedFile').slice(0, 63);
+    const dataLen = dataFork ? dataFork.length : 0;
+    const rsrcLen = rsrcFork ? rsrcFork.length : 0;
+    const dataPad = (dataLen + 127) & ~127;
+    const rsrcPad = (rsrcLen + 127) & ~127;
+    const out = new Uint8Array(128 + dataPad + rsrcPad);
+    out[0] = 0;
+    out[1] = nameBytes.length;
+    out.set(nameBytes, 2);
+    for (let i = 0; i < 4; ++i) {
+      out[65 + i] = fileTypeBytes ? fileTypeBytes[i] : 0x3F;
+      out[69 + i] = creatorBytes ? creatorBytes[i] : 0x3F;
+    }
+    out[73] = (finderFlags >>> 8) & 0xFF;
+    out[101] = finderFlags & 0xFF;
+    const dv = new DataView(out.buffer);
+    dv.setUint32(83, dataLen, false);
+    dv.setUint32(87, rsrcLen, false);
+    out[122] = 129; // MacBinary II version
+    out[123] = 129;
+    dv.setUint16(124, crc16Ccitt(out, 124), false);
+    if (dataLen > 0) out.set(dataFork, 128);
+    if (rsrcLen > 0) out.set(rsrcFork, 128 + dataPad);
+    return out;
+  }
+
+  function buildStoreZip(entries) {
+    const enc = new TextEncoder();
+    const parts = [];
+    const cdParts = [];
+    let offset = 0;
+    for (const e of entries) {
+      const nameBuf = enc.encode(e.name);
+      const data = e.bytes;
+      const c32 = crc32Bytes(data);
+      const lh = new Uint8Array(30);
+      const ldv = new DataView(lh.buffer);
+      ldv.setUint32(0, 0x04034B50, true);
+      ldv.setUint16(4, 20, true);
+      ldv.setUint16(8, 0, true); // stored
+      ldv.setUint32(14, c32, true);
+      ldv.setUint32(18, data.length, true);
+      ldv.setUint32(22, data.length, true);
+      ldv.setUint16(26, nameBuf.length, true);
+      parts.push(lh, nameBuf, data);
+
+      const cd = new Uint8Array(46);
+      const cdv = new DataView(cd.buffer);
+      cdv.setUint32(0, 0x02014B50, true);
+      cdv.setUint16(4, 20, true);
+      cdv.setUint16(6, 20, true);
+      cdv.setUint16(10, 0, true);
+      cdv.setUint32(16, c32, true);
+      cdv.setUint32(20, data.length, true);
+      cdv.setUint32(24, data.length, true);
+      cdv.setUint16(28, nameBuf.length, true);
+      cdv.setUint32(42, offset, true);
+      cdParts.push(cd, nameBuf);
+      offset += lh.length + nameBuf.length + data.length;
+    }
+    const cdSize = cdParts.reduce((sum, p) => sum + p.length, 0);
+    const eocd = new Uint8Array(22);
+    const edv = new DataView(eocd.buffer);
+    edv.setUint32(0, 0x06054B50, true);
+    edv.setUint16(8, entries.length, true);
+    edv.setUint16(10, entries.length, true);
+    edv.setUint32(12, cdSize, true);
+    edv.setUint32(16, offset, true);
+
+    const totalLen = offset + cdSize + eocd.length;
+    const out = new Uint8Array(totalLen);
+    let pos = 0;
+    for (const p of [...parts, ...cdParts, eocd]) {
+      out.set(p, pos);
+      pos += p.length;
+    }
+    return out;
+  }
+
+  function walkMemfsFiles(rootDir) {
+    const found = [];
+    if (!mod) return found;
+    const visit = (dir, relPrefix) => {
+      let names;
+      try {
+        names = mod.FS.readdir(dir);
+      } catch (_) {
+        return;
+      }
+      for (const n of names) {
+        if (n === '.' || n === '..') continue;
+        const full = `${dir}/${n}`;
+        const rel = relPrefix ? `${relPrefix}/${n}` : n;
+        try {
+          const st = mod.FS.stat(full);
+          if (mod.FS.isDir(st.mode)) {
+            visit(full, rel);
+          } else {
+            found.push({ fullPath: full, relPath: rel, size: st.size || 0 });
+          }
+        } catch (_) {}
+      }
+    };
+    visit(rootDir, '');
+    return found;
+  }
+
+  function listSavedFiles() {
+    if (!mod) return [];
+    const results = [];
+
+    // 1. Reconstruct MacVFS app saves & preferences (/persist/vfs/**)
+    const vfsFiles = walkMemfsFiles('/persist/vfs');
+    const groups = new Map();
+    for (const f of vfsFiles) {
+      const m = /^(.*)\.(meta|data|rsrc)$/.exec(f.relPath);
+      if (!m) continue;
+      const baseKey = m[1];
+      const ext = m[2];
+      let g = groups.get(baseKey);
+      if (!g) {
+        const sl = baseKey.lastIndexOf('/');
+        const folder = sl >= 0 ? baseKey.slice(0, sl) : '';
+        const stem = sl >= 0 ? baseKey.slice(sl + 1) : baseKey;
+        g = {
+          kind: 'vfs',
+          id: `vfs:${baseKey}`,
+          folder: folder === '_root' ? 'Macintosh HD' : (folder || 'System Folder/Preferences'),
+          macName: stem,
+          fileType: '????',
+          creator: '????',
+          fileTypeBytes: new Uint8Array([0x3F, 0x3F, 0x3F, 0x3F]),
+          creatorBytes: new Uint8Array([0x3F, 0x3F, 0x3F, 0x3F]),
+          finderFlags: 0,
+          dataPath: '',
+          rsrcPath: '',
+          metaPath: '',
+          dataSize: 0,
+          rsrcSize: 0
+        };
+        groups.set(baseKey, g);
+      }
+      if (ext === 'data') { g.dataPath = f.fullPath; g.dataSize = f.size; }
+      else if (ext === 'rsrc') { g.rsrcPath = f.fullPath; g.rsrcSize = f.size; }
+      else if (ext === 'meta') {
+        g.metaPath = f.fullPath;
+        try {
+          const mb = mod.FS.readFile(f.fullPath);
+          if (mb.length >= 12) {
+            g.fileTypeBytes = mb.slice(0, 4);
+            g.creatorBytes = mb.slice(4, 8);
+            g.fileType = decodeFourCC(mb, 0);
+            g.creator = decodeFourCC(mb, 4);
+            g.finderFlags = (mb[8] << 8) | mb[9];
+            const nlen = (mb[10] << 8) | mb[11];
+            if (nlen > 0 && 12 + nlen <= mb.length) {
+              g.macName = new TextDecoder('utf-8', { fatal: false }).decode(mb.slice(12, 12 + nlen));
+            }
+          }
+        } catch (_) {}
+      }
+    }
+    for (const g of groups.values()) {
+      g.totalSize = g.dataSize + g.rsrcSize;
+      results.push(g);
+    }
+
+    // 2. Saved Documents (/persist/Documents/**)
+    const docFiles = walkMemfsFiles('/persist/Documents');
+    for (const f of docFiles) {
+      const sl = f.relPath.lastIndexOf('/');
+      const folder = sl >= 0 ? `Saved Files/${f.relPath.slice(0, sl)}` : 'Saved Files';
+      const name = sl >= 0 ? f.relPath.slice(sl + 1) : f.relPath;
+      results.push({
+        kind: 'doc',
+        id: `doc:${f.relPath}`,
+        folder,
+        macName: name,
+        fileType: 'DOC ',
+        creator: 'CMAC',
+        dataPath: f.fullPath,
+        rsrcPath: '',
+        metaPath: '',
+        dataSize: f.size,
+        rsrcSize: 0,
+        totalSize: f.size
+      });
+    }
+
+    results.sort((a, b) => a.macName.localeCompare(b.macName, undefined, { sensitivity: 'base' }));
+    return results;
+  }
+
+  function triggerBlobDownload(filename, uint8Array) {
+    const blob = new Blob([uint8Array], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  function downloadSavedItem(item) {
+    if (!mod) return;
+    const data = item.dataPath ? mod.FS.readFile(item.dataPath) : new Uint8Array(0);
+    const rsrc = item.rsrcPath ? mod.FS.readFile(item.rsrcPath) : new Uint8Array(0);
+    if (item.kind === 'vfs' && (rsrc.length > 0 || (item.fileType !== 'TEXT' && item.fileType !== '????'))) {
+      const mb = encodeMacBinaryII(
+        item.macName, item.fileTypeBytes, item.creatorBytes, item.finderFlags, data, rsrc
+      );
+      const outName = item.macName.toLowerCase().endsWith('.bin') ? item.macName : `${item.macName}.bin`;
+      triggerBlobDownload(outName, mb);
+      setSavesModalStatus(`Downloaded ${outName} (MacBinary II, preserves Resource Fork).`, false);
+    } else {
+      triggerBlobDownload(item.macName, data);
+      setSavesModalStatus(`Downloaded ${item.macName} (${formatBytes(data.length)}).`, false);
+    }
+  }
+
+  async function deleteSavedItem(item) {
+    if (!mod) return;
+    for (const p of [item.dataPath, item.rsrcPath, item.metaPath]) {
+      if (p) {
+        try { mod.FS.unlink(p); } catch (_) {}
+      }
+    }
+    if (item.kind === 'doc' && !standaloneMode) {
+      mountPersistDocsVolume(false);
+    }
+    await syncIdbfs(false);
+    await refreshSavesModal();
+    setSavesModalStatus(`Deleted "${item.macName}" from Browser Application Storage.`, false);
+  }
+
+  function clearMemfsSubtree(rootDir) {
+    if (!mod) return;
+    const wipe = (dir) => {
+      let names;
+      try { names = mod.FS.readdir(dir); } catch (_) { return; }
+      for (const n of names) {
+        if (n === '.' || n === '..') continue;
+        const full = `${dir}/${n}`;
+        try {
+          const st = mod.FS.stat(full);
+          if (mod.FS.isDir(st.mode)) {
+            wipe(full);
+            mod.FS.rmdir(full);
+          } else {
+            mod.FS.unlink(full);
+          }
+        } catch (_) {}
+      }
+    };
+    wipe(rootDir);
+  }
+
+  async function refreshSavesModal() {
+    if (!dom.savesList) return;
+    if (mod && mod._cm_flush_saves) {
+      lastObservedPersistSeq = mod._cm_flush_saves();
+    }
+    const items = listSavedFiles();
+    updatePersistBadge('');
+
+    if (dom.savesDurabilityPill) {
+      if (!idbfsReady) {
+        dom.savesDurabilityPill.textContent = 'Session RAM';
+        dom.savesDurabilityPill.classList.remove('is-durable');
+      } else if (storagePersisted) {
+        dom.savesDurabilityPill.textContent = 'App Storage · Durable';
+        dom.savesDurabilityPill.classList.add('is-durable');
+      } else {
+        dom.savesDurabilityPill.textContent = 'App Storage · IndexedDB';
+        dom.savesDurabilityPill.classList.remove('is-durable');
+      }
+    }
+    if (dom.savesBtnPersist) {
+      dom.savesBtnPersist.hidden = !idbfsReady || storagePersisted ||
+        !(navigator.storage && typeof navigator.storage.persist === 'function');
+    }
+
+    const totalSavedBytes = items.reduce((sum, it) => sum + it.totalSize, 0);
+    let quotaLabel = `${items.length} file${items.length === 1 ? '' : 's'} · ${formatBytes(totalSavedBytes)}`;
+    if (navigator.storage && typeof navigator.storage.estimate === 'function') {
+      try {
+        const est = await navigator.storage.estimate();
+        if (est && typeof est.quota === 'number' && est.quota > 0) {
+          quotaLabel += ` (quota ${formatBytes(est.quota)})`;
+        }
+      } catch (_) {}
+    }
+    if (dom.savesQuotaText) dom.savesQuotaText.textContent = quotaLabel;
+
+    dom.savesList.innerHTML = '';
+    if (items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'saves-empty';
+      empty.textContent = 'No saved files yet. Game saves, app preferences, high scores, and SimpleText / Finder files saved to "Saved Files" are automatically persisted here in Browser Application Storage.';
+      dom.savesList.appendChild(empty);
+      return;
+    }
+
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'saves-row';
+      row.setAttribute('role', 'listitem');
+
+      const meta = document.createElement('div');
+      meta.className = 'saves-row-meta';
+
+      const top = document.createElement('div');
+      top.className = 'saves-row-top';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'saves-row-name';
+      nameEl.textContent = item.macName;
+
+      const tag = document.createElement('span');
+      tag.className = `saves-tag${item.kind === 'doc' ? ' is-doc' : ''}`;
+      tag.textContent = item.kind === 'doc' ? 'Saved Doc' : `${item.fileType}/${item.creator}`;
+
+      top.appendChild(nameEl);
+      top.appendChild(tag);
+
+      const sub = document.createElement('div');
+      sub.className = 'saves-row-sub';
+      const forkSummary = item.rsrcSize > 0
+        ? `Data ${formatBytes(item.dataSize)} + Rsrc ${formatBytes(item.rsrcSize)}`
+        : formatBytes(item.dataSize);
+      sub.textContent = `${item.folder} · ${forkSummary}`;
+
+      meta.appendChild(top);
+      meta.appendChild(sub);
+
+      const actions = document.createElement('div');
+      actions.className = 'saves-row-actions';
+
+      const dlBtn = document.createElement('button');
+      dlBtn.type = 'button';
+      dlBtn.className = 'plat-btn saves-mini-btn';
+      dlBtn.textContent = 'Download';
+      dlBtn.addEventListener('click', () => downloadSavedItem(item));
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'plat-btn saves-mini-btn is-danger';
+      delBtn.textContent = 'Delete';
+      delBtn.addEventListener('click', () => deleteSavedItem(item));
+
+      actions.appendChild(dlBtn);
+      actions.appendChild(delBtn);
+
+      row.appendChild(meta);
+      row.appendChild(actions);
+      dom.savesList.appendChild(row);
+    }
+  }
+
+  async function openSavesModal() {
+    if (!dom.savesModal) return;
+    releaseAllHeldKeys();
+    clearConfirmArmed = false;
+    if (dom.savesBtnClear) dom.savesBtnClear.textContent = 'Clear All';
+    setSavesModalStatus('');
+    dom.savesModal.hidden = false;
+    if (mod && mod._cm_flush_saves) {
+      mod._cm_flush_saves();
+    }
+    await syncIdbfs(false);
+    await refreshSavesModal();
+  }
+
+  function closeSavesModal() {
+    clearConfirmArmed = false;
+    if (dom.savesBtnClear) dom.savesBtnClear.textContent = 'Clear All';
+    if (dom.savesModal) dom.savesModal.hidden = true;
+    if (!launcherOpen && dom.canvas) dom.canvas.focus();
+  }
+
+  async function importSavedFiles(fileList) {
+    if (!mod || !fileList || fileList.length === 0) return;
+    ensureDir('/persist/Documents');
+    let imported = 0;
+    for (let i = 0; i < fileList.length; ++i) {
+      const f = fileList[i];
+      const safe = f.name.replace(/[/\\]/g, '_');
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      mod.FS.writeFile(`/persist/Documents/${safe}`, bytes);
+      imported++;
+    }
+    if (!standaloneMode) mountPersistDocsVolume(false);
+    await syncIdbfs(false);
+    await refreshSavesModal();
+    setSavesModalStatus(`Imported ${imported} file(s) into Saved Files (Application Storage).`, false);
+  }
+
+  async function exportAllSavedFilesZip() {
+    if (mod && mod._cm_flush_saves) mod._cm_flush_saves();
+    const items = listSavedFiles();
+    if (items.length === 0) {
+      setSavesModalStatus('No saved files to export yet.', true);
+      return;
+    }
+    const zipEntries = [];
+    for (const item of items) {
+      const data = item.dataPath ? mod.FS.readFile(item.dataPath) : new Uint8Array(0);
+      const rsrc = item.rsrcPath ? mod.FS.readFile(item.rsrcPath) : new Uint8Array(0);
+      const safeFolder = item.folder.replace(/^\/+|\/+$/g, '');
+      if (item.kind === 'vfs' && (rsrc.length > 0 || (item.fileType !== 'TEXT' && item.fileType !== '????'))) {
+        const mb = encodeMacBinaryII(
+          item.macName, item.fileTypeBytes, item.creatorBytes, item.finderFlags, data, rsrc
+        );
+        const fname = item.macName.toLowerCase().endsWith('.bin') ? item.macName : `${item.macName}.bin`;
+        zipEntries.push({ name: `AppSaves/${safeFolder}/${fname}`, bytes: mb });
+      } else if (item.kind === 'vfs') {
+        zipEntries.push({ name: `AppSaves/${safeFolder}/${item.macName}`, bytes: data });
+      } else {
+        zipEntries.push({ name: `Documents/${item.macName}`, bytes: data });
+      }
+    }
+    const zipBytes = buildStoreZip(zipEntries);
+    triggerBlobDownload('ClassicMac_Saved_Files.zip', zipBytes);
+    setSavesModalStatus(`Exported ${zipEntries.length} file(s) to ClassicMac_Saved_Files.zip (${formatBytes(zipBytes.length)}).`, false);
   }
 
   async function fetchIntoMemfs(url, destPath) {
@@ -922,14 +1497,30 @@
     const runningNow = mod._cm_is_app_running();
     if (standaloneMode && mod._cm_did_single_app_exit() === 1) {
       prevAppRunning = 0;
+      schedulePersistSync(true);
       const exited = mod.UTF8ToString(mod._cm_get_last_exited_app()) || currentStandaloneLabel || 'App';
       mod._cm_clear_single_app_exit();
       openStandaloneLauncher(`${exited} exited cleanly.`, true);
       return;
     }
+    // Periodically flush any dirty open guest files (~600ms) and trigger immediate IndexedDB sync on change
+    if (idbfsReady && mod._cm_persist_seq) {
+      if (runningNow !== 0 && now - lastFlushPollMs >= 600) {
+        lastFlushPollMs = now;
+        if (mod._cm_flush_saves) mod._cm_flush_saves();
+      }
+      const pSeq = mod._cm_persist_seq();
+      if (pSeq !== lastObservedPersistSeq) {
+        lastObservedPersistSeq = pSeq;
+        schedulePersistSync(false);
+      }
+    }
     // Restore crisp 1:1 Auto desktop size when exiting an app back to Finder
-    if (prevAppRunning !== 0 && runningNow === 0 && !standaloneMode && autoDesktopRes) {
-      maybeApplyAutoDesktopSize();
+    if (prevAppRunning !== 0 && runningNow === 0) {
+      schedulePersistSync(true);
+      if (!standaloneMode && autoDesktopRes) {
+        maybeApplyAutoDesktopSize();
+      }
     }
     prevAppRunning = runningNow;
 
@@ -1378,6 +1969,13 @@
 
     // Keyboard routing (both real-time GetKeys KeyMap AND Event Queue keyDown/keyUp)
     window.addEventListener('keydown', (ev) => {
+      if (isSavesModalOpen()) {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          closeSavesModal();
+        }
+        return;
+      }
       if (isUrlModalOpen()) {
         if (ev.key === 'Escape') {
           ev.preventDefault();
@@ -1630,6 +2228,7 @@
     dom.btnStop.addEventListener('click', () => {
       if (!mod) return;
       mod._cm_stop_app();
+      schedulePersistSync(true);
       prevAppRunning = 0;
       if (autoDesktopRes && !standaloneMode) {
         maybeApplyAutoDesktopSize();
@@ -1641,6 +2240,7 @@
     dom.saBtnClose.addEventListener('click', () => {
       if (!mod) return;
       mod._cm_stop_app();
+      schedulePersistSync(true);
       if (mod._cm_did_single_app_exit() === 1) {
         const exited = mod.UTF8ToString(mod._cm_get_last_exited_app()) || currentStandaloneLabel || 'App';
         mod._cm_clear_single_app_exit();
@@ -1656,14 +2256,66 @@
     dom.btnReset.addEventListener('click', () => {
       if (!mod) return;
       unlockAudioOnce();
+      schedulePersistSync(true);
       mod._cm_reset(0, 0);
+      mountPersistDocsVolume(false);
       presentFramebuffer();
       dom.canvas.focus();
     });
 
-    dom.btnSaveDisk.addEventListener('click', () => {
-      syncIdbfs(false);
-    });
+    dom.btnSaveDisk.addEventListener('click', () => { openSavesModal(); });
+    if (dom.saBtnSaves) dom.saBtnSaves.addEventListener('click', () => { openSavesModal(); });
+    if (dom.btnLauncherSaves) dom.btnLauncherSaves.addEventListener('click', () => { openSavesModal(); });
+    if (dom.savesModalClose) dom.savesModalClose.addEventListener('click', closeSavesModal);
+    if (dom.savesBtnDone) dom.savesBtnDone.addEventListener('click', closeSavesModal);
+    if (dom.savesModal) {
+      dom.savesModal.addEventListener('click', (ev) => {
+        if (ev.target === dom.savesModal) closeSavesModal();
+      });
+    }
+    if (dom.savesBtnPersist) {
+      dom.savesBtnPersist.addEventListener('click', () => { requestDurableStorage(true); });
+    }
+    if (dom.savesBtnSync) {
+      dom.savesBtnSync.addEventListener('click', async () => {
+        if (mod && mod._cm_flush_saves) lastObservedPersistSeq = mod._cm_flush_saves();
+        await syncIdbfs(false);
+        await refreshSavesModal();
+        setSavesModalStatus('All saved files synced to Browser Application Storage.', false);
+      });
+    }
+    if (dom.savesBtnImport && dom.savesImportInput) {
+      dom.savesBtnImport.addEventListener('click', () => {
+        dom.savesImportInput.value = '';
+        dom.savesImportInput.click();
+      });
+      dom.savesImportInput.addEventListener('change', () => {
+        if (dom.savesImportInput.files && dom.savesImportInput.files.length > 0) {
+          importSavedFiles(dom.savesImportInput.files);
+        }
+      });
+    }
+    if (dom.savesBtnExport) {
+      dom.savesBtnExport.addEventListener('click', () => { exportAllSavedFilesZip(); });
+    }
+    if (dom.savesBtnClear) {
+      dom.savesBtnClear.addEventListener('click', async () => {
+        if (!clearConfirmArmed) {
+          clearConfirmArmed = true;
+          dom.savesBtnClear.textContent = 'Confirm Clear?';
+          setSavesModalStatus('Click "Confirm Clear?" again to remove all saved files from Browser Application Storage.', true);
+          return;
+        }
+        clearConfirmArmed = false;
+        dom.savesBtnClear.textContent = 'Clear All';
+        clearMemfsSubtree('/persist/vfs');
+        clearMemfsSubtree('/persist/Documents');
+        if (!standaloneMode) mountPersistDocsVolume(false);
+        await syncIdbfs(false);
+        await refreshSavesModal();
+        setSavesModalStatus('Cleared all saved files from Browser Application Storage.', false);
+      });
+    }
 
     if (dom.launcherGrid) {
       dom.launcherGrid.addEventListener('click', (ev) => {
@@ -1683,21 +2335,26 @@
     });
 
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) {
+      if (document.hidden) {
+        schedulePersistSync(true);
+      } else {
         cachedCanvasRect = null;
         lastPresentedSeq = -1;
       }
     });
 
-    window.addEventListener('beforeunload', () => {
-      if (idbfsReady && mod && !syncInFlight) {
-        mod.FS.syncfs(false, () => {});
-      }
+    window.addEventListener('pagehide', () => {
+      schedulePersistSync(true);
     });
 
-    // Periodic background flush to IndexedDB every 30s
+    window.addEventListener('beforeunload', () => {
+      schedulePersistSync(true);
+    });
+
+    // Periodic safety flush to IndexedDB every 30s (immediate debounced flush also triggers on every write!)
     window.setInterval(() => {
       if (idbfsReady && mod && !syncInFlight) {
+        if (mod._cm_flush_saves) mod._cm_flush_saves();
         syncIdbfs(false);
       }
     }, 30000);
@@ -1806,6 +2463,7 @@
       const initW = explicitResParam ? explicitResParam.w : (autoSz ? autoSz.w : 1024);
       const initH = explicitResParam ? explicitResParam.h : (autoSz ? autoSz.h : 684);
       mod._cm_init(initW, initH, mono ? 0 : 1, fastBoot ? 1 : 0);
+      mountPersistDocsVolume(false);
       if (mono) {
         dom.selDisplay.value = '512x342:mono-crt';
       } else if (explicitResParam) {
@@ -1845,6 +2503,13 @@
       },
       mountUrl: (url, options = {}) => mountFromUrl(url, options),
       openUrlDialog: (prefill) => openUrlModal(prefill),
+      openSavesDialog: () => openSavesModal(),
+      listSavedFiles: () => listSavedFiles(),
+      flushSaves: async () => {
+        if (mod && mod._cm_flush_saves) lastObservedPersistSeq = mod._cm_flush_saves();
+        await syncIdbfs(false);
+        return listSavedFiles();
+      },
       launchPPCDemo: (name) => withCString(name, (p) => mod._cm_launch_ppc_demo(p)) === 1,
       launch68kApp: (name) => withCString(name, (p) => mod._cm_launch_68k_app(p)) === 1,
       stopApp: () => mod._cm_stop_app(),

@@ -133,6 +133,7 @@
       <div class="standalone-actions" role="toolbar" aria-label="Standalone app controls">
         <button id="sa-btn-open" class="sa-btn" type="button">Open App&hellip;</button>
         <button id="sa-btn-url" class="sa-btn" type="button">Open URL&hellip;</button>
+        <button id="sa-btn-saves" class="sa-btn" type="button" title="Manage saved games and documents in Browser Application Storage">Saves</button>
         <button id="sa-btn-crt" class="sa-btn" type="button" aria-pressed="false">CRT</button>
         <button id="sa-btn-audio" class="sa-btn" type="button" aria-pressed="false">Sound</button>
         <button id="sa-btn-fullscreen" class="sa-btn" type="button">Fullscreen</button>
@@ -166,8 +167,8 @@
             <span id="status-text" class="status-text">Drop any .zip, .sit, .hqx, .sea, .dsk, .img, .toast, .moof, .bin, or .pef file onto the screen to launch.</span>
           </div>
           <div class="chin-right">
-            <button id="btn-save-disk" class="chin-link" type="button" title="Flush Mac OS virtual disk changes to browser IndexedDB">
-              <span id="persist-state">IndexedDB</span>
+            <button id="btn-save-disk" class="chin-link" type="button" title="Inspect, export, or manage saved games and documents in Browser Application Storage">
+              <span id="persist-state">App Storage</span>
             </button>
             <span id="perf-readout" class="perf-readout">60 FPS</span>
           </div>
@@ -292,10 +293,15 @@
           </div>
 
           <div class="launcher-footer">
-            <button id="btn-boot-desktop" class="plat-btn launcher-desktop-btn" type="button">
-              Boot Full Mac OS 7.5.5 Desktop &rarr;
-            </button>
-            <span class="launcher-note">64 MB clean 32-bit PPC RAM &middot; Web Audio 44.1 kHz</span>
+            <div class="launcher-footer-actions">
+              <button id="btn-boot-desktop" class="plat-btn launcher-desktop-btn" type="button">
+                Boot Full Mac OS 7.5.5 Desktop &rarr;
+              </button>
+              <button id="btn-launcher-saves" class="plat-btn launcher-desktop-btn" type="button">
+                Saved Files&hellip;
+              </button>
+            </div>
+            <span class="launcher-note">64 MB PPC RAM &middot; Browser App Storage</span>
           </div>
         </div>
       </section>
@@ -335,6 +341,52 @@
           </div>
         </div>
       </form>
+    </div>
+
+    <!-- Platinum Modal: Browser Application Storage (Saved Files Manager) -->
+    <div id="saves-modal" class="url-modal" hidden role="dialog" aria-modal="true" aria-labelledby="saves-modal-title">
+      <div class="url-modal-card saves-modal-card">
+        <div class="url-modal-titlebar">
+          <span id="saves-modal-title" class="url-modal-title">Saved Files &mdash; Browser Application Storage</span>
+          <button id="saves-modal-close" class="url-modal-x" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="url-modal-body">
+          <div class="saves-summary-bar">
+            <div class="saves-summary-left">
+              <span id="saves-durability-pill" class="saves-pill">IndexedDB</span>
+              <span id="saves-quota-text" class="saves-quota-text">Calculating usage&hellip;</span>
+            </div>
+            <div class="saves-summary-right">
+              <button id="saves-btn-persist" class="plat-btn" type="button" hidden title="Ask browser not to evict saved files under disk pressure">
+                Keep Durable
+              </button>
+              <button id="saves-btn-sync" class="plat-btn" type="button" title="Flush all open app saves into Browser Application Storage now">
+                Sync Now
+              </button>
+            </div>
+          </div>
+
+          <p id="saves-modal-status" class="url-modal-status" hidden role="status" aria-live="polite"></p>
+
+          <div id="saves-list" class="saves-list" role="list" aria-label="Saved files in browser storage"></div>
+
+          <input id="saves-import-input" type="file" multiple hidden>
+          <div class="url-modal-actions">
+            <div class="url-modal-actions-right">
+              <button id="saves-btn-import" class="plat-btn" type="button" title="Import files into the persistent Saved Files volume">
+                Import File&hellip;
+              </button>
+              <button id="saves-btn-export" class="plat-btn" type="button" title="Download all saved games, preferences, and documents as a .zip backup">
+                Export All (.zip)
+              </button>
+              <button id="saves-btn-clear" class="plat-btn" type="button" title="Remove all saved files from Browser Application Storage">
+                Clear All
+              </button>
+            </div>
+            <button id="saves-btn-done" class="plat-btn plat-btn-primary" type="button">Done</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 

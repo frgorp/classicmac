@@ -656,6 +656,9 @@ int cm_launch_ppc_demo(const char* name) {
     }
     a->desktop.ppcToolbox().setAudio(&a->audio);
     a->desktop.ppcToolbox().setWebEngine(&a->tb.webEngine());
+    if (!a->desktop.vfsPersistDir().empty()) {
+        a->desktop.ppcToolbox().vfs().setHostPersistDir(a->desktop.vfsPersistDir());
+    }
     std::string err;
     bool ok = a->desktop.ppcToolbox().launchDemo(demo, err);
     a->lastStatus = ok ? ("Launched " + demo) : ("Launch failed: " + err);
@@ -685,6 +688,7 @@ int cm_launch_68k_app(const char* name) {
 EMSCRIPTEN_KEEPALIVE
 void cm_stop_app() {
     auto* a = mac::app();
+    a->desktop.flushAllSaves();
     const bool wasRunning = a->desktop.isRunningPPCApp() || a->tb.isAppRunning();
     const std::string runningName = a->desktop.activeAppName();
     if (!runningName.empty()) {
@@ -760,6 +764,32 @@ EMSCRIPTEN_KEEPALIVE
 void cm_set_vfs_persist_dir(const char* dir) {
     if (!dir) return;
     mac::app()->desktop.setVfsPersistDir(dir);
+}
+
+EMSCRIPTEN_KEEPALIVE
+uint32_t cm_persist_seq() {
+    return mac::app()->desktop.totalPersistSeq();
+}
+
+EMSCRIPTEN_KEEPALIVE
+uint32_t cm_flush_saves() {
+    auto* a = mac::app();
+    a->desktop.flushAllSaves();
+    return a->desktop.totalPersistSeq();
+}
+
+EMSCRIPTEN_KEEPALIVE
+int cm_mount_persist_volume(const char* dir, const char* volumeName, int openWindow) {
+    if (!dir || !*dir) return 0;
+    auto* a = mac::app();
+    std::string msg;
+    std::string vname = (volumeName && *volumeName) ? std::string(volumeName) : std::string("Saved Files");
+    bool ok = a->desktop.mountHostDirectory(dir, vname, msg, openWindow != 0);
+    if (ok) {
+        a->forceRebuild = true;
+        a->rebuildFrameIfNeeded(false);
+    }
+    return ok ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE
