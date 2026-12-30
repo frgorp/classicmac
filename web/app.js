@@ -304,6 +304,7 @@
   let syncQueued = false;
   let syncDebounceTimer = 0;
   let lastObservedPersistSeq = 0;
+  let lastSyncedPersistSeq = 0;
   let lastFlushPollMs = 0;
   let clearConfirmArmed = false;
   let activeUrlAbort = null;
@@ -584,8 +585,8 @@
           const sz = explicitResParam || { w: 1024, h: 684 };
           mod._cm_init(sz.w, sz.h, 1, 1);
         }
-        mountPersistDocsVolume();
       }
+      mountPersistDocsVolume(false);
       presentFramebuffer();
     }
     syncModeClasses();
@@ -678,6 +679,7 @@
       return Promise.resolve();
     }
     syncInFlight = true;
+    const seqAtStart = mod._cm_persist_seq ? mod._cm_persist_seq() : lastObservedPersistSeq;
     if (!populate) updatePersistBadge('Saving...');
     return new Promise((resolve) => {
       mod.FS.syncfs(populate, (err) => {
@@ -685,6 +687,7 @@
         if (err) {
           updatePersistBadge('Save Err');
         } else {
+          lastSyncedPersistSeq = seqAtStart;
           updatePersistBadge('');
         }
         if (syncQueued) {
@@ -697,11 +700,13 @@
     });
   }
 
-  function schedulePersistSync(immediate = false) {
+  function schedulePersistSync(immediate = false, force = false) {
     if (!mod || !idbfsReady) return;
-    if (mod._cm_flush_saves) {
-      lastObservedPersistSeq = mod._cm_flush_saves();
-    }
+    const seq = mod._cm_flush_saves
+      ? mod._cm_flush_saves()
+      : (mod._cm_persist_seq ? mod._cm_persist_seq() : lastObservedPersistSeq);
+    lastObservedPersistSeq = seq;
+    if (!force && seq === lastSyncedPersistSeq && !syncQueued) return;
     window.clearTimeout(syncDebounceTimer);
     if (immediate) {
       syncIdbfs(false);
@@ -756,7 +761,10 @@
       ensureDir('/persist/vfs');
       ensureDir('/persist/Documents');
       withCString('/persist/vfs', (p) => mod._cm_set_vfs_persist_dir(p));
-      if (mod._cm_persist_seq) lastObservedPersistSeq = mod._cm_persist_seq();
+      if (mod._cm_persist_seq) {
+        lastObservedPersistSeq = mod._cm_persist_seq();
+        lastSyncedPersistSeq = lastObservedPersistSeq;
+      }
       requestDurableStorage(false);
       updatePersistBadge('');
     } catch (_) {
@@ -1703,6 +1711,7 @@
         showLauncherNotice('');
         mod._cm_set_single_app_mode(0);
         if (autoDesktopRes) maybeApplyAutoDesktopSize();
+        mountPersistDocsVolume(false);
         presentFramebuffer();
         syncModeClasses();
         replaceUrlQuery(opts.remoteUrl ? `mode=desktop&url=${encodeURIComponent(opts.remoteUrl)}` : 'mode=desktop');
@@ -2351,10 +2360,14 @@
       schedulePersistSync(true);
     });
 
-    // Periodic safety flush to IndexedDB every 30s (immediate debounced flush also triggers on every write!)
+    // Periodic safety flush to IndexedDB every 30s — only writes when saves actually changed!
     window.setInterval(() => {
-      if (idbfsReady && mod && !syncInFlight) {
-        if (mod._cm_flush_saves) mod._cm_flush_saves();
+      if (!idbfsReady || !mod || syncInFlight) return;
+      const seq = mod._cm_flush_saves
+        ? mod._cm_flush_saves()
+        : (mod._cm_persist_seq ? mod._cm_persist_seq() : lastObservedPersistSeq);
+      lastObservedPersistSeq = seq;
+      if (seq !== lastSyncedPersistSeq) {
         syncIdbfs(false);
       }
     }, 30000);
